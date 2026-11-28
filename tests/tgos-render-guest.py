@@ -24,13 +24,33 @@ TRANSFER_TO_HOST = 0xC02C6447
 GEM_CLOSE = 0x40086409
 WAIT = 0xC0086448
 
-def create_gpu_resource(fd):
+# C Mesa's _IOWR ioctl constants are often signed 'int'. The userspace
+# syscall sign-extends these to a 64-bit register. Test this precise Linux
+# ABI in addition to Python fcntl's default zero-extended uint32 request.
+libc = ctypes.CDLL(None, use_errno=True)
+libc.ioctl.argtypes = [ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
+libc.ioctl.restype = ctypes.c_int
+
+def signed_ioctl(fd, request, buffer):
+    signed = ctypes.c_int32(request).value
+    assert signed < 0, f"not an _IOWR ioctl: {request:#x}"
+    view = (ctypes.c_uint8 * len(buffer)).from_buffer(buffer)
+    rc = libc.ioctl(fd, signed, ctypes.cast(view, ctypes.c_void_p))
+    if rc != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, f"signed Linux ioctl {request:#x} failed")
+
+
+def create_gpu_resource(fd, signed_request=False):
     # Real upstream VirtGPU RESOURCE_CREATE: 64x64 RGBA render target,
     # identical shape as the earlier boot-proven resource. No fake GEM mmap.
     values = [2, 1, 2, 64, 64, 1, 1, 0, 0, 0, 0, 0, 16384, 256]
     request = bytearray(struct.pack("=14I", *values))
     assert len(request) == 56
-    fcntl.ioctl(fd, RESOURCE_CREATE, request, True)
+    if signed_request:
+        signed_ioctl(fd, RESOURCE_CREATE, request)
+    else:
+        fcntl.ioctl(fd, RESOURCE_CREATE, request, True)
     response = struct.unpack("=14I", request)
     handle, resource_id = response[10], response[11]
     assert handle and resource_id and response[12] == 16384
@@ -177,7 +197,8 @@ with os.fdopen(os.open(RENDER, os.O_RDWR | os.O_CLOEXEC), "rb", buffering=0) as 
     # Every BO identifier must be returned through Linux VirtGPU UAPI, and
     # a SUBMIT_3D with BO handles must survive real host fence completion.
     bo1, res1 = create_gpu_resource(fd)
-    bo2, res2 = create_gpu_resource(fd)
+    bo2, res2 = create_gpu_resource(fd, signed_request=True)
+    print("TGOS_ALPINE_SIGNED_IOCTL_ABI_PASS", flush=True)
     assert bo1 != bo2 and res1 != res2
     mapped1 = map_gpu_resource(fd, bo1)
     mapped2 = map_gpu_resource(fd, bo2)
