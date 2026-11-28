@@ -43,4 +43,12 @@ jobs:
           tar -xJOf /tmp/mesa-25.2.7.tar.xz \
             mesa-25.2.7/src/gbm/backends/dri/gbm_dri.c | \
             grep -n -E 'gbm_dri_bo_create|GBM_BO_USE_SCANOUT|GBM_BO_USE_RENDERING|dumb|->image|dri_create_image' | head -110
+          echo '=== Exact Mesa GBM dumb fallback and image creation logic ==='
+          tar -xJOf /tmp/mesa-25.2.7.tar.xz \
+            mesa-25.2.7/src/gbm/backends/dri/gbm_dri.c | \
+            nl -ba | sed -n '790,942p'
+          echo '=== Exact DRM EGL get_back_bo usage flags ==='
+          tar -xJOf /tmp/mesa-25.2.7.tar.xz \
+            mesa-25.2.7/src/egl/drivers/dri2/platform_drm.c | \
+            nl -ba | sed -n '205,265p'
           echo 'Mesa GBM source audit is diagnostic only'
