@@ -5,6 +5,7 @@
 #include "drm_chrdev.h"
 #include "drm_gem.h"
 #include "drm_kms.h"
+#include "eventfd.h"
 #include "../drivers/core/chrdev.h"
 #include "../drivers/display/virtio_gpu.h"
 #include "../fd.h"
@@ -310,6 +311,13 @@ static uint64_t render_getparam(uint64_t arg) {
  * Unsupported fence-fd, syncobj and ring modes fail explicitly.
  * The TGOSKits control queue performs the real GPU submit+fence wait.
  */
+/* The original GPU driver completes the real host fence before returning.
+ * For the current synchronous experimental API, expose a *signaled* and
+ * pollable NaSeed eventfd AFTER that completion for FENCE_FD_OUT. This is
+ * not a complete Linux sync_file implementation (cross-device fence import
+ * and dma_resv still need the original upstream axdrm/kdrm-core services).
+ * Never report completion before QEMU has actually retired the fence. */
+extern void nas_fs_description_final_close(unsigned slot);
 /* This diagnostic is confined to the opt-in original-GPU experiment.
  * Mesa's "got error from kernel" message does not tell us which ioctl failed.
  * Always print the exact rejected request and parameters BEFORE returning;
@@ -325,7 +333,8 @@ static uint64_t render_execbuffer(unsigned slot,uint64_t arg) {
     struct nas_drm_virtgpu_execbuffer req;
     if(!nas_user_read_bytes(arg,(uint8_t *)&req,sizeof(req)))
         return (uint64_t)-EFAULT;
-    if(req.flags || req.num_bo_handles>NAS_TGOS_MAX_RENDER_BOS ||
+    if((req.flags & ~UINT32_C(2)) ||
+       req.num_bo_handles>NAS_TGOS_MAX_RENDER_BOS ||
        (req.num_bo_handles==0U && req.bo_handles!=0) ||
        (req.num_bo_handles!=0U && req.bo_handles==0) ||
        req.ring_idx || req.syncobj_stride ||
@@ -343,6 +352,11 @@ static uint64_t render_execbuffer(unsigned slot,uint64_t arg) {
     if(!req.size || req.size>NAS_TGOS_MAX_RENDER_COMMAND ||
        (req.size&3U) || !req.command)
         return (uint64_t)-EINVAL;
+    /* _IOWR EXECBUFFER has an output fence_fd on FENCE_FD_OUT.
+     * Validate the return slot before consuming any GPU commands. */
+    if((req.flags & 2U) &&
+       !nas_user_prepare_write(arg,sizeof(req)))
+        return (uint64_t)-EFAULT;
     uint32_t bo_handles[NAS_TGOS_MAX_RENDER_BOS]={0};
     if(req.num_bo_handles &&
        !nas_user_read_bytes(req.bo_handles,(uint8_t *)bo_handles,
@@ -358,7 +372,22 @@ static uint64_t render_execbuffer(unsigned slot,uint64_t arg) {
                 command,req.size,bo_handles,req.num_bo_handles);
     if(rc)render_ioctl_reject(NAS_DRM_IOCTL_VIRTGPU_EXECBUFFER,rc);
     if(!nas_heap_free(command))__builtin_trap();
-    return (uint64_t)(int64_t)rc;
+    if(rc)return (uint64_t)(int64_t)rc;
+    if(req.flags & 2U) {
+        /* Original VirtIoGpu::wait_fence already proved QEMU completion.
+         * The eventfd is an honest already-signaled pollable *compatibility*
+         * fence for basic Mesa waits; it is NOT a generic sync_file object. */
+        uint64_t created=nas_eventfd_create(1U,0x800U|0x80000U);
+        if((int64_t)created<0)return created;
+        req.fence_fd=(int32_t)created;
+        if(!nas_user_write_bytes(arg,(const uint8_t *)&req,sizeof(req))) {
+            unsigned last=nas_fd_close(nas_current_task,(unsigned)created);
+            if(last!=NAS_OPEN_FILE_LIMIT)
+                nas_fs_description_final_close(last);
+            return (uint64_t)-EFAULT;
+        }
+    }
+    return 0;
 }
 static uint64_t render_wait(unsigned slot,uint64_t arg) {
     struct nas_drm_virtgpu_wait req;
