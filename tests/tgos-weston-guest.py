@@ -5,6 +5,7 @@ This is an exploratory runtime gate, not an assertion that accelerated Weston
 works. Never allow Weston to silently switch to Pixman or software GL.
 """
 import os
+import ctypes as C
 from pathlib import Path
 import re
 import shutil
@@ -86,6 +87,26 @@ def run():
         require(path.exists(), f"original TGOSKits GPU device missing: {path}")
     print("TGOS_WESTON_SAME_GPU_NODES_READY", flush=True)
 
+    # Inspect the ORIGINAL kernel's *advertised* DRM PRIME capability;
+    # do not enable/export a fake dma-buf just to coerce GBM into its
+    # image-backed branch. DRM_CAP_PRIME is bitmask (IMPORT=1, EXPORT=2).
+    libdrm = C.CDLL("libdrm.so.2")
+    libdrm.drmGetCap.argtypes = [C.c_int, C.c_uint64,
+                                C.POINTER(C.c_uint64)]
+    libdrm.drmGetCap.restype = C.c_int
+    for name in ("card0", "renderD128"):
+        fd = os.open("/dev/dri/" + name, os.O_RDWR | os.O_CLOEXEC)
+        try:
+            prime = C.c_uint64()
+            rc = libdrm.drmGetCap(fd, 0x05, C.byref(prime))
+            print(f"TGOS_WESTON_REAL_PRIME_CAP node={name} "
+                  f"rc={rc} mask={prime.value:#x}", flush=True)
+            if rc == 0 and not (prime.value & 2):
+                print(f"TGOS_WESTON_PRIME_EXPORT_NOT_ADVERTISED node={name}",
+                      flush=True)
+        finally:
+            os.close(fd)
+
     # The Mesa-only cpio fixture was intentionally read-only. Weston and seatd
     # require actual writable UNIX socket directories; do not hard-code a fake
     # Wayland socket or create a synthetic compositor process.
@@ -109,29 +130,12 @@ def run():
 
     before = snapshot_fb()
     # NO pixman fallback: test the real GBM/EGL GL renderer against card0.
-    original_weston = [
+    weston = start("weston", [
         "weston", "--backend=drm", "--renderer=gl",
         "--drm-device=card0", "--no-config",
         "--continue-without-input", "--idle-time=0",
         "--socket=wayland-tgos-gl",
-    ]
-    # Temporary real crash triage. Unmodified Alpine Weston is the inferior;
-    # GDB is only an observer; a backtrace is never an acceptance PASS.
-    debugger = shutil.which("gdb")
-    require(debugger is not None, "original Alpine GDB is missing")
-    print("TGOS_WESTON_GDB_CRASH_TRIAGE_ENABLED", flush=True)
-    command = [
-        "gdb", "-q", "-nx", "--batch",
-        "-ex", "set pagination off",
-        "-ex", "set confirm off",
-        "-ex", "handle SIGPIPE nostop noprint pass",
-        "-ex", "run",
-        "-ex", "bt 24",
-        "-ex", "info sharedlibrary",
-        "-ex", "info registers",
-        "--args", *original_weston,
-    ]
-    weston = start("Weston (GDB inferior)", command, LOG)
+    ], LOG)
     wait_for_socket(weston, Path("/run/user/0/wayland-tgos-gl"))
     print("TGOS_WESTON_WAYLAND_SOCKET_PASS", flush=True)
 
@@ -148,9 +152,15 @@ def run():
             "Weston fell back to Pixman; GPU compositor NOT proven")
     print("TGOS_WESTON_GL_VIRGL_PASS", flush=True)
 
-    # In this crash-triage profile the direct child is GDB, not Weston.
-    # The debugger's 'info sharedlibrary' and 'bt' are authoritative for
-    # the actual inferior; /proc/<gdb-pid>/maps would be misleading.
+    # Keep original Weston DSO mapping for offline symbolization if it
+    # exits before the first client. No local debugger/ptrace dependency.
+    try:
+        mapping = Path(f"/proc/{weston.pid}/maps").read_text(errors="replace")
+        print("TGOS_WESTON_MAPS_BEGIN", flush=True)
+        print(mapping[-18000:], flush=True)
+        print("TGOS_WESTON_MAPS_END", flush=True)
+    except OSError as error:
+        print(f"TGOS_WESTON_MAPS_UNAVAILABLE: {error}", flush=True)
 
     info = subprocess.run(["wayland-info"], env=ENV, capture_output=True,
                           text=True, timeout=15)
