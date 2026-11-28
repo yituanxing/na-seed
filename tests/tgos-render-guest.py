@@ -177,6 +177,45 @@ def getparam(fd, param):
 node = os.stat(RENDER)
 assert stat.S_ISCHR(node.st_mode), "renderD128 must be a real character device"
 assert os.major(node.st_rdev) == 226 and os.minor(node.st_rdev) == 128
+# Before exercising the already-proven VirGL node, verify that the SAME
+# ORIGINAL GPU owner now provides the real 2D KMS scanout used by the existing
+# NaSeed Xorg/Weston desktop. Never count a fabricated card0 as acceleration.
+card = os.open("/dev/dri/card0", os.O_RDWR | os.O_CLOEXEC)
+try:
+    st = os.fstat(card)
+    assert stat.S_ISCHR(st.st_mode) and os.major(st.st_rdev) == 226
+    assert os.minor(st.st_rdev) == 0
+    version = libdrm.drmGetVersion(card)
+    assert version, "Alpine original libdrm could not query the KMS owner"
+    try:
+        name = ctypes.string_at(version.contents.name, version.contents.name_len)
+        assert name == b"virtio_gpu", f"unexpected KMS owner: {name!r}"
+    finally:
+        libdrm.drmFreeVersion(version)
+    class_target = os.path.realpath("/sys/class/drm/card0")
+    render_target = os.path.realpath("/sys/class/drm/renderD128")
+    assert class_target.endswith("/drm/card0"), class_target
+    assert render_target.endswith("/drm/renderD128"), render_target
+    assert os.path.dirname(class_target) == os.path.dirname(render_target), (
+        f"DRM KMS and VirGL nodes don't belong to one PCI GPU: "
+        f"{class_target} vs {render_target}"
+    )
+    with open("/sys/class/drm/card0/device/vendor", "rt") as vf:
+        assert int(vf.read().strip(),16)==0x1AF4
+    print("TGOS_ALPINE_KMS_VIRGL_SAME_GPU_PCI_PASS", flush=True)
+    resources = bytearray(64)
+    fcntl.ioctl(card, 0xC04064A0, resources, True)
+    values=struct.unpack("=4Q8I", resources)
+    assert values[5:8] == (1,1,1), (
+        f"original Rust GPU scanout lacks real KMS CRTC/connector: {values!r}"
+    )
+    assert values[8:12] == (800,800,600,600), (
+        f"KMS framebuffer limits differ from original Rust scanout: {values!r}"
+    )
+    print("TGOS_ALPINE_ORIGINAL_GPU_KMS_RESOURCES_PASS", flush=True)
+finally:
+    os.close(card)
+
 with os.fdopen(os.open(RENDER, os.O_RDWR | os.O_CLOEXEC), "rb", buffering=0) as opened:
     fd = opened.fileno()
     # The library is the unchanged Alpine libdrm package, not a shim.
