@@ -621,9 +621,22 @@ int nas_virtio_gpu_driver_register(void) {
 #endif
     return nas_bus_driver_register(&gpu_driver);
 }
-unsigned nas_virtio_gpu_count(void) {return gpu.claimed?1U:0U;}
+unsigned nas_virtio_gpu_count(void) {
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+    extern unsigned nas_tgos_original_gpu_scanout_active(void);
+    return nas_tgos_original_gpu_scanout_active();
+#else
+    return gpu.claimed?1U:0U;
+#endif
+}
 void nas_virtio_gpu_get_scanout_state(struct nas_virtio_gpu_scanout_state *out) {
     if(!out)return;
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+    extern void nas_tgos_original_gpu_scanout_state(
+        struct nas_virtio_gpu_scanout_state *);
+    nas_tgos_original_gpu_scanout_state(out);
+    return;
+#endif
     *out=(struct nas_virtio_gpu_scanout_state){
         .dirty_serial=gpu.dirty_serial,
         .displayed_serial=gpu.displayed_serial,
