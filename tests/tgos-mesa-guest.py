@@ -243,6 +243,106 @@ assert all(abs(actual - goal) <= 2 for actual, goal in zip(rgba, (64, 128, 191, 
 )
 print("TGOS_MESA_GL_CLEAR_PIXELS_PASS", flush=True)
 
+# Shader/vertex/fragment pipeline acceptance, not only glClear. Compile
+# original GLES shaders in UNMODIFIED Alpine Mesa and upload a real VBO;
+# validate both triangle and background independently through QEMU VirGL.
+gles.glCreateShader.argtypes = [C.c_uint]
+gles.glCreateShader.restype = C.c_uint
+gles.glShaderSource.argtypes = [C.c_uint, C.c_int, C.POINTER(C.c_char_p), C.POINTER(C.c_int)]
+gles.glCompileShader.argtypes = [C.c_uint]
+gles.glGetShaderiv.argtypes = [C.c_uint, C.c_uint, C.POINTER(C.c_int)]
+gles.glGetShaderInfoLog.argtypes = [C.c_uint, C.c_int, C.POINTER(C.c_int), C.c_void_p]
+gles.glCreateProgram.argtypes = []
+gles.glCreateProgram.restype = C.c_uint
+gles.glAttachShader.argtypes = [C.c_uint, C.c_uint]
+gles.glLinkProgram.argtypes = [C.c_uint]
+gles.glGetProgramiv.argtypes = [C.c_uint, C.c_uint, C.POINTER(C.c_int)]
+gles.glGetProgramInfoLog.argtypes = [C.c_uint, C.c_int, C.POINTER(C.c_int), C.c_void_p]
+gles.glUseProgram.argtypes = [C.c_uint]
+gles.glGetAttribLocation.argtypes = [C.c_uint, C.c_char_p]
+gles.glGetAttribLocation.restype = C.c_int
+gles.glGenBuffers.argtypes = [C.c_int, C.POINTER(C.c_uint)]
+gles.glBindBuffer.argtypes = [C.c_uint, C.c_uint]
+gles.glBufferData.argtypes = [C.c_uint, C.c_size_t, C.c_void_p, C.c_uint]
+gles.glVertexAttribPointer.argtypes = [C.c_uint, C.c_int, C.c_uint, C.c_uint, C.c_int, C.c_void_p]
+gles.glEnableVertexAttribArray.argtypes = [C.c_uint]
+gles.glDrawArrays.argtypes = [C.c_uint, C.c_int, C.c_int]
+
+def compile_gles_shader(shader_type, source):
+    shader = gles.glCreateShader(shader_type)
+    assert shader, f"real Mesa glCreateShader failed: {gles.glGetError():#x}"
+    sources = (C.c_char_p * 1)(source)
+    gles.glShaderSource(shader, 1, sources, None)
+    gles.glCompileShader(shader)
+    compiled = C.c_int()
+    gles.glGetShaderiv(shader, 0x8B81, C.byref(compiled))  # GL_COMPILE_STATUS
+    if not compiled.value:
+        details = C.create_string_buffer(1024)
+        gles.glGetShaderInfoLog(shader, 1024, None, details)
+        raise AssertionError(f"original Mesa GLSL shader failed: {details.value!r}")
+    return shader
+
+vertex = compile_gles_shader(
+    0x8B31,  # GL_VERTEX_SHADER
+    b"attribute vec2 a_position;\n"
+    b"void main() { gl_Position=vec4(a_position,0.0,1.0); }\n",
+)
+fragment = compile_gles_shader(
+    0x8B30,  # GL_FRAGMENT_SHADER
+    b"precision mediump float;\n"
+    b"void main() { gl_FragColor=vec4(1.0,0.0,0.0,1.0); }\n",
+)
+program = gles.glCreateProgram()
+assert program, "Mesa glCreateProgram failed"
+gles.glAttachShader(program, vertex)
+gles.glAttachShader(program, fragment)
+gles.glLinkProgram(program)
+linked = C.c_int()
+gles.glGetProgramiv(program, 0x8B82, C.byref(linked))  # GL_LINK_STATUS
+if not linked.value:
+    details = C.create_string_buffer(1024)
+    gles.glGetProgramInfoLog(program, 1024, None, details)
+    raise AssertionError(f"original Mesa GLSL link failed: {details.value!r}")
+gles.glUseProgram(program)
+position = gles.glGetAttribLocation(program, b"a_position")
+assert position >= 0, "original Mesa failed to expose linked vertex attribute"
+
+# The VBO is a genuine GPU buffer managed by Alpine's original GLES and
+# NaSeed's original upstream VirtIO-GPU resource/transfer/fence backend.
+vertices = (C.c_float * 6)(-0.8, -0.8, 0.8, -0.8, 0.0, 0.8)
+vbo = C.c_uint()
+gles.glGenBuffers(1, C.byref(vbo))
+assert vbo.value != 0, "Mesa failed to allocate original GPU vertex buffer"
+gles.glBindBuffer(0x8892, vbo.value)  # GL_ARRAY_BUFFER
+gles.glBufferData(0x8892, C.sizeof(vertices), C.cast(vertices, C.c_void_p), 0x88E4)
+gles.glEnableVertexAttribArray(position)
+gles.glVertexAttribPointer(position, 2, 0x1406, 0, 0, C.c_void_p(0))
+assert gles.glGetError() == 0, "GLES2 VBO setup failed"
+print("TGOS_MESA_GLES2_SHADER_VBO_PASS", flush=True)
+
+gles.glDrawArrays(0x0004, 0, 3)  # GL_TRIANGLES
+gles.glFinish()
+assert gles.glGetError() == 0, "actual Mesa GPU triangle draw failed"
+
+triangle_pixel = (C.c_uint8 * 4)()
+background_pixel = (C.c_uint8 * 4)()
+gles.glReadPixels(31, 25, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE,
+                  C.cast(triangle_pixel, C.c_void_p))
+gles.glReadPixels(2, 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE,
+                  C.cast(background_pixel, C.c_void_p))
+assert gles.glGetError() == 0, "GLES2 GPU triangle readback failed"
+foreground = tuple(triangle_pixel)
+background = tuple(background_pixel)
+print("TGOS_MESA_GLES2_TRIANGLE_INSIDE: " + repr(foreground), flush=True)
+print("TGOS_MESA_GLES2_TRIANGLE_OUTSIDE: " + repr(background), flush=True)
+assert all(abs(c - goal) <= 2 for c, goal in zip(foreground, (255, 0, 0, 255))), (
+    f"original Mesa VirGL fragment shader did not shade triangle: {foreground}"
+)
+assert all(abs(c - goal) <= 2 for c, goal in zip(background, (64, 128, 191, 255))), (
+    f"triangle rasterization incorrectly changed background: {background}"
+)
+print("TGOS_MESA_GLES2_TRIANGLE_PIXELS_PASS", flush=True)
+
 egl.eglMakeCurrent(dpy, None, None, None)
 gbm.gbm_device_destroy(device)
 os.close(fd)
