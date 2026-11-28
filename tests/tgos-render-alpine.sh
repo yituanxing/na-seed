@@ -5,8 +5,20 @@ set -eu
 [ "$#" -eq 0 ] || { echo "usage: sh tests/tgos-render-alpine.sh" >&2; exit 2; }
 
 mesa_mode="${TGOS_MESA_PROBE:-0}"
+weston_mode="${TGOS_WESTON_PROBE:-0}"
 [ "$mesa_mode" = "0" ] || [ "$mesa_mode" = "1" ] || exit 2
-if [ "$mesa_mode" = "1" ]; then
+[ "$weston_mode" = "0" ] || [ "$weston_mode" = "1" ] || exit 2
+[ "$mesa_mode" = "0" ] || [ "$weston_mode" = "0" ] || {
+    echo "FAIL: Mesa and Weston profiles must be isolated" >&2
+    exit 2
+}
+if [ "$weston_mode" = "1" ]; then
+    work="$PWD/build/tgos-weston-alpine"
+    guest_script=tgos-weston-guest.py
+    extra_packages="mesa-dri-gallium mesa-egl mesa-gbm mesa-gles weston weston-backend-drm weston-shell-desktop weston-clients wayland-utils libseat seatd eudev xkeyboard-config"
+    memory=2048M
+    timeout_seconds=110
+elif [ "$mesa_mode" = "1" ]; then
     work="$PWD/build/tgos-mesa-alpine"
     guest_script=tgos-mesa-guest.py
     extra_packages="mesa-dri-gallium mesa-egl mesa-gbm mesa-gles"
@@ -43,7 +55,7 @@ docker run --rm -v "$root:/target" -e "MESA_EXTRA_PACKAGES=$extra_packages" alpi
       -X https://dl-cdn.alpinelinux.org/alpine/v3.23/community \
       add python3 libdrm $MESA_EXTRA_PACKAGES
 '
-sudo mkdir -p "$root/root" "$root/dev" "$root/proc" "$root/tmp"
+sudo mkdir -p "$root/root" "$root/dev" "$root/proc" "$root/tmp" "$root/run"
 sudo cp "tests/$guest_script" "$root/root/$guest_script"
 test -x "$root/usr/bin/python3"
 test -e "$root/usr/lib/libdrm.so.2"
@@ -88,7 +100,22 @@ cat "$work/serial.log"
     echo "FAIL: actual Alpine userspace did not exit 0, qemu=$rc" >&2
     exit 1
 }
-if [ "$mesa_mode" = "1" ]; then
+if [ "$weston_mode" = "1" ]; then
+    for marker in \
+        "TGOS_WESTON_SAME_GPU_NODES_READY" \
+        "TGOS_WESTON_WAYLAND_SOCKET_PASS" \
+        "TGOS_WESTON_GL_VIRGL_PASS" \
+        "TGOS_WESTON_WAYLAND_PROTOCOL_PASS" \
+        "TGOS_WESTON_REAL_CLIENT_PASS" \
+        "TGOS_WESTON_KMS_STAGING_PIXELS_PASS" \
+        "TGOS_WESTON_GL_DESKTOP_BRINGUP_PASS" \
+        "[PASS] cmdline userspace exit 0"; do
+        grep -Fq "$marker" "$work/serial.log" || {
+            echo "FAIL: real Weston GL acceptance missing $marker" >&2
+            exit 1
+        }
+    done
+elif [ "$mesa_mode" = "1" ]; then
     for marker in \
         "TGOS_MESA_GBM_RENDER_NODE_PASS" \
         "TGOS_MESA_REAL_SYSFS_PCI_PASS" \
@@ -141,7 +168,10 @@ if grep -Fq "[FAIL]" "$work/serial.log"; then
     echo "FAIL: NaSeed kernel printed failure" >&2
     exit 1
 fi
-if [ "$mesa_mode" = "1" ]; then
+if [ "$weston_mode" = "1" ]; then
+    echo "PASS: original Alpine Weston GL used VirGL and painted via the KMS staging path"
+    echo "NOTE: guest framebuffer staging is not yet a host QMP screenshot or zero-copy proof."
+elif [ "$mesa_mode" = "1" ]; then
     echo "PASS: original Alpine Mesa/EGL/GLES2 rendered verified pixels through QEMU VirGL"
 else
     echo "PASS: unmodified Alpine libdrm invoked NaSeed renderD128 and got actual QEMU capset"
