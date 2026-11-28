@@ -158,8 +158,18 @@ static int drm_file_open(unsigned slot,unsigned unit) {
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
     if(unit==128U)
         return nas_tgos_original_gpu_render_open((uint32_t)slot);
-#endif
+    /* The real primary and render nodes are the SAME original TGOS GPU.
+     * Mesa/Weston may submit real VirGL on the primary fd used for modeset.
+     * Keep one per-open-file upstream GPU context while KMS owns its master,
+     * framebuffer and page-flip state independently. */
+    int rc=nas_drm_kms_open(slot);
+    if(rc)return rc;
+    rc=nas_tgos_original_gpu_render_open((uint32_t)slot);
+    if(rc)nas_drm_kms_release(slot);
+    return rc;
+#else
     return nas_drm_kms_open(slot);
+#endif
 }
 static const struct nas_chrdev_provider drm_provider={
     .name="linux-drm-primary",.open=drm_file_open
@@ -178,6 +188,24 @@ static struct nas_chrdev_node render_node={
 static bool render_file(unsigned slot) {
     return slot<NAS_OPEN_FILE_LIMIT &&
            nas_open_files[slot].chrdev_node==&render_node;
+}
+/* Vendor commands are allowed on the GPU's primary fd too, as on Linux.
+ * Do not forward KMS, GEM_CLOSE or unrelated ioctls through this path. */
+static bool tgos_virtgpu_vendor_ioctl(uint64_t request) {
+    switch(request) {
+    case NAS_DRM_IOCTL_VIRTGPU_EXECBUFFER:
+    case NAS_DRM_IOCTL_VIRTGPU_WAIT:
+    case NAS_DRM_IOCTL_VIRTGPU_MAP:
+    case NAS_DRM_IOCTL_VIRTGPU_RESOURCE_CREATE:
+    case NAS_DRM_IOCTL_VIRTGPU_RESOURCE_INFO:
+    case NAS_DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST:
+    case NAS_DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST:
+    case NAS_DRM_IOCTL_VIRTGPU_GETPARAM:
+    case NAS_DRM_IOCTL_VIRTGPU_GET_CAPS:
+        return true;
+    default:
+        return false;
+    }
 }
 bool nas_drm_tgos_render_busy(void) {
     return render_node.pins!=0U;
@@ -593,6 +621,15 @@ void nas_drm_chrdev_release(unsigned slot) {
         return; /* Owns no KMS/GEM allocations yet. */
     }
 #endif
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+    /* Retire original host DMA/fences before dropping KMS/GEM frames.
+     * Render-node teardown already follows this order. */
+    int rc=nas_tgos_original_gpu_render_close((uint32_t)slot);
+    if(rc) {
+        nas_print("[TGOS PRIMARY GPU CONTEXT RETIRE FAIL] code=");
+        nas_dec((uint64_t)(-(int64_t)rc));nas_print("\n");
+    }
+#endif
     nas_drm_kms_release(slot);
     nas_drm_gem_file_release(slot);
 }
@@ -602,7 +639,7 @@ uint64_t nas_drm_chrdev_ioctl(uint64_t fd,uint64_t request,uint64_t user_arg) {
         return (uint64_t)-EBADF;
     unsigned slot=nas_current_task->fds->entries[fd].slot;
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
-    if(render_file(slot)) {
+    if(render_file(slot) || tgos_virtgpu_vendor_ioctl(request)) {
         if(!drm_present(128U))return (uint64_t)-ENODEV;
         if(request==NAS_DRM_IOCTL_VERSION)return drm_version(user_arg,true);
         if(request==NAS_DRM_IOCTL_GET_CAP)return drm_cap(user_arg,true);
@@ -639,7 +676,18 @@ uint64_t nas_drm_chrdev_ioctl(uint64_t fd,uint64_t request,uint64_t user_arg) {
         return dumb_map(slot,user_arg);
     if(request==NAS_DRM_IOCTL_MODE_DESTROY_DUMB)
         return dumb_destroy(slot,user_arg,false);
-    if(request==NAS_DRM_IOCTL_GEM_CLOSE)
+    if(request==NAS_DRM_IOCTL_GEM_CLOSE) {
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+        /* Per-file VirGL handles 1..16 are reserved. Dumb GEM handles
+         * start at 17 in this experimental kernel; never destroy an
+         * in-flight GPU BO with dumb_destroy before the host fence. */
+        struct nas_drm_gem_close req;
+        if(!nas_user_read_bytes(user_arg,(uint8_t *)&req,sizeof(req)))
+            return (uint64_t)-EFAULT;
+        if(req.handle>0U && req.handle<=NAS_TGOS_MAX_RENDER_BOS)
+            return render_gem_close(slot,user_arg);
+#endif
         return dumb_destroy(slot,user_arg,true);
+    }
     return nas_drm_kms_ioctl(slot,(uint32_t)request,user_arg);
 }
