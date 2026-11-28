@@ -8,6 +8,7 @@ import ctypes
 import errno
 import fcntl
 import mmap
+import select
 import os
 import stat
 import struct
@@ -59,6 +60,44 @@ def create_gpu_resource(fd, signed_request=False):
     found = struct.unpack("=4I", info)
     assert found == (handle, resource_id, 16384, 0), found
     return handle, resource_id
+
+def create_mesa_pipe_buffer(fd):
+    # Exact original Mesa 25.2.7 command/vertex PIPE_BUFFER workload from
+    # the failed EGL test: target=0, format=64, bind=0x80000, width=1MiB.
+    # This must be passed to ORIGINAL TGOSKits resource_create_3d; treating
+    # width as a texture pixel dimension incorrectly rejected it.
+    size = 1024 * 1024
+    request = bytearray(struct.pack("=14I", 0, 64, 0x80000, size, 1, 1,
+                                    1, 0, 0, 0, 0, 0, size, 0))
+    signed_ioctl(fd, RESOURCE_CREATE, request)
+    values = struct.unpack("=14I", request)
+    handle, resource = values[10], values[11]
+    assert handle and resource and values[12] == size
+    return handle, resource
+
+def exec_fence_fd_out(fd, command_ptr, handle):
+    # Original Mesa uses VIRTGPU_EXECBUF_FENCE_FD_OUT=0x2. The current
+    # synchronous NaSeed gate retires the REAL QEMU fence first, then
+    # returns a pollable signaled eventfd. This tests that compatibility
+    # object explicitly; it is NOT a full Linux sync_file implementation.
+    handles = (ctypes.c_uint32 * 1)(handle)
+    request = bytearray(struct.pack("=IIQQIiIIIIQQ", 2, 4,
+                  command_ptr, ctypes.addressof(handles), 1, -1,
+                  0, 0, 0, 0, 0, 0))
+    fcntl.ioctl(fd, EXECBUFFER, request, True)
+    result = struct.unpack("=IIQQIiIIIIQQ", request)
+    fence_fd = result[5]
+    assert fence_fd >= 0, f"FENCE_FD_OUT did not produce a valid FD: {fence_fd}"
+    try:
+        poll = select.poll()
+        poll.register(fence_fd, select.POLLIN)
+        ready = poll.poll(0)
+        assert ready and (ready[0][1] & select.POLLIN), (
+            "fence FD is not ready after actual upstream GPU completion"
+        )
+        assert struct.unpack("=Q", os.read(fence_fd, 8))[0] == 1
+    finally:
+        os.close(fence_fd)
 
 def map_gpu_resource(fd, handle, bytes_count=16384):
     # Standard VirtGPU MAP ioctl returns GEM fake mmap offset, NOT a physical
@@ -200,6 +239,11 @@ with os.fdopen(os.open(RENDER, os.O_RDWR | os.O_CLOEXEC), "rb", buffering=0) as 
     bo2, res2 = create_gpu_resource(fd, signed_request=True)
     print("TGOS_ALPINE_SIGNED_IOCTL_ABI_PASS", flush=True)
     assert bo1 != bo2 and res1 != res2
+    buffer_handle, buffer_resource = create_mesa_pipe_buffer(fd)
+    assert buffer_resource not in (res1, res2)
+    exec_fence_fd_out(fd, ctypes.addressof(nop), buffer_handle)
+    close_gpu_resource(fd, buffer_handle)
+    print("TGOS_ALPINE_MESA_PIPE_BUFFER_FENCE_FD_PASS", flush=True)
     mapped1 = map_gpu_resource(fd, bo1)
     mapped2 = map_gpu_resource(fd, bo2)
     sentinel = b"NaSeed-GPU-DMA-1"
