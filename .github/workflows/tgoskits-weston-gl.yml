@@ -1,0 +1,48 @@
+name: Experimental original Weston GL compositor via TGOSKits GPU
+on:
+  push:
+    branches: [experiment/tgoskits-weston-gl-20261129]
+    paths:
+      - "tests/tgos-weston-guest.py"
+      - "tests/tgos-render-alpine.sh"
+      - ".github/workflows/tgoskits-weston-gl.yml"
+      - "kernel/fs/drm_chrdev.c"
+      - "kernel/fs/drm_kms.c"
+      - "kernel/fs/drm_gem.c"
+      - "ports/tgoskits-drm-ffi/**"
+      - "Makefile"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: original-tgoskits-weston-gl-experiment
+  cancel-in-progress: true
+jobs:
+  genuine-alpine-weston-gl:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - name: QEMU VirGL and the pinned original Rust GPU toolchain
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends \
+            clang lld make binutils curl cpio xorriso ovmf \
+            qemu-system-x86 qemu-system-gui libvirglrenderer1 \
+            libegl1 libgl1-mesa-dri xvfb xauth
+          rustup toolchain install nightly-2026-11-13 --profile minimal \
+            --component rust-src --target x86_64-unknown-none
+          docker info >/dev/null
+      - name: Validate isolated Weston profile and test code
+        run: |
+          sh -n tests/tgos-render-alpine.sh
+          python3 -m py_compile tests/tgos-weston-guest.py
+      - name: Require actual original Weston GL, VirGL and visible KMS staging pixels
+        run: TGOS_WESTON_PROBE=1 sh tests/tgos-render-alpine.sh
+      - name: Preserve original Weston, seatd and guest kernel failures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tgos-weston-gl-real-alpine-serial
+          path: build/tgos-weston-alpine/serial.log
+          if-no-files-found: ignore
