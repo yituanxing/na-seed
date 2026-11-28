@@ -1,0 +1,24 @@
+name: Offline original Alpine Weston Mesa crash symbol audit
+on:
+  push:
+    branches: [experiment/tgoskits-weston-gl-20261129]
+    paths:
+      - "tests/tgos-weston-symbolize.py"
+      - ".github/workflows/tgoskits-weston-symbols.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  match-original-alpine-elf-segments:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use exact Alpine 3.23 Mesa 25.2.7 debug build, no guest or custom graphics
+        run: |
+          docker run --rm -v "$PWD:/naseed:ro" alpine:3.23 sh -euc '
+            apk add --no-cache --repository https://dl-cdn.alpinelinux.org/alpine/v3.23/main \
+              "mesa=25.2.7-r1" "mesa-dbg=25.2.7-r1" binutils python3
+            test -s /usr/lib/libgallium-25.2.7.so
+            python3 /naseed/tests/tgos-weston-symbolize.py
+          '
