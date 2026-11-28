@@ -310,6 +310,17 @@ static uint64_t render_getparam(uint64_t arg) {
  * Unsupported fence-fd, syncobj and ring modes fail explicitly.
  * The TGOSKits control queue performs the real GPU submit+fence wait.
  */
+/* This diagnostic is confined to the opt-in original-GPU experiment.
+ * Mesa's "got error from kernel" message does not tell us which ioctl failed.
+ * Always print the exact rejected request and parameters BEFORE returning;
+ * do not relax resource/BO validation to make tests pass. */
+static void render_ioctl_reject(uint32_t request,int error) {
+    nas_print("[TGOS DRM IOCTL REJECT] cmd=");
+    nas_hex((uint64_t)request);
+    nas_print(" errno=");
+    nas_dec((uint64_t)(-(int64_t)error));
+    nas_print("\n");
+}
 static uint64_t render_execbuffer(unsigned slot,uint64_t arg) {
     struct nas_drm_virtgpu_execbuffer req;
     if(!nas_user_read_bytes(arg,(uint8_t *)&req,sizeof(req)))
@@ -319,8 +330,16 @@ static uint64_t render_execbuffer(unsigned slot,uint64_t arg) {
        (req.num_bo_handles!=0U && req.bo_handles==0) ||
        req.ring_idx || req.syncobj_stride ||
        req.num_in_syncobjs || req.num_out_syncobjs ||
-       req.in_syncobjs || req.out_syncobjs)
+       req.in_syncobjs || req.out_syncobjs) {
+        nas_print("[TGOS EXECBUFFER UNSUPPORTED] flags=");
+        nas_hex(req.flags);
+        nas_print(" bos=");nas_dec(req.num_bo_handles);
+        nas_print(" ring=");nas_dec(req.ring_idx);
+        nas_print(" in=");nas_dec(req.num_in_syncobjs);
+        nas_print(" out=");nas_dec(req.num_out_syncobjs);
+        nas_print("\n");
         return (uint64_t)-EOPNOTSUPP;
+    }
     if(!req.size || req.size>NAS_TGOS_MAX_RENDER_COMMAND ||
        (req.size&3U) || !req.command)
         return (uint64_t)-EINVAL;
@@ -337,6 +356,7 @@ static uint64_t render_execbuffer(unsigned slot,uint64_t arg) {
     }
     int rc=nas_tgos_original_gpu_render_exec((uint32_t)slot,
                 command,req.size,bo_handles,req.num_bo_handles);
+    if(rc)render_ioctl_reject(NAS_DRM_IOCTL_VIRTGPU_EXECBUFFER,rc);
     if(!nas_heap_free(command))__builtin_trap();
     return (uint64_t)(int64_t)rc;
 }
@@ -367,7 +387,16 @@ static uint64_t render_resource_create(unsigned slot,uint64_t arg) {
     uint32_t handle=0,resource=0;
     int rc=nas_tgos_original_gpu_render_resource_create((uint32_t)slot,
                                                     &req,&handle,&resource);
-    if(rc)return (uint64_t)(int64_t)rc;
+    if(rc) {
+        render_ioctl_reject(NAS_DRM_IOCTL_VIRTGPU_RESOURCE_CREATE,rc);
+        nas_print("[TGOS RESOURCE_CREATE REJECT] target=");nas_dec(req.target);
+        nas_print(" format=");nas_dec(req.format);
+        nas_print(" bind=");nas_hex(req.bind);
+        nas_print(" width=");nas_dec(req.width);
+        nas_print(" height=");nas_dec(req.height);
+        nas_print(" bytes=");nas_dec(req.size);nas_print("\n");
+        return (uint64_t)(int64_t)rc;
+    }
     req.bo_handle=handle;
     req.res_handle=resource;
     if(nas_user_write_bytes(arg,(const uint8_t *)&req,sizeof(req)))return 0;
@@ -415,8 +444,11 @@ static uint64_t render_transfer(unsigned slot,uint64_t arg,uint32_t to_host) {
     struct nas_drm_virtgpu_transfer req;
     if(!nas_user_read_bytes(arg,(uint8_t *)&req,sizeof(req)))
         return (uint64_t)-EFAULT;
-    return (uint64_t)(int64_t)
-        nas_tgos_original_gpu_render_transfer((uint32_t)slot,&req,to_host);
+    int rc=nas_tgos_original_gpu_render_transfer((uint32_t)slot,&req,to_host);
+    if(rc)render_ioctl_reject(
+        to_host?NAS_DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST:
+                NAS_DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST,rc);
+    return (uint64_t)(int64_t)rc;
 }
 static uint64_t render_gem_close(unsigned slot,uint64_t arg) {
     struct nas_drm_gem_close req;
@@ -556,6 +588,7 @@ uint64_t nas_drm_chrdev_ioctl(uint64_t fd,uint64_t request,uint64_t user_arg) {
             return render_getparam(user_arg);
         if(request==NAS_DRM_IOCTL_VIRTGPU_GET_CAPS)
             return render_getcaps(user_arg);
+        render_ioctl_reject((uint32_t)request,-EOPNOTSUPP);
         return (uint64_t)-EOPNOTSUPP; /* No pretend GPU rendering. */
     }
 #endif
