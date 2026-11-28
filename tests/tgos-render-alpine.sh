@@ -96,6 +96,8 @@ if [ "$mesa_mode" = "1" ]; then
         "TGOS_MESA_EGL_INITIALIZE_PASS" \
         "TGOS_MESA_VIRGL_RENDERER_PASS" \
         "TGOS_MESA_GL_CLEAR_PIXELS_PASS" \
+        "TGOS_MESA_GLES2_SHADER_VBO_PASS" \
+        "TGOS_MESA_GLES2_TRIANGLE_PIXELS_PASS" \
         "TGOS_MESA_REAL_APPLICATION_PASS" \
         "[PASS] cmdline userspace exit 0"; do
         grep -Fq "$marker" "$work/serial.log" || {
