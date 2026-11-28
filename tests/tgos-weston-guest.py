@@ -109,12 +109,29 @@ def run():
 
     before = snapshot_fb()
     # NO pixman fallback: test the real GBM/EGL GL renderer against card0.
-    weston = start("weston", [
+    original_weston = [
         "weston", "--backend=drm", "--renderer=gl",
         "--drm-device=card0", "--no-config",
         "--continue-without-input", "--idle-time=0",
         "--socket=wayland-tgos-gl",
-    ], LOG)
+    ]
+    # Temporary real crash triage. Unmodified Alpine Weston is the inferior;
+    # GDB is only an observer; a backtrace is never an acceptance PASS.
+    debugger = shutil.which("gdb")
+    require(debugger is not None, "original Alpine GDB is missing")
+    print("TGOS_WESTON_GDB_CRASH_TRIAGE_ENABLED", flush=True)
+    command = [
+        "gdb", "-q", "-nx", "--batch",
+        "-ex", "set pagination off",
+        "-ex", "set confirm off",
+        "-ex", "handle SIGPIPE nostop noprint pass",
+        "-ex", "run",
+        "-ex", "bt 24",
+        "-ex", "info sharedlibrary",
+        "-ex", "info registers",
+        "--args", *original_weston,
+    ]
+    weston = start("Weston (GDB inferior)", command, LOG)
     wait_for_socket(weston, Path("/run/user/0/wayland-tgos-gl"))
     print("TGOS_WESTON_WAYLAND_SOCKET_PASS", flush=True)
 
@@ -131,16 +148,9 @@ def run():
             "Weston fell back to Pixman; GPU compositor NOT proven")
     print("TGOS_WESTON_GL_VIRGL_PASS", flush=True)
 
-    # Snapshot the REAL original process mapping before any fault: the kernel
-    # logs user RIP but the faulting ELF/DSO cannot be identified from RIP
-    # alone. Keep a diagnostic, not a simulated renderer or a success marker.
-    try:
-        mapping = Path(f"/proc/{weston.pid}/maps").read_text(errors="replace")
-        print("TGOS_WESTON_MAPS_BEGIN", flush=True)
-        print(mapping[-18000:], flush=True)
-        print("TGOS_WESTON_MAPS_END", flush=True)
-    except OSError as error:
-        print(f"TGOS_WESTON_MAPS_UNAVAILABLE: {error}", flush=True)
+    # In this crash-triage profile the direct child is GDB, not Weston.
+    # The debugger's 'info sharedlibrary' and 'bt' are authoritative for
+    # the actual inferior; /proc/<gdb-pid>/maps would be misleading.
 
     info = subprocess.run(["wayland-info"], env=ENV, capture_output=True,
                           text=True, timeout=15)
