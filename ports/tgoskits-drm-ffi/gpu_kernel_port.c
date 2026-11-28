@@ -6,6 +6,8 @@
 #include "gpu_pci_identity.h"
 #include "../../kernel/drivers/core/bus.h"
 #include "../../kernel/fs/drm_chrdev.h"
+#include "../../kernel/drivers/display/display.h"
+#include "../../kernel/drivers/display/virtio_gpu.h"
 #include "../../kernel/drivers/virtio/transport.h"
 #include "../../kernel/drivers/port/dma.h"
 #include "../../kernel/mm/frame.h"
@@ -181,7 +183,80 @@ extern int nas_tgos_original_gpu_probe(const void *,uint32_t *);
 extern int nas_tgos_original_gpu_shutdown(void);
 static struct nas_bus_device *gpu_owner;
 static bool gpu_claimed;
+static bool scanout_registered,scanout_dirty;
+static uint64_t scanout_dirty_serial,scanout_presented_serial;
+#define TGOS_SCANOUT_WIDTH 800U
+#define TGOS_SCANOUT_HEIGHT 600U
+#define TGOS_SCANOUT_PITCH 3200U
+#define TGOS_SCANOUT_BYTES (TGOS_SCANOUT_HEIGHT*TGOS_SCANOUT_PITCH)
+extern int nas_tgos_original_gpu_scanout_setup(void);
+extern int nas_tgos_original_gpu_scanout_copy(uintptr_t offset,
+                                               uint8_t *buf,size_t len,
+                                               uint32_t is_write);
+extern int nas_tgos_original_gpu_scanout_present(void);
+extern bool nas_drm_tgos_card_busy(void);
+
+static uint64_t scanout_read_at(struct nas_display_device *d,uint64_t offset,
+                                 uint8_t *dst,uint64_t bytes) {
+    (void)d;
+    if(!scanout_registered || !dst || !bytes ||
+       offset>TGOS_SCANOUT_BYTES || bytes>TGOS_SCANOUT_BYTES-offset ||
+       bytes>INT32_MAX)return 0;
+    int rc=nas_tgos_original_gpu_scanout_copy((uintptr_t)offset,dst,
+                                              (size_t)bytes,0);
+    return rc<0?0:(uint64_t)rc;
+}
+static uint64_t scanout_write_at(struct nas_display_device *d,uint64_t offset,
+                                  const uint8_t *src,uint64_t bytes) {
+    (void)d;
+    if(!scanout_registered || !src || !bytes ||
+       offset>TGOS_SCANOUT_BYTES || bytes>TGOS_SCANOUT_BYTES-offset ||
+       bytes>INT32_MAX)return 0;
+    int rc=nas_tgos_original_gpu_scanout_copy((uintptr_t)offset,
+                                 (uint8_t *)(uintptr_t)src,(size_t)bytes,1);
+    if(rc>0) {
+        ++scanout_dirty_serial;
+        scanout_dirty=true;
+    }
+    return rc<0?0:(uint64_t)rc;
+}
+static int scanout_present(struct nas_display_device *d) {
+    (void)d;
+    if(!scanout_registered)return -ENODEV;
+    if(!scanout_dirty)return 0;
+    int rc=nas_tgos_original_gpu_scanout_present();
+    if(rc)return rc;
+    // VirtIoGpu::flush and wait_idle consumed REAL 2D completion.
+    scanout_presented_serial=scanout_dirty_serial;
+    scanout_dirty=false;
+    return 0;
+}
+static const struct nas_display_ops scanout_ops={
+    .read_at=scanout_read_at,.write_at=scanout_write_at,
+    .present=scanout_present
+};
+static struct nas_display_device scanout_display={
+    .name="TGOSKits original VirtIO-GPU 2D/3D",
+    .mode={.width=TGOS_SCANOUT_WIDTH,.height=TGOS_SCANOUT_HEIGHT,
+           .pitch=TGOS_SCANOUT_PITCH,.bpp=32,
+           .red_size=8,.red_shift=16,.green_size=8,.green_shift=8,
+           .blue_size=8,.blue_shift=0},
+    .ops=&scanout_ops
+};
 unsigned nas_tgos_original_gpu_active(void) { return gpu_claimed?1U:0U; }
+unsigned nas_tgos_original_gpu_scanout_active(void) {
+    return gpu_claimed && scanout_registered &&
+           nas_display_primary()==&scanout_display;
+}
+void nas_tgos_original_gpu_scanout_state(struct nas_virtio_gpu_scanout_state *out) {
+    if(!out)return;
+    *out=(struct nas_virtio_gpu_scanout_state){
+        .dirty_serial=scanout_dirty_serial,
+        .displayed_serial=scanout_presented_serial,
+        .dirty=scanout_dirty,.busy=false,
+        .ready=nas_tgos_original_gpu_scanout_active()!=0
+    };
+}
 /* Real device ownership and PCI config are borrowed from the common bus.
  * Never guess QEMU BDF or invent vendor/device IDs to satisfy Mesa.
  * A pending unbind keeps its owner pinned until all render Files retire. */
@@ -222,8 +297,28 @@ static int probe(struct nas_bus_device *dev) {
         nas_dec((uint64_t)(-((int64_t)rc)));nas_print("\n");
         return rc;
     }
+    /* Publish the imported driver's own REAL resource/SET_SCANOUT to the
+     * existing NaSeed DisplayDevice class. DRM card0 KMS and renderD128 now
+     * share ONE Rust GPU queue owner; the old 2D C driver stays unbound. */
+    rc=nas_tgos_original_gpu_scanout_setup();
+    if(rc) {
+        (void)nas_tgos_original_gpu_shutdown();
+        nas_print("[TGOS ORIGINAL GPU SCANOUT FAIL] error=");
+        nas_dec((uint64_t)(-((int64_t)rc)));nas_print("\n");
+        return rc;
+    }
+    if(!nas_display_boot_takeover(&scanout_display) &&
+       !nas_display_register_primary(&scanout_display)) {
+        (void)nas_tgos_original_gpu_shutdown();
+        return -EBUSY;
+    }
+    scanout_registered=true;
+    scanout_dirty=false;
+    scanout_dirty_serial=1;
+    scanout_presented_serial=1;
     gpu_owner=dev;
     gpu_claimed=true;
+    nas_print("[TGOS ORIGINAL GPU 2D SCANOUT READY] width=800 height=600 original-driver=1\n");
     nas_print("[TGOS ORIGINAL GPU 3D RESOURCE FENCE PASS] capset_id=");
     nas_dec(capset_id);
     nas_print(" original-res3d-submit3d-fence=1 render-node=caps-only\n");
@@ -231,10 +326,17 @@ static int probe(struct nas_bus_device *dev) {
 }
 static int remove_gpu(struct nas_bus_device *dev) {
     if(!gpu_claimed || gpu_owner!=dev)return -ENODEV;
-    if(nas_drm_tgos_render_busy())return -EBUSY;
+    if(nas_drm_tgos_render_busy() || nas_drm_tgos_card_busy())
+        return -EBUSY;
+    if(scanout_registered) {
+        int removed=nas_display_unregister_primary(&scanout_display);
+        if(removed)return removed;
+        scanout_registered=false;
+    }
     int rc=nas_tgos_original_gpu_shutdown();
     if(rc)return rc;
     gpu_owner=NULL;gpu_claimed=false;
+    scanout_dirty=false;
     return 0;
 }
 static const struct nas_bus_driver tgos_driver={
