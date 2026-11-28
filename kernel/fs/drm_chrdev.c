@@ -656,6 +656,15 @@ uint64_t nas_drm_chrdev_ioctl(uint64_t fd,uint64_t request,uint64_t user_arg) {
     uint64_t upper=request>>32;
     if(upper!=0U && upper!=UINT32_MAX)return (uint64_t)-ENOTTY;
     request=(uint32_t)request;
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+    /* Bounded real Weston ABI trace. A post-fault syscall ring does not
+     * distinguish a rejected ioctl from a userspace crash before return. */
+    static unsigned ioctl_trace;
+    if(ioctl_trace++<96U) {
+        nas_print("[TGOS DRM IOCTL ENTER] fd=");nas_dec(fd);
+        nas_print(" cmd=");nas_hex(request);nas_print("\n");
+    }
+#endif
     if(fd>=NAS_FD_LIMIT ||
        nas_current_task->fds->entries[fd].kind!=FD_DRM)
         return (uint64_t)-EBADF;
