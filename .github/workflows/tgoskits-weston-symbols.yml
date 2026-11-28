@@ -22,3 +22,14 @@ jobs:
             test -s /usr/lib/libgallium-25.2.7.so
             python3 /naseed/tests/tgos-weston-symbolize.py
           '
+      - name: Inspect verified original Mesa 25.2.7 DRI backbuffer allocation source
+        run: |
+          curl -fLsS --retry 3 -o /tmp/mesa-25.2.7.tar.xz \
+            https://mesa.freedesktop.org/archive/mesa-25.2.7.tar.xz
+          printf '%s  %s\n' \
+            b40232a642011820211aab5a9cdf754e106b0bce15044bc4496b0ac9615892ad \
+            /tmp/mesa-25.2.7.tar.xz | sha256sum -c -
+          tar -xJOf /tmp/mesa-25.2.7.tar.xz \
+            mesa-25.2.7/src/gallium/frontends/dri/dri2.c | \
+            nl -ba | sed -n '185,315p'
+          echo 'Verified original Mesa 25.2.7 source; diagnostic only'
