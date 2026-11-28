@@ -6,6 +6,7 @@
 #include "devfs.h"
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
 #include "../../ports/tgoskits-drm-ffi/gpu_pci_identity.h"
+extern unsigned nas_tgos_original_gpu_scanout_active(void);
 #endif
 #include "../errno.h"
 #include "../mm/frame.h"
@@ -694,6 +695,8 @@ enum {
     SYS_GPU_DRM_DIR, SYS_GPU_RENDER_DIR, SYS_GPU_RENDER_DEV,
     SYS_GPU_RENDER_UEVENT, SYS_GPU_RENDER_DEVICE,
     SYS_GPU_RENDER_SUBSYSTEM, SYS_GPU_CLASS_LINK, SYS_GPU_CHAR_LINK,
+    SYS_GPU_CARD_DIR, SYS_GPU_CARD_DEV, SYS_GPU_CARD_UEVENT,
+    SYS_GPU_CARD_DEVICE, SYS_GPU_CARD_SUBSYSTEM,
 #endif
     SYS_NODE_COUNT
 };
@@ -799,6 +802,13 @@ static const struct sys_entry sys_entries[SYS_NODE_COUNT]={
         "../../../../../class/drm",SYS_LINK}
     ,[SYS_GPU_CLASS_LINK]={SYS_CLASS_DRM,"renderD128",0,SYS_LINK}
     ,[SYS_GPU_CHAR_LINK]={SYS_DEV_CHAR,"226:128",0,SYS_LINK}
+    ,[SYS_GPU_CARD_DIR]={SYS_GPU_DRM_DIR,"card0",0,SYS_DIR}
+    ,[SYS_GPU_CARD_DEV]={SYS_GPU_CARD_DIR,"dev","226:0\n",SYS_FILE}
+    ,[SYS_GPU_CARD_UEVENT]={SYS_GPU_CARD_DIR,"uevent",
+       "MAJOR=226\nMINOR=0\nDEVNAME=dri/card0\nDEVTYPE=drm_minor\n",SYS_FILE}
+    ,[SYS_GPU_CARD_DEVICE]={SYS_GPU_CARD_DIR,"device","../..",SYS_LINK}
+    ,[SYS_GPU_CARD_SUBSYSTEM]={SYS_GPU_CARD_DIR,"subsystem",
+        "../../../../../class/drm",SYS_LINK}
 #endif
 };
 /* The registered DisplayDevice is the owner of the fbdev endpoint,
@@ -809,7 +819,9 @@ static bool sys_entry_visible(unsigned id) {
     if(id>=SYS_CLASS_GRAPHICS && id<=SYS_DISPLAY_SUBSYSTEM)
         return nas_display_primary()!=NULL;
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
-    if(id>=SYS_GPU_BUS && id<=SYS_GPU_CHAR_LINK) {
+    if(id>=SYS_GPU_BUS && id<=SYS_GPU_CARD_SUBSYSTEM) {
+        if(id>=SYS_GPU_CARD_DIR && id<=SYS_GPU_CARD_SUBSYSTEM &&
+           !nas_tgos_original_gpu_scanout_active())return false;
         struct nas_tgos_gpu_pci_identity identity;
         return nas_tgos_original_gpu_pci_identity(&identity)==0;
     }
@@ -817,6 +829,11 @@ static bool sys_entry_visible(unsigned id) {
         struct nas_tgos_gpu_pci_identity identity;
         return nas_tgos_original_gpu_pci_identity(&identity)==0;
     }
+    /* With the original Rust owner, card0 must be linked to the actual
+     * PCI function; the old virtual-only 2D class object is not the owner. */
+    if(id>=SYS_VIRTUAL_DRM && id<=SYS_DRM_SUBSYSTEM)return false;
+    if(id==SYS_DRM_LINK || id==SYS_DEV_CHAR_DRM_LINK)
+        return nas_tgos_original_gpu_scanout_active()!=0;
 #endif
     if(id>=SYS_CLASS_DRM && id<=SYS_DEV_CHAR_DRM_LINK) {
 #ifdef NAS_ENABLE_VIRTIO_GPU
@@ -1153,7 +1170,8 @@ static int sys_gpu_pci_text(unsigned id,char out[256]) {
 static int sys_gpu_link(unsigned id,char target[256]) {
     unsigned n=0;target[0]=0;
     if(id!=SYS_GPU_CLASS_LINK && id!=SYS_GPU_CHAR_LINK &&
-       id!=SYS_GPU_BUS_PCI_LINK)return -EINVAL;
+       id!=SYS_GPU_BUS_PCI_LINK && id!=SYS_DRM_LINK &&
+       id!=SYS_DEV_CHAR_DRM_LINK)return -EINVAL;
     char root[256],bdf[256];
     if(sys_gpu_pci_name(SYS_GPU_PCI_ROOT,root) ||
        sys_gpu_pci_name(SYS_GPU_PCI_DEVICE,bdf))return -ESTALE;
@@ -1163,7 +1181,10 @@ static int sys_gpu_link(unsigned id,char target[256]) {
        sys_append(target,&n,"/") ||
        sys_append(target,&n,bdf))return -ENAMETOOLONG;
     if(id!=SYS_GPU_BUS_PCI_LINK &&
-       sys_append(target,&n,"/drm/renderD128"))return -ENAMETOOLONG;
+       (sys_append(target,&n,"/drm/") ||
+        sys_append(target,&n,
+           (id==SYS_DRM_LINK || id==SYS_DEV_CHAR_DRM_LINK)
+             ?"card0":"renderD128")))return -ENAMETOOLONG;
     return (int)n;
 }
 static bool sys_gpu_dynamic(unsigned id) {
@@ -1717,7 +1738,8 @@ static int sys_readlink(const struct nas_fs_node *node,char target[256]) {
     int id=sys_id(node);
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
     if(id==SYS_GPU_CLASS_LINK || id==SYS_GPU_CHAR_LINK ||
-       id==SYS_GPU_BUS_PCI_LINK)
+       id==SYS_GPU_BUS_PCI_LINK || id==SYS_DRM_LINK ||
+       id==SYS_DEV_CHAR_DRM_LINK)
         return sys_gpu_link((unsigned)id,target);
 #endif
     if(id>=0 && sys_entry_link((unsigned)id)) {
