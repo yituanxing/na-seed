@@ -42,6 +42,7 @@ extern int nas_tgos_drm_check_original_abi(void);
 #define NAS_DRM_IOCTL_VIRTGPU_GET_CAPS UINT32_C(0xc0186449)
 #define NAS_TGOS_MAX_CAPSET_BYTES 65536U
 extern unsigned nas_tgos_original_gpu_active(void);
+extern unsigned nas_tgos_original_gpu_scanout_active(void);
 extern int nas_tgos_original_gpu_render_open(uint32_t slot);
 extern int nas_tgos_original_gpu_render_close(uint32_t slot);
 extern int nas_tgos_original_gpu_render_exec(uint32_t slot,
@@ -145,7 +146,9 @@ _Static_assert(sizeof(struct nas_drm_gem_close)==8U,"DRM GEM close");
 
 static bool drm_present(unsigned unit) {
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
-    return unit==128U && nas_tgos_original_gpu_active()!=0U;
+    return nas_tgos_original_gpu_active()!=0U &&
+           (unit==128U ||
+            (unit==0U && nas_tgos_original_gpu_scanout_active()!=0U));
 #else
     return unit==0U && nas_virtio_gpu_count()!=0U;
 #endif
@@ -180,7 +183,6 @@ bool nas_drm_tgos_render_busy(void) {
     return render_node.pins!=0U;
 }
 #endif
-#if !defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
 static struct nas_chrdev_node drm_node={
     .path="/dev/dri/card0",
     .info={
@@ -189,6 +191,8 @@ static struct nas_chrdev_node drm_node={
     },
     .present=drm_present,.provider=&drm_provider
 };
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+bool nas_drm_tgos_card_busy(void) {return drm_node.pins!=0U;}
 #endif
 int nas_drm_chrdev_init(void) {
 #if defined(NAS_EXPERIMENT_TGOS_DRM_FFI)
@@ -205,9 +209,14 @@ int nas_drm_chrdev_init(void) {
     nas_print("[TGOS ORIGINAL DRM ABI PASS]\n");
 #endif
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
-    /* The old card0 would not have a real scanout owner here; do not make
-     * a dead card0 visible or advertise imaginary KMS capabilities. */
-    return nas_chrdev_node_register(&render_node);
+    /* Both nodes are on one ORIGINAL TGOSKits PCI GPU owner. card0 is
+     * published only once real Rust SET_SCANOUT/DisplayDevice is live.
+     * If either publication fails, leave no phantom device behind. */
+    int rc=nas_chrdev_node_register(&render_node);
+    if(rc)return rc;
+    rc=nas_chrdev_node_register(&drm_node);
+    if(rc)(void)nas_chrdev_node_unregister(&render_node);
+    return rc;
 #else
     return nas_chrdev_node_register(&drm_node);
 #endif
