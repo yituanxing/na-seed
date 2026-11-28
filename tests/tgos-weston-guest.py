@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""Fail-closed test of UNMODIFIED Alpine Weston GL on NaSeed TGOSKits VirtIO-GPU.
+
+This is an exploratory runtime gate, not an assertion that accelerated Weston
+works. Never allow Weston to silently switch to Pixman or software GL.
+"""
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+ENV = os.environ.copy()
+ENV.update({
+    "HOME": "/root", "USER": "root", "LOGNAME": "root",
+    "XDG_RUNTIME_DIR": "/run/user/0",
+    "XDG_SESSION_TYPE": "wayland",
+    "WAYLAND_DISPLAY": "wayland-tgos-gl",
+    "XKB_CONFIG_ROOT": "/usr/share/X11/xkb",
+    "LIBSEAT_BACKEND": "seatd",
+    "LIBGL_ALWAYS_SOFTWARE": "0",
+    "MESA_LOADER_DRIVER_OVERRIDE": "virtio_gpu",
+    "EGL_PLATFORM": "gbm",
+    "NO_AT_BRIDGE": "1",
+})
+ENV.pop("DISPLAY", None)
+LOG = Path("/run/tgos-weston.log")
+SEAT_LOG = Path("/run/tgos-seatd.log")
+PROCS = []
+
+
+def show_file(path):
+    try:
+        text = path.read_text(errors="replace")
+        print(f"=== {path} ({len(text)} bytes) ===", flush=True)
+        print(text[-18000:], flush=True)
+    except OSError as error:
+        print(f"Cannot read {path}: {error}", flush=True)
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def start(name, command, logfile):
+    path = shutil.which(command[0])
+    require(path is not None, f"missing original Alpine {name} executable: {command[0]}")
+    stream = logfile.open("wb")
+    try:
+        proc = subprocess.Popen([path, *command[1:]], env=ENV,
+                                stdin=subprocess.DEVNULL,
+                                stdout=stream, stderr=subprocess.STDOUT)
+    finally:
+        stream.close()
+    PROCS.append(proc)
+    print(f"TGOS_WESTON_LAUNCH {name} pid={proc.pid}", flush=True)
+    return proc
+
+
+def wait_for_socket(proc, path, seconds=25):
+    until = time.monotonic() + seconds
+    while time.monotonic() < until:
+        if path.is_socket() and proc.poll() is None:
+            return
+        if proc.poll() is not None:
+            break
+        time.sleep(0.25)
+    raise RuntimeError(f"Weston did not expose real Wayland socket (exit={proc.poll()})")
+
+
+def snapshot_fb():
+    # This is the EXISTING 2D staging framebuffer, NOT proof of QMP scanout.
+    with open("/dev/fb0", "rb", buffering=0) as stream:
+        buf = stream.read(800 * 600 * 4)
+    require(len(buf) == 800 * 600 * 4,
+            f"unexpected original 800x600 display framebuffer bytes={len(buf)}")
+    return buf
+
+
+def run():
+    for name in ("card0", "renderD128"):
+        path = Path("/dev/dri") / name
+        require(path.exists(), f"original TGOSKits GPU device missing: {path}")
+    print("TGOS_WESTON_SAME_GPU_NODES_READY", flush=True)
+
+    # The Mesa-only cpio fixture was intentionally read-only. Weston and seatd
+    # require actual writable UNIX socket directories; do not hard-code a fake
+    # Wayland socket or create a synthetic compositor process.
+    subprocess.run(["mount", "-t", "tmpfs", "tmpfs", "/run"],
+                   check=True, capture_output=True)
+    Path("/run/user/0").mkdir(parents=True)
+    Path("/run/user/0").chmod(0o700)
+    Path("/run/udev").mkdir()
+    Path("/run/seatd").mkdir()
+    Path("/tmp").mkdir(exist_ok=True)
+
+    if shutil.which("udevadm"):
+        for event in Path("/sys/class/input").glob("event*"):
+            subprocess.run(["udevadm", "test", str(event)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=8, check=False)
+
+    seat = start("seatd", ["seatd", "-g", "root", "-l", "info"], SEAT_LOG)
+    time.sleep(1.0)
+    require(seat.poll() is None, f"original seatd exited: {seat.poll()}")
+
+    before = snapshot_fb()
+    # NO pixman fallback: test the real GBM/EGL GL renderer against card0.
+    weston = start("weston", [
+        "weston", "--backend=drm", "--renderer=gl",
+        "--drm-device=card0", "--no-config",
+        "--continue-without-input", "--idle-time=0",
+        "--socket=wayland-tgos-gl",
+    ], LOG)
+    wait_for_socket(weston, Path("/run/user/0/wayland-tgos-gl"))
+    print("TGOS_WESTON_WAYLAND_SOCKET_PASS", flush=True)
+
+    original_log = LOG.read_text(errors="replace")
+    renderer_match = re.search(r"GL renderer:\s*(.+)", original_log, re.I)
+    require(renderer_match is not None,
+            "Weston started without declaring a real GL renderer")
+    renderer = renderer_match.group(1).strip()
+    print("TGOS_WESTON_GL_RENDERER: " + renderer, flush=True)
+    require("virgl" in renderer.lower() and "llvmpipe" not in
+            renderer.lower().split("virgl", 1)[0],
+            "Weston did not use Mesa's guest VirGL renderer")
+    require("pixman renderer" not in original_log.lower(),
+            "Weston fell back to Pixman; GPU compositor NOT proven")
+    print("TGOS_WESTON_GL_VIRGL_PASS", flush=True)
+
+    info = subprocess.run(["wayland-info"], env=ENV, capture_output=True,
+                          text=True, timeout=15)
+    require(info.returncode == 0 and "wl_compositor" in info.stdout
+            and "xdg_wm_base" in info.stdout,
+            f"original wayland-info registry failed: {info.returncode}; "
+            f"{info.stdout[-2500:]} {info.stderr[-2500:]}")
+    print("TGOS_WESTON_WAYLAND_PROTOCOL_PASS", flush=True)
+
+    client = start("wayland client", ["weston-simple-shm"],
+                   Path("/run/tgos-weston-client.log"))
+    time.sleep(2.5)
+    require(client.poll() is None and weston.poll() is None,
+            f"real Wayland client/compositor exited: {client.poll()}/{weston.poll()}")
+    print("TGOS_WESTON_REAL_CLIENT_PASS", flush=True)
+    after = snapshot_fb()
+    changed = sum(before[i:i+4] != after[i:i+4]
+                  for i in range(0, len(after), 4))
+    print(f"TGOS_WESTON_KMS_STAGING_CHANGED_PIXELS: {changed}", flush=True)
+    require(changed >= 100,
+            "GPU compositor produced no pixels in NaSeed's 2D KMS staging path;"
+            " render-to-dumb BO bridge may be missing")
+    print("TGOS_WESTON_KMS_STAGING_PIXELS_PASS", flush=True)
+    print("TGOS_WESTON_GL_DESKTOP_BRINGUP_PASS", flush=True)
+
+
+try:
+    run()
+except Exception as error:
+    print(f"TGOS_WESTON_GL_BRINGUP_FAIL: {error}", file=sys.stderr, flush=True)
+    show_file(LOG)
+    show_file(SEAT_LOG)
+    show_file(Path("/run/tgos-weston-client.log"))
+    raise
+finally:
+    for proc in reversed(PROCS):
+        if proc.poll() is None:
+            proc.terminate()
+    for proc in reversed(PROCS):
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
