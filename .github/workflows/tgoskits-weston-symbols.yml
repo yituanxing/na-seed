@@ -51,4 +51,8 @@ jobs:
           tar -xJOf /tmp/mesa-25.2.7.tar.xz \
             mesa-25.2.7/src/egl/drivers/dri2/platform_drm.c | \
             nl -ba | sed -n '205,265p'
+          echo '=== GBM DRI export capability initialization ==='
+          tar -xJOf /tmp/mesa-25.2.7.tar.xz \
+            mesa-25.2.7/src/gbm/backends/dri/gbm_dri.c | \
+            grep -n -C 9 -E 'has_dmabuf_export|DRM_PRIME_CAP_EXPORT|caps.dmabuf'
           echo 'Mesa GBM source audit is diagnostic only'
