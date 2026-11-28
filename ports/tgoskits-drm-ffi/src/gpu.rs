@@ -214,6 +214,83 @@ fn with_device<T>(f: impl FnOnce(&mut VirtIoGpu<NaSeedHal, NaTransport>) -> Resu
     f(unsafe { &mut *ptr })
 }
 
+// 2D scanout on the SAME ORIGINAL GPU OWNER as the verified Mesa VirGL
+// renderer. The pinned upstream VirtIoGpu::change_resolution() owns the
+// DMA pages, host resource, attach and SET_SCANOUT. Do not initialize another
+// VirtIO queue or a competing C GPU driver. The raw pixel pointer is only
+// used inside with_device(), while GPU teardown holds DEVICE_BUSY.
+const DESKTOP_WIDTH: u32 = 800;
+const DESKTOP_HEIGHT: u32 = 600;
+const DESKTOP_BYTES: usize = (DESKTOP_WIDTH * DESKTOP_HEIGHT * 4) as usize;
+static SCANOUT_PIXELS: AtomicPtr<u8> = AtomicPtr::new(ptr::null_mut());
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nas_tgos_original_gpu_scanout_setup() -> i32 {
+    match with_device(|gpu| {
+        if gpu.output_count() == 0 || !gpu_async_ok() { return Err(-19); }
+        let pixels = gpu.change_resolution(DESKTOP_WIDTH, DESKTOP_HEIGHT)
+            .map_err(|_| -5)?;
+        if pixels.len() < DESKTOP_BYTES { return Err(-5); }
+        pixels[..DESKTOP_BYTES].fill(0);
+        let raw = pixels.as_mut_ptr();
+        gpu.ctrl_notify();
+        gpu.wait_idle().map_err(|_| -5)?;
+        if !gpu_async_ok() { return Err(-5); }
+        SCANOUT_PIXELS.store(raw, Ordering::Release);
+        Ok(())
+    }) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+// These two functions only access the imported driver's retained DMA buffer,
+// never a caller's userspace pointer. The C DisplayDevice class owns usercopy
+// and every GEM/KMS framebuffer refcount as before.
+#[unsafe(no_mangle)]
+pub extern "C" fn nas_tgos_original_gpu_scanout_copy(
+    offset: usize, bytes: *mut u8, count: usize, write: u32,
+) -> i32 {
+    if bytes.is_null() || count == 0 || write > 1 ||
+       offset > DESKTOP_BYTES || count > DESKTOP_BYTES - offset ||
+       count > i32::MAX as usize { return -22; }
+    match with_device(|_| {
+        let raw = SCANOUT_PIXELS.load(Ordering::Acquire);
+        if raw.is_null() { return Err(-19); }
+        // SAFETY: one GPU owner serializes all scans, the imported original
+        // framebuffer DMA remains owned until after scanout unregister/reset,
+        // and C copied every submitted byte into a trusted kernel buffer.
+        unsafe {
+            if write == 1 {
+                ptr::copy_nonoverlapping(bytes, raw.add(offset), count);
+            } else {
+                ptr::copy_nonoverlapping(raw.add(offset), bytes, count);
+            }
+        }
+        Ok(())
+    }) {
+        Ok(()) => count as i32,
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nas_tgos_original_gpu_scanout_present() -> i32 {
+    match with_device(|gpu| {
+        if SCANOUT_PIXELS.load(Ordering::Acquire).is_null() { return Err(-19); }
+        if !gpu_async_ok() { return Err(-5); }
+        // Original upstream handles both TRANSFER_TO_HOST_2D and FLUSH.
+        // wait_idle() consumes the REAL host completion before KMS flips.
+        gpu.flush().map_err(|_| -5)?;
+        gpu.wait_idle().map_err(|_| -5)?;
+        if !gpu_async_ok() { return Err(-5); }
+        Ok(())
+    }) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
 // First genuine non-empty user-supplied SUBMIT_3D gate. File ownership lives
 // in NaSeed's shared OpenFile slot; this mirrors upstream axdrm's per-DrmFile
 // context but intentionally does not pretend that GEM/BO/Fence FD exist.
@@ -870,6 +947,10 @@ pub extern "C" fn nas_tgos_original_gpu_probe(raw: *const c_void,
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nas_tgos_original_gpu_shutdown() -> i32 {
+    // Read-only display consumers have already been unregistered by the
+    // NaSeed DisplayDevice class before this call. A failed shutdown keeps
+    // the owner and its DMA pinned; never publish a stale pointer.
+
     if DEVICE_BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
         return -16;
     }
