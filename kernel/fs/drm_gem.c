@@ -32,7 +32,15 @@ struct gem_object {
     bool handle_live;
 };
 static struct gem_object objects[GEM_MAX_OBJECTS];
+/* In the opt-in TGOS GPU owner, original VirGL's per-file BO slots
+ * occupy handles 1..16. Reserve that range before allocating dumb GEM
+ * objects on card0 so Mesa GBM and KMS can share one file without two
+ * independent allocators accidentally assigning the same handle. */
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+static uint32_t next_handle=17U;
+#else
 static uint32_t next_handle=1U;
+#endif
 static uint64_t next_offset=GEM_FIRST_OFFSET;
 
 static struct gem_object *find_handle(unsigned slot,uint32_t handle) {
