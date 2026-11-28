@@ -385,10 +385,20 @@ pub extern "C" fn nas_tgos_original_gpu_render_resource_create(
         return -22;
     }
     let req = unsafe { &*request };
+    // Mesa uses PIPE_BUFFER (target=0) for GPU command/vertex buffers.
+    // For that target width is the byte length, NOT a texture dimension:
+    // e.g. an original Mesa RESOURCE_CREATE requests 1 MiB width/size.
+    // Pass these existing VirGL resource descriptors to the pinned TGOSKits
+    // driver without inventing a new GPU protocol or relaxing BO ownership.
+    let buffer_target = req.target == 0
+        && req.height == 1 && req.depth == 1 && req.array_size == 1
+        && req.last_level == 0 && req.nr_samples == 0
+        && req.width <= req.size;
+    let image_target = req.target != 0
+        && req.width <= 8192 && req.height <= 8192 && req.depth <= 8192;
     if req.width == 0 || req.height == 0 || req.depth == 0 ||
        req.array_size == 0 || req.size == 0 || req.size > 32*1024*1024 ||
-       req.size % 4 != 0 ||
-       req.width > 8192 || req.height > 8192 || req.depth > 8192 {
+       req.size % 4 != 0 || !(buffer_target || image_target) {
         return -22;
     }
     match with_device(|gpu| {
