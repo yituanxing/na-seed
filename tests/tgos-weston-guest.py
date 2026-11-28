@@ -131,6 +131,17 @@ def run():
             "Weston fell back to Pixman; GPU compositor NOT proven")
     print("TGOS_WESTON_GL_VIRGL_PASS", flush=True)
 
+    # Snapshot the REAL original process mapping before any fault: the kernel
+    # logs user RIP but the faulting ELF/DSO cannot be identified from RIP
+    # alone. Keep a diagnostic, not a simulated renderer or a success marker.
+    try:
+        mapping = Path(f"/proc/{weston.pid}/maps").read_text(errors="replace")
+        print("TGOS_WESTON_MAPS_BEGIN", flush=True)
+        print(mapping[-18000:], flush=True)
+        print("TGOS_WESTON_MAPS_END", flush=True)
+    except OSError as error:
+        print(f"TGOS_WESTON_MAPS_UNAVAILABLE: {error}", flush=True)
+
     info = subprocess.run(["wayland-info"], env=ENV, capture_output=True,
                           text=True, timeout=15)
     require(info.returncode == 0 and "wl_compositor" in info.stdout
