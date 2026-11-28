@@ -962,6 +962,7 @@ pub extern "C" fn nas_tgos_original_gpu_shutdown() -> i32 {
     // Drop invokes the original VirtIoGpu::reset BEFORE its DMA pages and
     // queued command buffers can be destroyed. New ioctls cannot enter.
     unsafe { drop(Box::from_raw(ptr)); nas_tgos_gpu_bounce_reap_after_reset(); }
+    SCANOUT_PIXELS.store(ptr::null_mut(), Ordering::Release);
     DEVICE_BUSY.store(false, Ordering::Release);
     0
 }
