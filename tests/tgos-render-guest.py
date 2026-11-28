@@ -213,6 +213,58 @@ try:
         f"KMS framebuffer limits differ from original Rust scanout: {values!r}"
     )
     print("TGOS_ALPINE_ORIGINAL_GPU_KMS_RESOURCES_PASS", flush=True)
+
+    # Exercise the pre-existing KMS scanout as the original Rust driver's
+    # *actual* TRANSFER_TO_HOST_2D + RESOURCE_FLUSH, not an invented virtual
+    # card0. Mesa VirGL must remain available on the same device afterward.
+    dumb=bytearray(struct.pack("=6IQ", 600,800,32,0,0,0,0))
+    fcntl.ioctl(card, 0xC02064B2, dumb, True)  # DRM_IOCTL_MODE_CREATE_DUMB
+    height,width,bpp,flags,handle,pitch,length=struct.unpack("=6IQ",dumb)
+    assert (height,width,bpp,pitch,length)==(600,800,32,3200,1920000), (
+        f"unexpected original GPU KMS dumb buffer: {height,width,bpp,pitch,length}"
+    )
+    mapped_req=bytearray(struct.pack("=IIQ",handle,0,0))
+    fcntl.ioctl(card, 0xC01064B3, mapped_req, True)  # MODE_MAP_DUMB
+    _,_,mmap_offset=struct.unpack("=IIQ",mapped_req)
+    assert mmap_offset >= 0x10000000 and mmap_offset % 4096 == 0
+    fb_map=mmap.mmap(card,length,flags=mmap.MAP_SHARED,
+                     prot=mmap.PROT_READ|mmap.PROT_WRITE,offset=mmap_offset)
+    try:
+        # This is a real visible XRGB8888 pixel in the native screen buffer.
+        color=b"\x33\x66\x99\xff"
+        fb_map[0:4]=color
+        fb_req=bytearray(struct.pack("=7I",0,width,height,pitch,32,24,handle))
+        fcntl.ioctl(card,0xC01C64AE,fb_req,True) # DRM_IOCTL_MODE_ADDFB
+        fb_id=struct.unpack("=7I",fb_req)[0]
+        assert fb_id != 0
+        try:
+            connector=ctypes.c_uint32(44)
+            # Exact fixed physical CRTC timing from existing NaSeed KMS.
+            # The real imported GPU owns the memory and scanout commands.
+            fixed_mode=struct.pack("=I10HIII32s",40000,
+                800,840,968,1056,0,600,601,605,628,0,
+                60,0,72,b"800x600")
+            assert len(fixed_mode)==68
+            crtc_req=struct.pack("=Q7I",ctypes.addressof(connector),
+                                1,42,fb_id,0,0,0,1)+fixed_mode
+            assert len(crtc_req)==104
+            fcntl.ioctl(card,0xC06864A2,crtc_req) # DRM_IOCTL_MODE_SETCRTC
+            with open("/dev/fb0","rb",buffering=0) as fbdev:
+                assert os.pread(fbdev.fileno(),4,0)==color, (
+                    "2D scanout does not expose the real Rust GPU backing"
+                )
+            # DIRTYFB must again transfer through original imported VirtIO
+            # commands. This detects missing 2D scanout while 3D stays live.
+            fb_map[0:4]=b"\x22\x44\x66\xff"
+            fcntl.ioctl(card,0xC01864B1,struct.pack("=4IQ",fb_id,0,0,0,0))
+            with open("/dev/fb0","rb",buffering=0) as fbdev:
+                assert os.pread(fbdev.fileno(),4,0)==b"\x22\x44\x66\xff"
+            print("TGOS_ALPINE_ORIGINAL_GPU_2D_KMS_SCANOUT_PASS",flush=True)
+        finally:
+            fcntl.ioctl(card,0xC00464AF,struct.pack("=I",fb_id))
+    finally:
+        fb_map.close()
+    fcntl.ioctl(card,GEM_CLOSE,struct.pack("=II",handle,0))
 finally:
     os.close(card)
 
