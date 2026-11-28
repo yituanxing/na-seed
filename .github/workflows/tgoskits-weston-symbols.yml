@@ -33,3 +33,14 @@ jobs:
             mesa-25.2.7/src/gallium/frontends/dri/dri2.c | \
             nl -ba | sed -n '185,315p'
           echo 'Verified original Mesa 25.2.7 source; diagnostic only'
+      - name: Trace pristine Mesa GBM image versus dumb BO creation
+        run: |
+          echo '=== Mesa DRM EGL image getBuffers / back BO path ==='
+          tar -xJOf /tmp/mesa-25.2.7.tar.xz \
+            mesa-25.2.7/src/egl/drivers/dri2/platform_drm.c | \
+            nl -ba | sed -n '245,348p'
+          echo '=== Mesa GBM backend allocation decision points ==='
+          tar -xJOf /tmp/mesa-25.2.7.tar.xz \
+            mesa-25.2.7/src/gbm/backends/dri/gbm_dri.c | \
+            grep -n -E 'gbm_dri_bo_create|GBM_BO_USE_SCANOUT|GBM_BO_USE_RENDERING|dumb|->image|dri_create_image' | head -110
+          echo 'Mesa GBM source audit is diagnostic only'
