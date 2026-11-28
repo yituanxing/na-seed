@@ -527,6 +527,13 @@ void nas_drm_chrdev_release(unsigned slot) {
     nas_drm_gem_file_release(slot);
 }
 uint64_t nas_drm_chrdev_ioctl(uint64_t fd,uint64_t request,uint64_t user_arg) {
+    /* Linux ioctl requests are 32-bit unsigned command numbers. C callers
+     * often pass _IOWR() (an int) through a signed 64-bit syscall register,
+     * so 0xc0386444 arrives as 0xffffffffc0386444. Decode the low 32
+     * bits exactly as Linux does, rather than treating it as unsupported.
+     * This is required for UNMODIFIED Mesa's RESOURCE_CREATE/EXECBUFFER.
+     * Other ABI-specific values must remain sign-extended as appropriate. */
+    request=(uint32_t)request;
     if(fd>=NAS_FD_LIMIT ||
        nas_current_task->fds->entries[fd].kind!=FD_DRM)
         return (uint64_t)-EBADF;
