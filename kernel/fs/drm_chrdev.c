@@ -634,6 +634,13 @@ void nas_drm_chrdev_release(unsigned slot) {
     nas_drm_gem_file_release(slot);
 }
 uint64_t nas_drm_chrdev_ioctl(uint64_t fd,uint64_t request,uint64_t user_arg) {
+    /* Linux DRM ioctl command numbers are a 32-bit UAPI. Native C code
+     * (including original Weston/libdrm) can pass a sign-extended int via
+     * the 64-bit syscall ABI: 0xffffffffc01064b3 is MAP_DUMB, not ENOTTY.
+     * Reject unrelated high bits, then compare the canonical 32-bit cmd. */
+    uint64_t upper=request>>32;
+    if(upper!=0U && upper!=UINT32_MAX)return (uint64_t)-ENOTTY;
+    request=(uint32_t)request;
     if(fd>=NAS_FD_LIMIT ||
        nas_current_task->fds->entries[fd].kind!=FD_DRM)
         return (uint64_t)-EBADF;
