@@ -370,17 +370,23 @@ static uint64_t render_execbuffer(unsigned slot,uint64_t arg) {
     struct nas_drm_virtgpu_execbuffer req;
     if(!nas_user_read_bytes(arg,(uint8_t *)&req,sizeof(req)))
         return (uint64_t)-EFAULT;
+    /* Linux ignores pointer fields when the corresponding element count is
+     * zero. Mesa can retain a non-NULL bo_handles/syncobj pointer across a
+     * zero-count EXECBUFFER. Reject unsupported *real* syncobj/ring uses,
+     * but do not reject irrelevant stale pointers or invent fake BOs. */
     if((req.flags & ~UINT32_C(2)) ||
        req.num_bo_handles>NAS_TGOS_MAX_RENDER_BOS ||
-       (req.num_bo_handles==0U && req.bo_handles!=0) ||
        (req.num_bo_handles!=0U && req.bo_handles==0) ||
-       req.ring_idx || req.syncobj_stride ||
+       req.ring_idx ||
        req.num_in_syncobjs || req.num_out_syncobjs ||
-       req.in_syncobjs || req.out_syncobjs) {
+       (req.num_in_syncobjs && !req.in_syncobjs) ||
+       (req.num_out_syncobjs && !req.out_syncobjs)) {
         nas_print("[TGOS EXECBUFFER UNSUPPORTED] flags=");
         nas_hex(req.flags);
         nas_print(" bos=");nas_dec(req.num_bo_handles);
+        nas_print(" bo_ptr=");nas_hex(req.bo_handles);
         nas_print(" ring=");nas_dec(req.ring_idx);
+        nas_print(" stride=");nas_dec(req.syncobj_stride);
         nas_print(" in=");nas_dec(req.num_in_syncobjs);
         nas_print(" out=");nas_dec(req.num_out_syncobjs);
         nas_print("\n");
