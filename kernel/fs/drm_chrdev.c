@@ -482,6 +482,15 @@ static uint64_t render_map(unsigned slot,uint64_t arg) {
         return (uint64_t)-EFAULT;
     uint64_t offset=0;
     int rc=nas_drm_gem_map_offset(slot,req.handle,&offset);
+    /* Genuine Weston uses libdrm's MAP_DUMB right after CREATE_DUMB.
+     * Record the real cookie/error to separate a DRM ABI failure from
+     * the later compositor mmap fault. Do not invent a success offset. */
+    static unsigned map_traces;
+    if(map_traces++<16U) {
+        nas_print("[DRM DUMB MAP] handle=");nas_dec(req.handle);
+        nas_print(" rc=");nas_dec(rc<0?(uint64_t)(-(int64_t)rc):0U);
+        nas_print(" offset=");nas_hex(offset);nas_print("\n");
+    }
     if(rc)return (uint64_t)(int64_t)rc;
     req.offset=offset;
     return nas_user_write_bytes(arg,(const uint8_t *)&req,sizeof(req))?
