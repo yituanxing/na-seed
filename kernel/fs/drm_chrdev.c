@@ -488,12 +488,10 @@ static uint64_t render_map(unsigned slot,uint64_t arg) {
         return (uint64_t)-EFAULT;
     uint64_t offset=0;
     int rc=nas_drm_gem_map_offset(slot,req.handle,&offset);
-    /* Genuine Weston uses libdrm's MAP_DUMB right after CREATE_DUMB.
-     * Record the real cookie/error to separate a DRM ABI failure from
-     * the later compositor mmap fault. Do not invent a success offset. */
-    static unsigned map_traces;
-    if(map_traces++<16U) {
-        nas_print("[DRM DUMB MAP] handle=");nas_dec(req.handle);
+    /* This is VIRTGPU_MAP (driver private), not DRM_MODE_MAP_DUMB. */
+    static unsigned render_map_traces;
+    if(render_map_traces++<16U) {
+        nas_print("[TGOS VIRTGPU MAP] handle=");nas_dec(req.handle);
         nas_print(" rc=");nas_dec(rc<0?(uint64_t)(-(int64_t)rc):0U);
         nas_print(" offset=");nas_hex(offset);nas_print("\n");
     }
@@ -589,16 +587,40 @@ static uint64_t dumb_create(unsigned slot,uint64_t arg) {
     return (uint64_t)-EFAULT;
 }
 static uint64_t dumb_map(unsigned slot,uint64_t arg) {
+    /* Diagnostic restricted to the actual Linux DRM_MODE_MAP_DUMB ABI.
+     * The previously added MAP_DUMB trace accidentally instrumented
+     * VIRTGPU_MAP, so its absence could not locate the Weston crash. */
+    static unsigned dumb_map_traces;
+    bool trace=dumb_map_traces++<24U;
+    if(trace) {
+        nas_print("[DRM DUMB MAP ENTER] slot=");nas_dec(slot);
+        nas_print(" arg=");nas_hex(arg);nas_print("\n");
+    }
     struct nas_drm_mode_map_dumb req;
-    if(!nas_user_read_bytes(arg,(uint8_t *)&req,sizeof(req)))
+    if(!nas_user_read_bytes(arg,(uint8_t *)&req,sizeof(req))) {
+        if(trace)nas_print("[DRM DUMB MAP FAIL] usercopy-in\n");
         return (uint64_t)-EFAULT;
+    }
+    if(trace) {
+        nas_print("[DRM DUMB MAP INPUT] handle=");nas_dec(req.handle);
+        nas_print(" pad=");nas_dec(req.pad);nas_print("\n");
+    }
     if(req.pad)return (uint64_t)-EINVAL;
     uint64_t offset=0;
     int rc=nas_drm_gem_map_offset(slot,req.handle,&offset);
+    if(trace) {
+        nas_print("[DRM DUMB MAP LOOKUP] rc=");
+        nas_dec(rc<0?(uint64_t)(-(int64_t)rc):0U);
+        nas_print(" offset=");nas_hex(offset);nas_print("\n");
+    }
     if(rc)return (uint64_t)(int64_t)rc;
     req.offset=offset;
-    return nas_user_write_bytes(arg,(const uint8_t *)&req,sizeof(req)) ?
-           0:(uint64_t)-EFAULT;
+    bool copied=nas_user_write_bytes(arg,(const uint8_t *)&req,sizeof(req));
+    if(trace) {
+        nas_print(copied?"[DRM DUMB MAP RETURN] success\n":
+                          "[DRM DUMB MAP FAIL] usercopy-out\n");
+    }
+    return copied?0:(uint64_t)-EFAULT;
 }
 static uint64_t dumb_destroy(unsigned slot,uint64_t arg,bool gem_close) {
     uint32_t handle=0;
