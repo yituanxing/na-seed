@@ -29,7 +29,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             clang lld make binutils curl cpio xorriso ovmf \
             qemu-system-x86 qemu-system-gui libvirglrenderer1 \
-            libegl1 libgl1-mesa-dri xvfb xauth
+            libegl1 libgl1-mesa-dri xvfb xauth socat
           rustup toolchain install nightly-2026-11-13 --profile minimal \
             --component rust-src --target x86_64-unknown-none
           docker info >/dev/null
@@ -43,6 +43,9 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: tgos-weston-gl-real-alpine-serial
-          path: build/tgos-weston-alpine/serial.log
+          name: tgos-weston-gl-real-alpine-desktop
+          path: |
+            build/tgos-weston-alpine/serial.log
+            build/tgos-weston-alpine/weston-desktop.ppm
+            build/tgos-weston-alpine/weston-monitor.log
           if-no-files-found: ignore
