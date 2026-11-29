@@ -95,6 +95,31 @@ def run_replay(env, weston, app_window, require, show_file):
         require(weston.poll() is None,
                 f"Weston VirGL died while launching {title}")
 
+    # Optional deeper acceptance from the ORIGINAL 2D GUI workflow:
+    # only the QEMU host's hardware keyboard/mouse may mutate Mousepad's
+    # open document. Python inside NaSeed is strictly a READ-ONLY observer.
+    # A 2D application window does not count as functionally equivalent until
+    # the actual VirtIO input -> Wayland -> GTK -> filesystem save works.
+    if Path("/root/tgos_weston_2d_gui_input.flag").exists():
+        print("TGOS_WESTON_2D_APPS_HW_INPUT_READY", flush=True)
+        expected = "naseedgpu3d"
+        deadline = time.monotonic() + 110
+        while time.monotonic() < deadline:
+            if note.read_text().strip() == expected:
+                break
+            require(weston.poll() is None,
+                    "real Weston VirGL exited during physical GUI file save")
+            for title, proc, logfile in applications:
+                if proc.poll() is not None:
+                    show_file(logfile)
+                require(proc.poll() is None,
+                        f"{title} died during physical keyboard edit/save")
+            time.sleep(0.5)
+        require(note.read_text().strip() == expected,
+                "QMP physical VirtIO mouse/key -> Mousepad Ctrl+S did not "
+                "write expected content to the ACTUAL guest note")
+        print("TGOS_WESTON_2D_APPS_HW_MOUSEPAD_SAVED_PASS", flush=True)
+
     # Real simultaneous multiwindow desktop session rather than rapidly
     # killing isolated apps. Take the host QEMU screenshot during this hold.
     time.sleep(4)
