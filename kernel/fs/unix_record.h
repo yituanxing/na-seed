@@ -9,6 +9,7 @@ struct nas_file_ops;
 const struct nas_file_ops *nas_unix_record_ops(void);
 bool nas_unix_record_is_slot(unsigned slot);
 int nas_unix_record_open(unsigned slot,unsigned socket_type);
+int nas_unix_record_pair_ready(unsigned first,unsigned second,unsigned socket_type);
 int nas_unix_record_type(unsigned slot);
 int nas_unix_record_bind(unsigned slot,const struct nas_vfs_path *parent,
                          const char *leaf,uint32_t mode,const char *display);
