@@ -1,11 +1,12 @@
 name: NaSeed full original 2D applications replay on Weston VirGL 3D
 on:
   push:
-    branches: [experiment/tgoskits-weston-gl-20261129]
+    branches: [experiment/tgoskits-weston-gl-20261129, experiment/virgl-gtk-physical-input-20261129, experiment/virgl-reuse-proven-2d-gui-20261129]
     paths:
       - "tests/tgos-weston-2d-apps.py"
       - "tests/tgos-weston-qmp-input.py"
       - "tests/tgos-weston-guest.py"
+      - "kernel/platform/x86_virtio_pci.c"
       - "tests/tgos-render-alpine.sh"
       - ".github/workflows/tgoskits-weston-2d-app-replay.yml"
       - "kernel/fs/drm_chrdev.c"
@@ -17,7 +18,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: tgos-original-2d-apps-to-virgl-desktop-replay
+  group: tgos-original-2d-apps-to-virgl-desktop-replay-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   original-2d-apps-on-3d-compositor:
@@ -55,4 +56,7 @@ jobs:
             build/tgos-weston-alpine/weston-desktop.xwd
             build/tgos-weston-alpine/weston-monitor.log
             build/tgos-weston-alpine/qmp-input.log
+            build/tgos-weston-alpine/qmp-editor-before.xwd
+            build/tgos-weston-alpine/qmp-editor-after.xwd
+            build/tgos-weston-alpine/qmp-documents-attempt-*.xwd
           if-no-files-found: ignore

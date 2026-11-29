@@ -8,6 +8,8 @@ in the real KMS display framebuffer by the caller, and the QEMU HOST screenshot
 is verified by tests/tgos-render-alpine.sh.
 """
 import os
+import select
+import threading
 from pathlib import Path
 import shutil
 import struct
@@ -19,6 +21,60 @@ import zlib
 def png_chunk(tag, content):
     return (struct.pack(">I", len(content)) + tag + content +
             struct.pack(">I", zlib.crc32(tag + content) & 0xffffffff))
+
+
+def start_real_input_probe():
+    """Observe real /dev/input packets without consuming Weston's evdev data.
+
+    NaSeed evdev has independent per-open queues (same as Linux). This is a
+    read-only second client: it never writes/injects a guest input event.
+    """
+    counts = [0, 0]
+    samples = [[], []]
+    stop = threading.Event()
+    def sample():
+        fds = []
+        try:
+            for name in ("event0", "event1"):
+                fds.append(os.open("/dev/input/" + name,
+                                   os.O_RDONLY | os.O_NONBLOCK))
+            packet_size = struct.calcsize("@llHHi")
+            while not stop.is_set():
+                ready, _, _ = select.select(fds, [], [], 0.1)
+                for fd in ready:
+                    idx = fds.index(fd)
+                    try:
+                        data = os.read(fd, packet_size * 64)
+                    except BlockingIOError:
+                        continue
+                    if len(data) % packet_size:
+                        print("TGOS_WESTON_EVDEV_BAD_PACKET size="
+                              + str(len(data)), flush=True)
+                    for off in range(0, len(data) - packet_size + 1,
+                                     packet_size):
+                        _, _, typ, code, value = struct.unpack_from(
+                            "@llHHi", data, off)
+                        counts[idx] += 1
+                        if len(samples[idx]) < 10:
+                            samples[idx].append((typ, code, value))
+        except Exception as error:
+            print("TGOS_WESTON_EVDEV_PROBE_ERROR: "
+                  + repr(error), flush=True)
+        finally:
+            for fd in fds:
+                os.close(fd)
+    thread = threading.Thread(target=sample, daemon=True)
+    thread.start()
+    return stop, thread, counts, samples
+
+
+def report_input_probe(stop, thread, counts, samples):
+    stop.set()
+    thread.join(timeout=3)
+    print("TGOS_WESTON_REAL_QMP_EVDEV_COUNTS"
+          f" keyboard={counts[0]} pointer={counts[1]}"
+          f" sample_keyboard={samples[0]!r}"
+          f" sample_pointer={samples[1]!r}", flush=True)
 
 
 def run_replay(env, weston, app_window, require, show_file):
@@ -76,12 +132,74 @@ def run_replay(env, weston, app_window, require, show_file):
             "real session bus ListNames rejected: " + reply.stderr[-2000:])
     print("TGOS_WESTON_2D_APPS_DBUS_SESSION_PASS", flush=True)
 
-    # Reproduce the THREE original signed Alpine applications, not only
-    # weston-editor. They run on the *same* Weston --renderer=gl compositor.
+    # Reuse the VERIFIED original 2D desktop GUI order rather than blindly
+    # sending keys to three overlapping GTK windows.
+    # Reference: tests/alpine-desktop-gui.py original QMP file-manager flow.
+    mimeapps = Path(env["XDG_CONFIG_HOME"]) / "mimeapps.list"
+    mimeapps.parent.mkdir(parents=True, exist_ok=True)
+    mimeapps.write_text(
+        "[Default Applications]\n"
+        "text/plain=org.xfce.mousepad.desktop;\n")
+    require(Path("/usr/share/applications/org.xfce.mousepad.desktop").exists(),
+            "original Alpine Mousepad MIME handler missing")
+
     applications = []
+    thunar = app_window(
+        "original 2D Thunar file manager", ["thunar", str(base)],
+        "2D_APPS_GTK_THUNAR", required_pixels=500, wait_seconds=75.0)
+    applications.append(
+        ("original Thunar", thunar, Path("/run/tgos-2D_APPS_GTK_THUNAR.log")))
+
+    probe_stop, probe_thread, probe_counts, probe_samples = start_real_input_probe()
+    # True 2D GUI sequence: Thunar -> documents -> note.txt double-click ->
+    # Mousepad -> Ctrl+A -> physically typed text -> Ctrl+S.
+    expected = "naseed gui roundtrip"
+    print("TGOS_WESTON_2D_APPS_QMP_EDITOR_READY", flush=True)
+    deadline = time.monotonic() + 140
+    while time.monotonic() < deadline:
+        if note.read_text().strip() == expected:
+            break
+        require(weston.poll() is None, "Weston died during original 2D GUI edit")
+        require(thunar.poll() is None, "Thunar died during original 2D GUI edit")
+        time.sleep(0.5)
+    report_input_probe(probe_stop, probe_thread, probe_counts, probe_samples)
+    if note.read_text().strip() != expected:
+        print("TGOS_WESTON_2D_APPS_QMP_EDITOR_ACTUAL_FILE: " +
+              repr(note.read_text()[:200]), flush=True)
+    require(note.read_text().strip() == expected,
+            "ORIGINAL Thunar-to-Mousepad QMP GUI roundtrip did not save")
+    require(subprocess.run(["pidof", "mousepad"], capture_output=True,
+                           timeout=10).returncode == 0,
+            "original Mousepad was not started by Thunar GUI")
+    print("TGOS_WESTON_2D_APPS_QMP_EDITOR_SAVED_PASS", flush=True)
+    print("TGOS_WESTON_2D_APPS_ORIGINAL_THUNAR_MOUSEPAD_GUI_PASS", flush=True)
+
+    # Replay the 2D Round 9 file operations: Ctrl+C, Alt+Up, Ctrl+V,
+    # select copied file and F2 rename. These must modify actual FS bytes.
+    archived = base / "archived.txt"
+    copied = base / "note.txt"
+    require(not archived.exists() and not copied.exists(),
+            "2D fileops fixture not clean")
+    print("TGOS_WESTON_2D_APPS_QMP_FILEOPS_READY", flush=True)
+    deadline = time.monotonic() + 130
+    while time.monotonic() < deadline:
+        if (archived.exists() and not copied.exists() and
+                archived.read_text().strip() == expected):
+            break
+        require(weston.poll() is None, "Weston died during original 2D fileops")
+        require(thunar.poll() is None, "Thunar died during original 2D fileops")
+        time.sleep(0.5)
+    require(archived.is_file() and not copied.exists() and
+            archived.read_text().strip() == expected,
+            "ORIGINAL 2D Thunar GUI copy and rename failed")
+    require(note.read_text().strip() == expected,
+            "fileops modified original source note")
+    print("TGOS_WESTON_2D_APPS_QMP_FILEOPS_PASS", flush=True)
+
+    # Keep existing 3D coexisting applications regression, but ONLY after
+    # the original GUI roundtrip, so their overlapping windows cannot steal
+    # mouse/key focus before the original editor is opened.
     for title, argv, label in (
-        ("original 2D Thunar file manager", ["thunar", str(base)],
-         "2D_APPS_GTK_THUNAR"),
         ("original 2D PCManFM file manager", ["pcmanfm", str(base)],
          "2D_APPS_GTK_PCMANFM"),
         ("original 2D Mousepad GTK editor", ["mousepad", str(note)],
@@ -90,80 +208,17 @@ def run_replay(env, weston, app_window, require, show_file):
         proc = app_window(title, argv, label, required_pixels=500,
                           wait_seconds=75.0)
         applications.append((title, proc, Path("/run/tgos-" + label + ".log")))
-        require(note.read_text().startswith("NaSeed real 2D-to-3D"),
-                "original GTK programs unexpectedly corrupted user note")
+        require(note.read_text().strip() == expected,
+                "original GTK app damaged saved GUI document")
         require(weston.poll() is None,
                 f"Weston VirGL died while launching {title}")
 
-    # Optional deeper acceptance from the ORIGINAL 2D GUI workflow:
-    # only the QEMU host's hardware keyboard/mouse may mutate Mousepad's
-    # open document. Python inside NaSeed is strictly a READ-ONLY observer.
-    # A 2D application window does not count as functionally equivalent until
-    # the actual VirtIO input -> Wayland -> GTK -> filesystem save works.
-    if Path("/root/tgos_weston_2d_gui_input.flag").exists():
-        print("TGOS_WESTON_2D_APPS_HW_INPUT_READY", flush=True)
-        expected = "naseedgpu3d"
-        deadline = time.monotonic() + 110
-        while time.monotonic() < deadline:
-            if note.read_text().strip() == expected:
-                break
-            require(weston.poll() is None,
-                    "real Weston VirGL exited during physical GUI file save")
-            for title, proc, logfile in applications:
-                if proc.poll() is not None:
-                    show_file(logfile)
-                require(proc.poll() is None,
-                        f"{title} died during physical keyboard edit/save")
-            time.sleep(0.5)
-        require(note.read_text().strip() == expected,
-                "QMP physical VirtIO mouse/key -> Mousepad Ctrl+S did not "
-                "write expected content to the ACTUAL guest note")
-        print("TGOS_WESTON_2D_APPS_HW_MOUSEPAD_SAVED_PASS", flush=True)
-
-    # Real simultaneous multiwindow desktop session rather than rapidly
-    # killing isolated apps. Take the host QEMU screenshot during this hold.
     time.sleep(4)
     for title, proc, logfile in applications:
         if proc.poll() is not None:
             show_file(logfile)
         require(proc.poll() is None,
-                f"original 2D app {title} exited during VirGL multiwindow "
-                f"desktop: exit={proc.poll()}")
+                f"original GTK app {title} exited: {proc.poll()}")
     require(weston.poll() is None, "VirGL compositor exited during GTK replay")
     print("TGOS_WESTON_2D_APPS_REAL_DESKTOP_PASS", flush=True)
     print("TGOS_WESTON_2D_APPS_ALL_ORIGINAL_APPS_STABLE_PASS", flush=True)
-
-    # The Xorg round already proved QMP/VirtIO physical input through the
-    # original GTK programs. Reuse that path on the actual VirGL session:
-    # the host sends QMP keyboard events, only the guest checks file effects.
-    expected_text = "naseed gpu desktop works"
-    print("TGOS_WESTON_2D_APPS_QMP_EDITOR_READY", flush=True)
-    editor_saved = False
-    for _ in range(180):
-        if note.read_text() == expected_text:
-            editor_saved = True
-            break
-        require(weston.poll() is None, "Weston died during QMP GTK editing")
-        require(applications[-1][1].poll() is None,
-                "Mousepad died before QMP keyboard save")
-        time.sleep(0.5)
-    require(editor_saved,
-            "QMP keyboard did not modify and save the original Mousepad document")
-    print("TGOS_WESTON_2D_APPS_QMP_EDITOR_SAVED_PASS", flush=True)
-
-    # The host closes Mousepad through the window manager and sends the
-    # PCManFM/Thunar new-folder accelerator. A fresh on-disk directory is
-    # required, not a dialog screenshot or a synthetic guest-side mkdir.
-    folder = base / "newfolder"
-    require(not folder.exists(), "GUI folder fixture already exists")
-    print("TGOS_WESTON_2D_APPS_QMP_FOLDER_READY", flush=True)
-    folder_created = False
-    for _ in range(180):
-        if folder.is_dir():
-            folder_created = True
-            break
-        require(weston.poll() is None, "Weston died during GUI folder creation")
-        time.sleep(0.5)
-    require(folder_created,
-            "QMP keyboard did not create a directory through the file manager")
-    print("TGOS_WESTON_2D_APPS_QMP_FOLDER_CREATED_PASS", flush=True)

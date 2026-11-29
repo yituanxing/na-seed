@@ -107,7 +107,12 @@ static bool q35_device_needs_irq(const struct nas_bus_device *dev) {
 #ifdef NAS_ENABLE_VIRTIO_NET
     if(dev->device_id==VIRTIO_ID_NET)return true;
 #endif
-#ifdef NAS_ENABLE_VIRTIO_GPU
+#if defined(NAS_ENABLE_VIRTIO_GPU) && !defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+    /* The native C 2D driver owns an IRQ action. The opt-in imported
+     * TGOSKits Rust GPU is polling/fence based and does not bind a NaSeed
+     * IRQ action. Giving that device PIC11 INTx leaks a persistent unclaimed
+     * interrupt, trips the shared-IRQ storm guard, and silences real
+     * VirtIO keyboard/mouse events on the same Q35 PIC line. */
     if(dev->device_id==VIRTIO_ID_GPU)return true;
 #endif
 #ifdef NAS_ENABLE_VIRTIO_BLK_ASYNC
@@ -301,7 +306,7 @@ int nas_platform_virtio_blk_probe(void) {
 #ifdef NAS_ENABLE_VIRTIO_NET
         if(devices[i].device_id==VIRTIO_ID_NET)class_owns_irq=true;
 #endif
-#ifdef NAS_ENABLE_VIRTIO_GPU
+#if defined(NAS_ENABLE_VIRTIO_GPU) && !defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
         if(devices[i].device_id==VIRTIO_ID_GPU)class_owns_irq=true;
 #endif
 #ifdef NAS_ENABLE_VIRTIO_BLK_ASYNC
