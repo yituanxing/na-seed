@@ -29,7 +29,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             clang lld make binutils curl cpio xorriso ovmf \
             qemu-system-x86 qemu-system-gui libvirglrenderer1 \
-            libegl1 libgl1-mesa-dri xvfb xauth socat
+            libegl1 libgl1-mesa-dri xvfb xauth socat x11-apps imagemagick
           rustup toolchain install nightly-2026-11-13 --profile minimal \
             --component rust-src --target x86_64-unknown-none
           docker info >/dev/null
@@ -38,7 +38,7 @@ jobs:
           sh -n tests/tgos-render-alpine.sh
           python3 -m py_compile tests/tgos-weston-guest.py
       - name: Require actual original Weston GL, VirGL and visible KMS staging pixels
-        run: TGOS_WESTON_PROBE=1 sh tests/tgos-render-alpine.sh
+        run: TGOS_WESTON_PROBE=1 xvfb-run -a -s "-screen 0 1280x800x24 +extension GLX" sh tests/tgos-render-alpine.sh
       - name: Preserve original Weston, seatd and guest kernel failures
         if: always()
         uses: actions/upload-artifact@v4
@@ -47,5 +47,6 @@ jobs:
           path: |
             build/tgos-weston-alpine/serial.log
             build/tgos-weston-alpine/weston-desktop.ppm
+            build/tgos-weston-alpine/weston-desktop.xwd
             build/tgos-weston-alpine/weston-monitor.log
           if-no-files-found: ignore
