@@ -150,6 +150,57 @@ Path(sys.argv[1]).write_bytes(png)
 assert len(png) > 1200
 PYPNG
 fi
+
+# Test-only read-only observer. Every GUI executable is still an unmodified
+# Alpine APK; a short serial command invokes this script from the real ext4.
+if [ "$five_apps" = 1 ]; then
+    sudo python3 - "$root/root/naseed-fiveapps-gate.sh" <<'PYGATE'
+from pathlib import Path
+import sys
+gate = """#!/bin/sh
+set -eu
+check_ready() {
+    test -S /run/user/0/wayland-0 || return 1
+    grep -qi 'GL renderer:.*virgl' /var/log/naseed-desktop/weston.log ||
+        return 1
+    for app in thunar pcmanfm mousepad xfce4-terminal ristretto; do
+        pidof "$app" >/dev/null 2>&1 || return 1
+        grep -q get_toplevel "/var/log/naseed-desktop/$app.log" 2>/dev/null ||
+            return 1
+    done
+}
+n=0
+while [ "$n" -lt 200 ]; do
+    if check_ready; then
+        echo NASEED_NATIVE_FIVE_APPS_READY
+        echo NASEED_NATIVE_DESKTOP_SESSION_READY
+        exit 0
+    fi
+    n=$((n+1))
+    sleep 1
+done
+for app in thunar pcmanfm mousepad xfce4-terminal ristretto; do
+    if pidof "$app" >/dev/null 2>&1; then
+        echo "FIVEAPP_DIAG_${app}_PID=1"
+    else
+        echo "FIVEAPP_DIAG_${app}_PID=0"
+    fi
+    if grep -q get_toplevel "/var/log/naseed-desktop/$app.log" 2>/dev/null; then
+        echo "FIVEAPP_DIAG_${app}_TOPLEVEL=1"
+    else
+        echo "FIVEAPP_DIAG_${app}_TOPLEVEL=0"
+    fi
+done
+tail -12 /var/log/naseed-desktop/*.log 2>&1 || :
+echo NASEED_NATIVE_DESKTOP_SESSION_FAILED
+exit 1
+"""
+p = Path(sys.argv[1])
+p.write_text(gate)
+p.chmod(0o755)
+PYGATE
+fi
+
 # XML/GSettings caches are architecture-neutral and must be regenerated
 # after --no-scripts APK staging. Use actual Alpine host tools, not a guest
 # syscall escape hatch.

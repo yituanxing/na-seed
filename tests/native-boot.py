@@ -273,73 +273,9 @@ with log.open("wb") as f:
                             raise RuntimeError("desktop session GL gate missing")
                         cmd = cmd.replace(old, new)
                     if five_apps:
-                        # The same physical guest is the ONLY source of these
-                        # observations: real processes and original Wayland
-                        # xdg_toplevel requests for every upstream GUI app.
-                        tests = " && ".join(
-                            "pidof {0} >/dev/null && "
-                            "grep -q get_toplevel "
-                            "/var/log/naseed-desktop/{1}.log 2>/dev/null"
-                            .format(app, label)
-                            for app, label in (
-                                ("pcmanfm", "pcmanfm"),
-                                ("mousepad", "mousepad"),
-                                ("xfce4-terminal", "xfce4-terminal"),
-                                ("ristretto", "ristretto")
-                            )
-                        )
-                        # Full ARM CPU emulation starts four heavyweight GTK
-                        # processes and VTE after Weston; they can submit
-                        # genuine xdg_toplevel later than the 100-s single-app
-                        # smoke window. Keep every original positive gate.
-                        assert cmd.count("for i in $(seq 1 100); do ") == 1
-                        cmd = cmd.replace("for i in $(seq 1 100); do ",
-                                          "for i in $(seq 1 200); do ")
-                        # Failure-only factual per-app diagnostics. Don't use
-                        # the stdout from these checks for success markers.
-                        diag = ""
-                        for app, label in (
-                            ("thunar", "thunar"),
-                            ("pcmanfm", "pcmanfm"),
-                            ("mousepad", "mousepad"),
-                            ("xfce4-terminal", "xfce4-terminal"),
-                            ("ristretto", "ristretto")
-                        ):
-                            prefix = "FIVEAPP_DIAG_" + label.upper().replace("-", "_")
-                            diag += (
-                                "if pidof " + app + " >/dev/null; then "
-                                "echo " + prefix + "_PID=1; else echo " +
-                                prefix + "_PID=0; fi; "
-                                "if grep -q get_toplevel "
-                                "/var/log/naseed-desktop/" + label +
-                                ".log 2>/dev/null; then echo " + prefix +
-                                "_TOPLEVEL=1; else echo " + prefix +
-                                "_TOPLEVEL=0; fi; "
-                            )
-                        error_context = "else tail -80 /var/log/naseed-desktop/*.log; "
-                        assert cmd.count(error_context) == 1
-                        cmd = cmd.replace(
-                            error_context,
-                            "else " + diag +
-                            "tail -12 /var/log/naseed-desktop/*.log; "
-                        )
-                        # Don't race Thunar's first window and then claim all
-                        # five apps are ready; wait until ALL four extra
-                        # processes submitted Wayland xdg_toplevel.
-                        loop = "&& break; sleep 1; done; "
-                        assert cmd.count(loop) == 1
-                        cmd = cmd.replace(loop, "&& " + tests + " " + loop)
-                        gate = ("grep -qi 'GL renderer:.*virgl' "
-                                "/var/log/naseed-desktop/weston.log; then ")
-                        assert cmd.count(gate) == 1
-                        cmd = cmd.replace(
-                            gate, ("grep -qi 'GL renderer:.*virgl' "
-                                   "/var/log/naseed-desktop/weston.log && " +
-                                   tests + "; then "))
-                        cmd = cmd.replace(
-                            "echo NASEED_NATIVE_DESKTOP_SESSION_READY; ",
-                            "echo NASEED_NATIVE_FIVE_APPS_READY; "
-                            "echo NASEED_NATIVE_DESKTOP_SESSION_READY; ")
+                        # The guest verifies its real processes and Wayland
+                        # windows from ext4; never inject large tty commands.
+                        cmd = "sh /root/naseed-fiveapps-gate.sh\n"
                     proc.stdin.write(cmd.encode())
                     proc.stdin.flush()
                     stage = 3
