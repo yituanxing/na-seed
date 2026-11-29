@@ -1,0 +1,49 @@
+name: Original TGOSKits VirGL 3D resource to KMS 2D bridge
+on:
+  push:
+    branches: [experiment/tgoskits-weston-gl-20261129]
+    paths:
+      - "tests/tgos-gpu-kms-guest.py"
+      - "tests/tgos-render-alpine.sh"
+      - ".github/workflows/tgoskits-gpu-kms-bridge.yml"
+      - "kernel/fs/drm_gem.c"
+      - "kernel/fs/drm_gem.h"
+      - "kernel/fs/drm_kms.c"
+      - "kernel/fs/drm_kms.h"
+      - "kernel/fs/drm_chrdev.c"
+      - "ports/tgoskits-drm-ffi/src/gpu.rs"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: original-tgoskits-gpu-kms-bridge
+  cancel-in-progress: true
+jobs:
+  original-virgl-kms-host-readback:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install original QEMU VirtIO VirGL and pinned Rust toolchain
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends \
+            clang lld make binutils curl cpio xorriso ovmf \
+            qemu-system-x86 qemu-system-gui libvirglrenderer1 \
+            libegl1 libgl1-mesa-dri xvfb xauth
+          rustup toolchain install nightly-2026-11-13 --profile minimal \
+            --component rust-src --target x86_64-unknown-none
+          docker info >/dev/null
+      - name: Verify independent Alpine test and script syntax
+        run: |
+          sh -n tests/tgos-render-alpine.sh
+          python3 -m py_compile tests/tgos-gpu-kms-guest.py
+      - name: Require real upstream QEMU transfer, fenced readback and KMS present
+        run: TGOS_GPU_KMS_PROBE=1 sh tests/tgos-render-alpine.sh
+      - name: Upload complete serial evidence including kernel failures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: original-virgl-kms-transfer-serial
+          path: build/tgos-gpu-kms-alpine/serial.log
+          if-no-files-found: ignore
