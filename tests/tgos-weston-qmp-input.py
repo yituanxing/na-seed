@@ -66,33 +66,37 @@ class QMP:
         self.call("input-send-event", {"events": [{
             "type": "rel", "data": {"axis": axis, "value": value},
         }]})
-        time.sleep(0.09)
+        time.sleep(0.045)
 
-    def focus_editor(self):
-        # Match the existing 2D hardware-input workflow: move the *real*
-        # VirtIO mouse to a known corner, then into Mousepad's text area.
-        # The accepted QEMU screenshot shows this area around guest (240,180).
+    # Reuse the calibrated real QMP REL-mouse navigation from the passed
+    # 2D original Alpine GUI test: tests/alpine-desktop-gui.py.
+    def move_to(self, x, y):
         for _ in range(24):
             self.relative("x", -50)
             self.relative("y", -50)
-        for axis, distance in (("x", 214), ("y", 155)):
-            while distance:
-                delta = min(35, distance)
-                self.relative(axis, delta)
-                distance -= delta
-        time.sleep(0.45)
-        # A Wayland compositor is not required to focus a new window merely
-        # because it mapped. The already-verified native DRM regression
-        # similarly uses bounded, repeated physical clicks for this reason.
-        for attempt in range(3):
-            for down in (True, False):
-                self.call("input-send-event", {"events": [{
-                    "type": "btn", "data": {"button": "left", "down": down},
-                }]})
-                time.sleep(0.13)
-            time.sleep(0.85)
-            print(f"TGOS_WESTON_2D_APPS_HOST_QMP_FOCUS_CLICK_{attempt+1}", flush=True)
-        print("TGOS_WESTON_2D_APPS_HOST_QMP_MOUSE_FOCUS_SENT", flush=True)
+        dx, dy = round(x * 0.89), round(y * 0.86)
+        while dx or dy:
+            step_x, step_y = min(35, dx), min(35, dy)
+            if step_x:
+                self.relative("x", step_x)
+            if step_y:
+                self.relative("y", step_y)
+            dx -= step_x
+            dy -= step_y
+        time.sleep(0.35)
+
+    def click(self):
+        for down in (True, False):
+            self.call("input-send-event", {"events": [{
+                "type": "btn", "data": {"button": "left", "down": down},
+            }]})
+            time.sleep(0.045)
+
+    def double_click(self):
+        self.click()
+        time.sleep(0.07)
+        self.click()
+        time.sleep(1.4)
 
     def key(self, name, down):
         self.call("input-send-event", {"events": [{
@@ -101,51 +105,74 @@ class QMP:
                 "down": down,
             },
         }]})
-        time.sleep(0.09)
+        time.sleep(0.045)
 
     def chord(self, *keys):
         for key in keys:
             self.key(key, True)
         for key in reversed(keys):
             self.key(key, False)
-        time.sleep(0.5)
+        time.sleep(0.4)
 
     def type_text(self, text):
-        for char in text:
-            key = {" ": "spc", "\n": "ret"}.get(char, char)
-            if not (len(char) == 1 and (char.islower() or char in " \n")):
-                raise ValueError("unsupported QMP test character: " + repr(char))
-            self.chord(key)
+        for ch in text:
+            keycode = {" ": "spc", "\n": "ret", ".": "dot"}.get(ch, ch)
+            if not (ch.isascii() and (ch.islower() or ch in " \n.")):
+                raise ValueError("unsupported original 2D QMP input: " + repr(ch))
+            self.key(keycode, True)
+            self.key(keycode, False)
+            time.sleep(0.06)
 
 
 def main():
-    if len(sys.argv) != 3 or sys.argv[2] not in ("editor", "folder"):
-        raise SystemExit("usage: tgos-weston-qmp-input.py QMP_SOCKET editor|folder")
+    if len(sys.argv) != 3 or sys.argv[2] not in ("editor", "fileops"):
+        raise SystemExit(
+            "usage: tgos-weston-qmp-input.py QMP_SOCKET editor|fileops")
     socket_path, phase = sys.argv[1:]
     with QMP(socket_path) as qmp:
-        try:
-            mice = qmp.call("query-mice")
-            print("TGOS_WESTON_2D_APPS_HOST_QMP_MICE: " + repr(mice),
-                  flush=True)
-        except RuntimeError as error:
-            print("TGOS_WESTON_2D_APPS_HOST_QMP_MICE_UNAVAILABLE: "
-                  + str(error), flush=True)
+        mice = qmp.call("query-mice")
+        print("TGOS_WESTON_2D_APPS_HOST_QMP_MICE: " + repr(mice), flush=True)
+        if not any("Virtio" in mouse.get("name", "") and
+                   mouse.get("current") for mouse in mice):
+            raise RuntimeError("physical VirtIO mouse is not active")
+
         if phase == "editor":
-            # Focus the real GTK text area with QEMU VirtIO mouse hardware,
-            # then drive the keyboard. Mere top-level mapping is not focus.
-            qmp.focus_editor()
+            # EXACT physical 2D GUI order, not blind input into an already
+            # launched stack of independent GTK windows.
+            qmp.move_to(520, 340)
+            qmp.click()
+            time.sleep(0.7)
+            qmp.move_to(330, 230)
+            qmp.double_click()
+            print("TGOS_WESTON_2D_GUI_DOCUMENTS_DOUBLE_CLICK_SENT", flush=True)
+            qmp.move_to(330, 230)
+            qmp.double_click()
+            time.sleep(2.0)
+            print("TGOS_WESTON_2D_GUI_NOTE_DOUBLE_CLICK_SENT", flush=True)
+            qmp.move_to(240, 180)
+            qmp.click()
+            time.sleep(0.6)
             qmp.chord("ctrl", "a")
-            qmp.type_text("naseed gpu desktop works")
+            qmp.type_text("naseed gui roundtrip\n")
             qmp.chord("ctrl", "s")
+            print("TGOS_WESTON_2D_GUI_MOUSEPAD_SAVE_SENT", flush=True)
         else:
-            # Mousepad closes; the previously mapped GTK file manager receives
-            # Ctrl+Shift+N. The guest must observe a new real directory.
-            qmp.chord("alt", "f4")
+            # Original accepted 2D Round 9 Thunar copy + rename sequence.
+            qmp.chord("ctrl", "w")
             time.sleep(1.0)
-            qmp.chord("ctrl", "shift", "n")
+            qmp.move_to(330, 230)
+            qmp.click()
+            qmp.chord("ctrl", "c")
+            qmp.chord("alt", "up")
             time.sleep(0.8)
-            qmp.type_text("newfolder\n")
-    print("TGOS_WESTON_2D_APPS_HOST_QMP_" + phase.upper() + "_SENT", flush=True)
+            qmp.chord("ctrl", "v")
+            time.sleep(1.0)
+            qmp.chord("end")
+            qmp.chord("f2")
+            time.sleep(0.65)
+            qmp.chord("ctrl", "a")
+            qmp.type_text("archived.txt\n")
+            print("TGOS_WESTON_2D_GUI_FILE_COPY_RENAME_SENT", flush=True)
 
 
 if __name__ == "__main__":
