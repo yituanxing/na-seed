@@ -259,6 +259,13 @@ def run():
     editor = app_window("original Alpine Weston native Wayland editor",
                         ["weston-editor"], "REAL_WAYLAND_EDITOR")
     require(editor.poll() is None, "original Wayland editor exited unexpectedly")
+
+    # Identical original Alpine 2D GTK apps now run under the existing
+    # *unmodified* Weston VirGL renderer. This is an opt-in CI replay only:
+    # the already accepted original Weston/EGL baseline stays byte-equivalent.
+    if Path("/root/tgos_weston_2d_apps.py").is_file():
+        from tgos_weston_2d_apps import run_replay
+        run_replay(ENV, weston, app_window, require, show_file)
     print("TGOS_WESTON_REAL_DESKTOP_APPLICATIONS_PASS", flush=True)
 
     # Keep ORIGINAL applications and the complete GPU scanout alive while
@@ -281,6 +288,9 @@ except Exception as error:
     show_file(Path("/run/tgos-NATIVE_EGL_APP.log"))
     show_file(Path("/run/tgos-REAL_TERMINAL.log"))
     show_file(Path("/run/tgos-REAL_GTK_EDITOR.log"))
+    show_file(Path("/run/tgos-2D_APPS_GTK_THUNAR.log"))
+    show_file(Path("/run/tgos-2D_APPS_GTK_PCMANFM.log"))
+    show_file(Path("/run/tgos-2D_APPS_GTK_MOUSEPAD.log"))
     raise
 finally:
     for proc in reversed(PROCS):
