@@ -6,6 +6,12 @@ set -eu
 
 mesa_mode="${TGOS_MESA_PROBE:-0}"
 weston_mode="${TGOS_WESTON_PROBE:-0}"
+desktop_apps_mode="${TGOS_WESTON_2D_APP_REPLAY:-0}"
+[ "$desktop_apps_mode" = "0" ] || [ "$desktop_apps_mode" = "1" ] || exit 2
+[ "$desktop_apps_mode" = "0" ] || [ "$weston_mode" = "1" ] || {
+    echo "FAIL: original 2D app replay requires Weston GL profile" >&2
+    exit 2
+}
 gpu_kms_mode="${TGOS_GPU_KMS_PROBE:-0}"
 [ "$gpu_kms_mode" = "0" ] || [ "$gpu_kms_mode" = "1" ] || exit 2
 [ "$mesa_mode" = "0" ] || [ "$mesa_mode" = "1" ] || exit 2
@@ -25,7 +31,16 @@ elif [ "$weston_mode" = "1" ]; then
     guest_script=tgos-weston-guest.py
     extra_packages="mesa-dri-gallium mesa-egl mesa-gbm mesa-gles weston weston-backend-drm weston-shell-desktop weston-clients weston-terminal wayland-utils libseat seatd eudev xkeyboard-config font-dejavu"
     memory=3072M
-    timeout_seconds=160
+    timeout_seconds=190
+    if [ "$desktop_apps_mode" = "1" ]; then
+        # Same exact Alpine packages tested with the old 2D Xorg/Openbox
+        # and Weston/Pixman paths, now exercised in GPU VirGL compositor.
+        extra_packages="$extra_packages thunar pcmanfm mousepad dbus \
+            shared-mime-info adwaita-icon-theme hicolor-icon-theme \
+            desktop-file-utils gdk-pixbuf gdk-pixbuf-loaders"
+        memory=4096M
+        timeout_seconds=240
+    fi
 elif [ "$mesa_mode" = "1" ]; then
     work="$PWD/build/tgos-mesa-alpine"
     guest_script=tgos-mesa-guest.py
@@ -72,10 +87,39 @@ docker run --rm -v "$root:/target" \
       add python3 libdrm $MESA_EXTRA_PACKAGES
 '
 sudo mkdir -p "$root/root" "$root/dev" "$root/proc" "$root/tmp" "$root/run"
+if [ "$desktop_apps_mode" = "1" ]; then
+    # Reuse the SAME original Alpine post-install cache restoration as the
+    # previously accepted 2D desktop, not a special 3D/GTK compatibility shim.
+    # APK --no-scripts skips the real triggers; rebuild genuine distro assets
+    # before packing the immutable CPIO. Without MIME and GSettings, genuine
+    # GTK applications may render a window and then abort on PNG icons.
+    sudo chroot "$root" /bin/busybox sh -ec '
+        glib-compile-schemas /usr/share/glib-2.0/schemas
+        update-mime-database /usr/share/mime
+        gdk-pixbuf-query-loaders --update-cache
+        for theme in /usr/share/icons/Adwaita /usr/share/icons/hicolor; do
+            [ ! -f "$theme/index.theme" ] || gtk-update-icon-cache -f -t "$theme"
+        done
+        update-desktop-database /usr/share/applications
+        fc-cache --system-only
+    '
+    test -s "$root/usr/share/mime/mime.cache" || {
+        echo "FAIL: 2D app replay missing original Alpine MIME database" >&2
+        exit 1
+    }
+    test -s "$root/usr/share/glib-2.0/schemas/gschemas.compiled" || {
+        echo "FAIL: 2D app replay missing original Alpine compiled GSettings" >&2
+        exit 1
+    }
+    echo "TGOS_WESTON_2D_APPS_ORIGINAL_ALPINE_ASSETS_READY"
+fi
 sudo cp "tests/$guest_script" "$root/root/$guest_script"
 test -x "$root/usr/bin/python3"
 test -e "$root/usr/lib/libdrm.so.2"
 test -e "$root/lib/ld-musl-x86_64.so.1"
+if [ "$desktop_apps_mode" = "1" ]; then
+    sudo cp tests/tgos-weston-2d-apps.py "$root/root/tgos-weston-2d-apps.py"
+fi
 (cd "$root" && sudo find . -print | LC_ALL=C sort |
     sudo cpio -o -H newc --quiet --owner=0:0) > "$work/rootfs.cpio"
 test -s "$work/rootfs.cpio"
@@ -272,6 +316,19 @@ PY
             exit 1
         }
     done
+    if [ "$desktop_apps_mode" = "1" ]; then
+        for marker in \
+            "TGOS_WESTON_2D_APPS_GTK_THUNAR_PASS" \
+            "TGOS_WESTON_2D_APPS_GTK_PCMANFM_PASS" \
+            "TGOS_WESTON_2D_APPS_GTK_MOUSEPAD_PASS" \
+            "TGOS_WESTON_2D_APPS_DBUS_SESSION_PASS" \
+            "TGOS_WESTON_2D_APPS_REAL_DESKTOP_PASS"; do
+            grep -Fq "$marker" "$work/serial.log" || {
+                echo "FAIL: 2D original app not accepted through VirGL: $marker" >&2
+                exit 1
+            }
+        done
+    fi
 elif [ "$mesa_mode" = "1" ]; then
     for marker in \
         "TGOS_MESA_GBM_RENDER_NODE_PASS" \
