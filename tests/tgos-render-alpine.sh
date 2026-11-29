@@ -46,6 +46,7 @@ archive="alpine-minirootfs-$version-x86_64.tar.gz"
 url="https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/x86_64/$archive"
 mkdir -p "$work"
 make ARCH=x86_64 OUT="$out" NAS_ENABLE_VIRTIO_GPU=1 \
+    NAS_ENABLE_VIRTIO_INPUT="$weston_mode" \
     NAS_EXPERIMENT_TGOS_DRM_FFI=1 NAS_EXPERIMENT_TGOS_GPU_OWNER=1 iso
 
 curl -fLsS --retry 3 -o "$work/$archive" "$url"
@@ -117,6 +118,14 @@ if [ "$weston_mode" = "1" ]; then
     desktop_snapshot_pid=$!
 fi
 
+# Real interactive desktop needs actual keyboard and pointer hardware.
+# Preserve original 2D/Mesa tests unchanged: only Weston boots virtio-input.
+if [ "$weston_mode" = "1" ]; then
+    set -- -device virtio-keyboard-pci,disable-legacy=on \
+           -device virtio-mouse-pci,disable-legacy=on
+else
+    set --
+fi
 rc=0
 LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
 timeout "${timeout_seconds}s" xvfb-run -a -s "-screen 0 1280x800x24 +extension GLX" \
@@ -125,7 +134,7 @@ timeout "${timeout_seconds}s" xvfb-run -a -s "-screen 0 1280x800x24 +extension G
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
     -drive "if=pflash,unit=0,format=raw,file=$ovmf,readonly=on" \
     -cdrom "$work/tgos-render-alpine.iso" -vga none \
-    -device virtio-gpu-gl-pci,disable-legacy=on \
+    -device virtio-gpu-gl-pci,disable-legacy=on "$@" \
     > "$work/serial.log" 2>&1 || rc=$?
 
 if [ "$weston_mode" = "1" ]; then
