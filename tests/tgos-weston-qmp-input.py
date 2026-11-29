@@ -127,7 +127,7 @@ class QMP:
             time.sleep(0.06)
 
 
-def host_address_pixels():
+def host_region_pixels(xmin, xmax, ymin, ymax):
     """Read REAL QEMU SDL output through the existing Xvfb display.
 
     The Thunar path bar is in the screen rectangle checked below. A selected
@@ -143,11 +143,20 @@ def host_address_pixels():
         raise RuntimeError("unexpected original QEMU SDL Xvfb geometry "
                            + repr((width, height, bytes_per_line)))
     frame_start = header_size + ncolors * 12
-    xmin, xmax, ymin, ymax = 495, 700, 286, 317
     return b"".join(
         shot[frame_start + y * bytes_per_line + xmin * 4:
              frame_start + y * bytes_per_line + xmax * 4]
         for y in range(ymin, ymax))
+
+
+def host_address_pixels():
+    return host_region_pixels(495, 700, 286, 317)
+
+
+def host_icon_pixels():
+    # Images 2 and 3 disappear when Thunar really enters documents.
+    # Text entered in the location bar alone cannot satisfy this check.
+    return host_region_pixels(520, 750, 355, 465)
 
 
 def changed_pixels(first, second):
@@ -180,6 +189,7 @@ def main():
             # Weston may not focus a mapped toplevel automatically: use its
             # real Super+Tab seat cycle as a bounded alternative.
             before = host_address_pixels()
+            before_icons = host_icon_pixels()
             navigated = False
             for attempt in range(4):
                 if attempt:
@@ -191,15 +201,16 @@ def main():
                 time.sleep(1.2)
                 after = host_address_pixels()
                 delta = changed_pixels(before, after)
+                changed_icons = changed_pixels(before_icons, host_icon_pixels())
                 print("TGOS_WESTON_2D_GUI_DOCUMENTS_ADDRESS_DELTA "
-                      f"method=keyboard attempt={attempt+1} pixels={delta}",
-                      flush=True)
+                      f"method=keyboard attempt={attempt+1} "
+                      f"pixels={delta} icons={changed_icons}", flush=True)
                 subprocess.run(
                     ["xwd", "-root", "-silent", "-out",
                      os.path.join(os.path.dirname(socket_path),
                                   f"qmp-documents-attempt-{attempt+1}.xwd")],
                     check=False, timeout=20)
-                if delta > 65:
+                if delta > 65 and changed_icons > 500:
                     navigated = True
                     break
             if not navigated:
