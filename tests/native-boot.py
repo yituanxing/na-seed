@@ -24,6 +24,7 @@ scenario = sys.argv[4] if len(sys.argv) >= 5 else "hello"
 # uses the SAME genuine Alpine OpenRC/Weston service with real VirGL hardware.
 virgl_desktop = (scenario == "desktop" and
                  os.environ.get("NAS_NATIVE_VIRGL_DESKTOP") == "1")
+five_apps = (virgl_desktop and os.environ.get("NAS_NATIVE_FIVE_APPS") == "1")
 if scenario not in ("hello", "alpine", "root", "init", "desktop", "virgl") or (
     scenario in ("root", "init", "desktop") and len(sys.argv) != 6
 ) or (scenario not in ("root", "init", "desktop") and len(sys.argv) == 6):
@@ -204,10 +205,13 @@ def capture_real_host_gl_frame(filename: pathlib.Path):
         raise RuntimeError("host SDL GL PPM had truncated/invalid pixels")
     return width, height, rgb
 
-deadline = time.monotonic() + (300 if scenario == "desktop" else
+deadline = time.monotonic() + (480 if five_apps else
+                                 300 if scenario == "desktop" else
                                  210 if scenario == "virgl" else 145)
 succeeded = False
 desktop_painted = False
+if five_apps:
+    required += ("NASEED_NATIVE_FIVE_APPS_READY",)
 before_host = None
 if virgl_desktop:
     before_host = capture_real_host_gl_frame(
@@ -268,6 +272,39 @@ with log.open("wb") as f:
                         if old not in cmd:
                             raise RuntimeError("desktop session GL gate missing")
                         cmd = cmd.replace(old, new)
+                    if five_apps:
+                        # The same physical guest is the ONLY source of these
+                        # observations: real processes and original Wayland
+                        # xdg_toplevel requests for every upstream GUI app.
+                        tests = " && ".join(
+                            "pidof {0} >/dev/null && "
+                            "grep -q get_toplevel "
+                            "/var/log/naseed-desktop/{1}.log 2>/dev/null"
+                            .format(app, label)
+                            for app, label in (
+                                ("pcmanfm", "pcmanfm"),
+                                ("mousepad", "mousepad"),
+                                ("xfce4-terminal", "xfce4-terminal"),
+                                ("ristretto", "ristretto")
+                            )
+                        )
+                        # Don't race Thunar's first window and then claim all
+                        # five apps are ready; wait until ALL four extra
+                        # processes submitted Wayland xdg_toplevel.
+                        loop = "&& break; sleep 1; done; "
+                        assert cmd.count(loop) == 1
+                        cmd = cmd.replace(loop, "&& " + tests + " " + loop)
+                        gate = ("grep -qi 'GL renderer:.*virgl' "
+                                "/var/log/naseed-desktop/weston.log; then ")
+                        assert cmd.count(gate) == 1
+                        cmd = cmd.replace(
+                            gate, ("grep -qi 'GL renderer:.*virgl' "
+                                   "/var/log/naseed-desktop/weston.log && " +
+                                   tests + "; then "))
+                        cmd = cmd.replace(
+                            "echo NASEED_NATIVE_DESKTOP_SESSION_READY; ",
+                            "echo NASEED_NATIVE_FIVE_APPS_READY; "
+                            "echo NASEED_NATIVE_DESKTOP_SESSION_READY; ")
                     proc.stdin.write(cmd.encode())
                     proc.stdin.flush()
                     stage = 3
@@ -355,9 +392,14 @@ elif scenario == "init":
           "BusyBox shell and clean ext4 poweroff", flush=True)
 else:
     if virgl_desktop:
-        print(f"PASS: {arch} genuine Alpine OpenRC -> Weston DRM/VirGL GL -> "
-              "original Thunar xdg_toplevel, REAL SDL GL scanout and clean "
-              "ext4 poweroff", flush=True)
+        if five_apps:
+            print(f"PASS: {arch} FIVE genuine Alpine GUI apps sharing "
+                  "Weston DRM/VirGL GL, live xdg_toplevel, actual SDL host "
+                  "pixels and clean ext4 poweroff", flush=True)
+        else:
+            print(f"PASS: {arch} genuine Alpine OpenRC -> Weston DRM/VirGL GL -> "
+                  "original Thunar xdg_toplevel, REAL SDL GL scanout and clean "
+                  "ext4 poweroff", flush=True)
     else:
         print(f"PASS: {arch} genuine Alpine OpenRC -> Weston DRM/Pixman -> "
               "original Thunar Wayland xdg_toplevel, real VirtIO-GPU scanout "
