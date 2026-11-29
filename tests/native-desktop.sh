@@ -8,6 +8,12 @@ arch=$1
 case "$arch" in riscv64|aarch64) ;; *) exit 2 ;; esac
 virgl_mode=${NAS_NATIVE_VIRGL_DESKTOP:-0}
 case "$virgl_mode" in 0|1) ;; *) exit 2 ;; esac
+five_apps=${NAS_NATIVE_FIVE_APPS:-0}
+case "$five_apps" in 0|1) ;; *) exit 2 ;; esac
+[ "$five_apps" != 1 ] || [ "$virgl_mode" = 1 ] || {
+    echo "five original apps require the real VirGL desktop" >&2
+    exit 2
+}
 gl_packages=
 if [ "$virgl_mode" = 1 ]; then
     gl_packages="mesa-dri-gallium mesa-egl mesa-gbm mesa-gles ristretto xfce4-terminal pcmanfm"
@@ -30,12 +36,13 @@ docker run --rm -v "$PWD/$root:/target" alpine:3.23 sh -ec "
 "
 # Reuse the exact desktop supervisor/service from the x86-64 integration
 # suite. Do not fork an ad-hoc native ISA launcher or substitute fake apps.
-sudo python3 - "$root" "$virgl_mode" <<'PY'
+sudo python3 - "$root" "$virgl_mode" "$five_apps" <<'PY'
 from pathlib import Path
 import sys
 source = Path("tests/alpine-root.sh").read_text()
 root = Path(sys.argv[1])
 virgl_mode = sys.argv[2] == "1"
+five_apps = sys.argv[3] == "1"
 entries = [
     ("DESKTOP_SESSION", "usr/local/sbin/naseed-desktop-session"),
     ("DESKTOP_SERVICE", "etc/init.d/naseed-desktop"),
@@ -71,6 +78,45 @@ for marker, relative in entries:
             ") > /var/log/naseed-desktop/gpu-sysfs-diag.log 2>&1\n"
             "weston --backend=drm", 1)
 
+        if five_apps:
+            # Five ORIGINAL signed Alpine APK applications under the SAME
+            # Weston GL/VirGL/DBus session, never substituted fixtures.
+            pids = 'seat_pid= weston_pid= bus_pid= thunar_pid= terminal_pid='
+            assert content.count(pids) == 1
+            content = content.replace(
+                pids, pids + ' pcmanfm_pid= mousepad_pid= xfce_pid= ristretto_pid=')
+            loop = ('for pid in "$terminal_pid" "$thunar_pid" '
+                    '"$weston_pid" "$bus_pid" "$seat_pid"; do')
+            assert content.count(loop) == 2
+            content = content.replace(
+                loop, 'for pid in "$ristretto_pid" "$xfce_pid" '
+                '"$mousepad_pid" "$pcmanfm_pid" "$terminal_pid" '
+                '"$thunar_pid" "$weston_pid" "$bus_pid" "$seat_pid"; do')
+            point = ("thunar_pid=$!\n"
+                     "echo 'DESKTOP_SESSION_APPS_STARTED=1'")
+            assert content.count(point) == 1
+            original_apps = (
+                'thunar_pid=$!\n'
+                'sleep 2\n'
+                'WAYLAND_DEBUG=client pcmanfm /root/desktop '
+                '>/var/log/naseed-desktop/pcmanfm.log 2>&1 &\n'
+                'pcmanfm_pid=$!\n'
+                'sleep 2\n'
+                'WAYLAND_DEBUG=client mousepad '
+                '/root/desktop/documents/note.txt '
+                '>/var/log/naseed-desktop/mousepad.log 2>&1 &\n'
+                'mousepad_pid=$!\n'
+                'sleep 2\n'
+                'WAYLAND_DEBUG=client xfce4-terminal --disable-server '
+                '--execute /bin/sh -i '
+                '>/var/log/naseed-desktop/xfce4-terminal.log 2>&1 &\n'
+                'xfce_pid=$!\n'
+                'sleep 2\n'
+                'WAYLAND_DEBUG=client ristretto /root/desktop/verification.png '
+                '>/var/log/naseed-desktop/ristretto.log 2>&1 &\n'
+                'ristretto_pid=$!\n'
+                "echo 'DESKTOP_SESSION_APPS_STARTED=1'")
+            content = content.replace(point, original_apps)
     dest.write_text(content)
     dest.chmod(0o755)
 PY
@@ -81,6 +127,29 @@ printf 'original native text\n' |
 sudo mkdir -p "$root/root/.config"
 printf '[Default Applications]\ntext/plain=org.xfce.mousepad.desktop;\n' |
     sudo tee "$root/root/.config/mimeapps.list" >/dev/null
+# Test image DATA for original unmodified Ristretto/GdkPixbuf.
+# No self-written GUI executable is installed into Alpine.
+if [ "$five_apps" = 1 ]; then
+    sudo python3 - "$root/root/desktop/verification.png" <<'PYPNG'
+from pathlib import Path
+import struct, sys, zlib
+width, height = 96, 96
+pixels = b"".join(
+    b"\0" + b"".join(
+        bytes(((3*x+2*y)&255, (2*y+40)&255, (x+2*y)&255, 255))
+        for x in range(width))
+    for y in range(height)
+)
+def chunk(tag, data):
+    return (struct.pack(">I", len(data)) + tag + data +
+            struct.pack(">I", zlib.crc32(tag+data)&0xffffffff))
+png = (bytes([137,80,78,71,13,10,26,10]) +
+       chunk(b"IHDR", struct.pack(">IIBBBBB", width,height,8,6,0,0,0)) +
+       chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b""))
+Path(sys.argv[1]).write_bytes(png)
+assert len(png) > 1200
+PYPNG
+fi
 # XML/GSettings caches are architecture-neutral and must be regenerated
 # after --no-scripts APK staging. Use actual Alpine host tools, not a guest
 # syscall escape hatch.
@@ -103,12 +172,17 @@ mcopy -o -i "$base/desktop-efi.img" "$base/desktop-limine.conf" \
 if [ "$virgl_mode" = 1 ]; then
     # Same REAL Alpine/OpenRC/Weston/Thunar; only compositor renderer and
     # QEMU GPU switch to VirGL. Host XWD is required (QMP lacks GL Surface).
-    NAS_NATIVE_VIRGL_DESKTOP=1 LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
+    NAS_NATIVE_VIRGL_DESKTOP=1 NAS_NATIVE_FIVE_APPS="$five_apps" \
+      LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
       xvfb-run -a -s "-screen 0 1280x800x24 +extension GLX" \
       python3 tests/native-boot.py "$arch" "$base/desktop-efi.img" \
       "$base/desktop-virgl-serial.log" desktop "$disk"
     e2fsck -fn "$disk"
-    echo "PASS: $arch original Alpine OpenRC -> Weston VirGL GL -> Thunar, real SDL pixels and durable ext4"
+    if [ "$five_apps" = 1 ]; then
+        echo "PASS: $arch five original Alpine apps under shared Weston VirGL GL with real host pixels and clean ext4"
+    else
+        echo "PASS: $arch original Alpine OpenRC -> Weston VirGL GL -> Thunar, real SDL pixels and durable ext4"
+    fi
     exit 0
 fi
 python3 tests/native-boot.py "$arch" "$base/desktop-efi.img" \
