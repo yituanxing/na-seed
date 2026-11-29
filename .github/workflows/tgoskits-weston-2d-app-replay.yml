@@ -9,6 +9,7 @@ on:
       - "tests/tgos-weston-guest.py"
       - "kernel/platform/x86_virtio_pci.c"
       - "tests/tgos-render-alpine.sh"
+      - "tests/tgos-weston-ext4-two-boot.sh"
       - "ports/uboot/compat/virtio_ring.h"
       - ".github/workflows/tgoskits-weston-2d-app-replay.yml"
       - "kernel/fs/drm_chrdev.c"
@@ -41,36 +42,12 @@ jobs:
       - name: Verify exact 2D app replay driver and real Weston GL harness syntax
         run: |
           sh -n tests/tgos-render-alpine.sh
+          sh -n tests/tgos-weston-ext4-two-boot.sh
           python3 -m py_compile tests/tgos-weston-guest.py tests/tgos-weston-2d-apps.py tests/tgos-weston-qmp-input.py
       - name: Replay five real Alpine GPU desktop apps then cold reboot SAME ext4 drive and reopen
         run: |
-          xvfb-run -a -s "-screen 0 1280x800x24 +extension GLX" sh -ec '
-            TGOS_WESTON_PROBE=1 TGOS_WESTON_2D_APP_REPLAY=1 \
-              sh tests/tgos-render-alpine.sh
-            work=build/tgos-weston-alpine
-            cp "$work/serial.log" "$work/serial-first.log"
-            cp "$work/weston-desktop.ppm" "$work/weston-desktop-first.ppm"
-            cp "$work/qmp-input.log" "$work/qmp-first.log"
-            cp "$work/qmp-terminal-before.xwd" "$work/qmp-terminal-before-first.xwd"
-            cp "$work/qmp-terminal-after.xwd" "$work/qmp-terminal-after-first.xwd"
-            grep -Fq "TGOS_WESTON_MORE_APPS_REAL_XFCE4_VTE_SHELL_INPUT_PASS" "$work/serial-first.log"
-            grep -Fq "TGOS_WESTON_MORE_APPS_REAL_RISTRETTO_PNG_PASS" "$work/serial-first.log"
-            # The SECOND QEMU process uses the existing physical ext4 file.
-            # Never mkfs or seed data again; prove persisted bytes after boot.
-            TGOS_WESTON_PROBE=1 TGOS_WESTON_2D_APP_REPLAY=1 \
-              TGOS_WESTON_EXT4_REOPEN=1 sh tests/tgos-render-alpine.sh
-            grep -Fq "TGOS_WESTON_EXT4_GUI_REOPEN_PASS" "$work/serial.log"
-            grep -Fq "TGOS_WESTON_EXT4_REOPEN_VTE_COMMAND_PERSISTED_PASS" "$work/serial.log"
-            # Host e2fsck/debugfs assertions run in tgos-render-alpine.sh
-            # after each QEMU exits; their PASS lines belong to the host job
-            # log, not the guest serial.log. Independently verify the offline
-            # artifact files instead of grep'ing host messages in serial.
-            grep -Fq "Type: regular" "$work/ext4-vte-command.txt"
-            test "$(cat "$work/ext4-note.txt")" = "naseed gui roundtrip"
-            test "$(cat "$work/ext4-archive.txt")" = "naseed gui roundtrip"
-            test -s "$work/qmp-reopen-visible.xwd"
-            echo "TGOS_WESTON_EXT4_INDEPENDENT_REBOOT_PASS"
-          '
+          xvfb-run -a -s "-screen 0 1280x800x24 +extension GLX" \
+            sh tests/tgos-weston-ext4-two-boot.sh
       - name: Preserve original desktop apps, QEMU host screen and kernel serial evidence
         if: always()
         uses: actions/upload-artifact@v4
