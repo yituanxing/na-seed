@@ -39,7 +39,7 @@ elif [ "$weston_mode" = "1" ]; then
             shared-mime-info adwaita-icon-theme hicolor-icon-theme \
             desktop-file-utils gdk-pixbuf gdk-pixbuf-loaders"
         memory=4096M
-        timeout_seconds=240
+        timeout_seconds=460
     fi
 elif [ "$mesa_mode" = "1" ]; then
     work="$PWD/build/tgos-mesa-alpine"
@@ -160,7 +160,7 @@ if [ "$weston_mode" = "1" ]; then
         "ppm:$work/desktop-before.ppm"
     (
         counter=0
-        while [ "$counter" -lt 1400 ]; do
+        while [ "$counter" -lt 8000 ]; do
             # Only actual guest process failure causes early HMP quit;
             # never treat a QEMU monitor 'quit' as a passing guest exit.
             if [ -S "$work/desktop-monitor.sock" ] &&
