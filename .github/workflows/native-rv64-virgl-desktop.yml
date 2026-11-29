@@ -1,0 +1,76 @@
+name: NaSeed RV64 native Alpine Weston VirGL GL desktop
+on:
+  push:
+    branches: [experiment/virgl-rv64-desktop-20261129]
+    paths:
+      - "tests/native-boot.py"
+      - "tests/native-desktop.sh"
+      - ".github/workflows/native-rv64-virgl-desktop.yml"
+      - "scripts/build-native-full.sh"
+      - "scripts/build-tgoskits-drm-ffi.sh"
+      - "ports/tgoskits-drm-ffi/**"
+      - ".github/workflows/native-rv64-virgl-desktop.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: naseed-native-rv64-virgl-desktop-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  alpine-rv64-gl:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install original Alpine, real QEMU VirGL and EFI dependencies
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends \
+            git clang lld make binutils curl python3 python3-pexpect \
+            cpio xorriso qemu-system-arm qemu-system-misc qemu-system-gui \
+            qemu-efi-riscv64 qemu-efi-riscv64 ipxe-qemu \
+            dosfstools mtools e2fsprogs openssl \
+            libvirglrenderer1 libegl1 libgl1-mesa-dri libgl1 \
+            xvfb xauth x11-apps imagemagick
+          rustup toolchain install nightly-2026-11-13 --profile minimal \
+            --component rust-src --target riscv64gc-unknown-none-elf
+          docker info
+      - name: Check real guest and native GL boot syntax
+        run: |
+          sh -n tests/native-desktop.sh
+          sh -n tests/native-openrc.sh
+          sh -n tests/native-root.sh
+          sh -n scripts/build-native-full.sh
+          python3 -m py_compile tests/native-boot.py
+      - name: Compile original TGOS Rust GPU plus genuine native ext4 and input
+        env:
+          NAS_ENABLE_LWEXT4: "1"
+          NAS_ENABLE_VIRTIO_BLK: "1"
+          NAS_ENABLE_VIRTIO_INPUT: "1"
+          NAS_ENABLE_VIRTIO_GPU: "1"
+          NAS_ENABLE_M191_ALPINE_ROOT: "1"
+          NAS_M241_PLATFORM_POWERDOWN: "1"
+          NAS_EXPERIMENT_TGOS_DRM_FFI: "1"
+          NAS_EXPERIMENT_TGOS_GPU_OWNER: "1"
+        run: make ARCH=riscv64 kernel
+      - name: Prepare and boot original Alpine root/OpenRC under native kernel
+        run: |
+          sh tests/native-boot.sh riscv64
+          sh tests/native-alpine.sh riscv64
+          sh tests/native-root.sh riscv64
+          sh tests/native-openrc.sh riscv64
+      - name: Run original Alpine OpenRC Weston GL VirGL and Thunar desktop
+        env:
+          NAS_NATIVE_VIRGL_DESKTOP: "1"
+        run: sh tests/native-desktop.sh riscv64
+      - name: Preserve original Alpine/QEMU GL and ext4 evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-rv64-original-alpine-virgl-desktop
+          path: |
+            build/native-boot/riscv64/desktop-virgl-serial.log
+            build/native-boot/riscv64/riscv64-desktop-gl-host-before.ppm
+            build/native-boot/riscv64/riscv64-desktop-gl-host-after.ppm
+            build/native-boot/riscv64/desktop.ext4
+          if-no-files-found: ignore
