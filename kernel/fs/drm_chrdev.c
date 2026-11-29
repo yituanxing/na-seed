@@ -5,6 +5,7 @@
 #include "drm_chrdev.h"
 #include "drm_gem.h"
 #include "drm_kms.h"
+#include "syscall.h"
 #include "eventfd.h"
 #include "../drivers/core/chrdev.h"
 #include "../drivers/display/virtio_gpu.h"
@@ -29,6 +30,10 @@ extern int nas_tgos_drm_check_original_abi(void);
 /* Exact Linux UAPI ioctl numbers: /uapi/drm/virtgpu_drm.h.
  * Only original GPU capset discovery is implemented. There is deliberately
  * no fake GEM, EXECBUFFER, KMS or OpenGL 3D advertising. */
+#define NAS_DRM_IOCTL_PRIME_HANDLE_TO_FD UINT32_C(0xc00c642d)
+#define NAS_DRM_IOCTL_PRIME_FD_TO_HANDLE UINT32_C(0xc00c642e)
+#define NAS_DRM_PRIME_CLOEXEC 1U
+#define NAS_DRM_PRIME_RDWR 2U
 #define NAS_DRM_IOCTL_VIRTGPU_MAP UINT32_C(0xc0106441)
 #define NAS_DRM_IOCTL_VIRTGPU_EXECBUFFER UINT32_C(0xc0406442)
 #define NAS_DRM_IOCTL_VIRTGPU_WAIT UINT32_C(0xc0086448)
@@ -77,6 +82,14 @@ struct nas_drm_version {
     uint64_t name_len,name,date_len,date,desc_len,desc;
 };
 struct nas_drm_get_cap {uint64_t capability,value;};
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+struct nas_drm_prime_handle {
+    uint32_t handle,flags;
+    int32_t fd;
+};
+_Static_assert(sizeof(struct nas_drm_prime_handle)==12U,
+               "Linux DRM PRIME ioctl ABI");
+#endif
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
 /* Exact pinned TGOSKits axdrm VirtGPU UAPI field order and LP64 size. */
 struct nas_drm_virtgpu_execbuffer {
@@ -300,6 +313,13 @@ static uint64_t drm_cap(uint64_t user_arg,bool is_render) {
     case 0x03U: /* DRM_CAP_DUMB_PREFERRED_DEPTH */
     case 0x04U: /* DRM_CAP_DUMB_PREFER_SHADOW */
     case 0x05U: /* DRM_CAP_PRIME */
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+        /* Linux PRIME import/export now uses a genuine FD File, imported
+         * GEM object pin, and the original TGOSKits GPU owner. Never
+         * advertise for non-owner builds or software-only DRM. */
+        cap.value=3U; /* DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT */
+        break;
+#endif
     case 0x06U: /* DRM_CAP_TIMESTAMP_MONOTONIC */
     case 0x07U: /* DRM_CAP_ASYNC_PAGE_FLIP */
     case 0x10U: /* DRM_CAP_ADDFB2_MODIFIERS */
@@ -529,6 +549,56 @@ static uint64_t render_transfer(unsigned slot,uint64_t arg,uint32_t to_host) {
                 NAS_DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST,rc);
     return (uint64_t)(int64_t)rc;
 }
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+/* Actual upstream Linux DRM PRIME handle->dma-buf FD and dma-buf FD->handle.
+ * Distinct source/importer OpenFiles retain the SAME genuine VirGL resource,
+ * whose backing and fence belong to the pinned TGOSKits driver. No fake FD
+ * integers, no invented pixel buffers and no separate VirtGPU protocol. */
+static uint64_t prime_handle_to_fd(unsigned source_slot,uint64_t user_arg) {
+    struct nas_drm_prime_handle req;
+    if(!nas_user_read_bytes(user_arg,(uint8_t *)&req,sizeof(req)) ||
+       !nas_user_prepare_write(user_arg,sizeof(req)))
+        return (uint64_t)-EFAULT;
+    if(req.flags&~(NAS_DRM_PRIME_CLOEXEC|NAS_DRM_PRIME_RDWR))
+        return (uint64_t)-EINVAL;
+    unsigned fds[2],slots[2];
+    int rc=nas_fd_reserve(nas_current_task,0,1,fds,slots,
+                          "drm PRIME_HANDLE_TO_FD");
+    if(rc)return (uint64_t)(int64_t)rc;
+    if(!nas_fd_install_new(nas_current_task,fds[0],slots[0],
+                           FD_GPU_DMABUF,2U,
+                           (req.flags&NAS_DRM_PRIME_CLOEXEC)!=0))
+        return (uint64_t)-EAGAIN;
+    rc=nas_drm_gem_dmabuf_export(source_slot,req.handle,slots[0]);
+    if(rc) {
+        nas_fs_close_fd(fds[0]);
+        return (uint64_t)(int64_t)rc;
+    }
+    req.fd=(int32_t)fds[0];
+    if(!nas_user_write_bytes(user_arg,(const uint8_t *)&req,sizeof(req))) {
+        nas_fs_close_fd(fds[0]);
+        return (uint64_t)-EFAULT;
+    }
+    return 0;
+}
+static uint64_t prime_fd_to_handle(unsigned target_slot,uint64_t user_arg) {
+    struct nas_drm_prime_handle req;
+    if(!nas_user_read_bytes(user_arg,(uint8_t *)&req,sizeof(req)) ||
+       !nas_user_prepare_write(user_arg,sizeof(req)))
+        return (uint64_t)-EFAULT;
+    if(req.flags || req.fd<0 || req.fd>=NAS_FD_LIMIT ||
+       nas_current_task->fds->entries[req.fd].kind!=FD_GPU_DMABUF)
+        return (uint64_t)-EBADF;
+    unsigned dmabuf_slot=nas_current_task->fds->entries[req.fd].slot;
+    uint32_t handle=0;
+    int rc=nas_drm_gem_dmabuf_import(dmabuf_slot,target_slot,&handle);
+    if(rc)return (uint64_t)(int64_t)rc;
+    req.handle=handle;
+    if(!nas_user_write_bytes(user_arg,(const uint8_t *)&req,sizeof(req)))
+        return (uint64_t)-EFAULT;
+    return 0;
+}
+#endif
 static uint64_t render_gem_close(unsigned slot,uint64_t arg) {
     struct nas_drm_gem_close req;
     if(!nas_user_read_bytes(arg,(uint8_t *)&req,sizeof(req)))
@@ -536,7 +606,8 @@ static uint64_t render_gem_close(unsigned slot,uint64_t arg) {
     if(req.pad)return (uint64_t)-EINVAL;
     /* This File's KMS framebuffer retains the resource until RMFB (or
      * final File close). Never unref the upstream host BO mid-scanout. */
-    if(nas_drm_kms_gpu_bo_pinned(slot,req.handle))
+    if(nas_drm_kms_gpu_bo_pinned(slot,req.handle) ||
+       nas_drm_gem_tgos_external_pins(slot,req.handle))
         return (uint64_t)-EBUSY;
     return (uint64_t)(int64_t)
         nas_tgos_original_gpu_render_resource_close((uint32_t)slot,
@@ -699,6 +770,14 @@ uint64_t nas_drm_chrdev_ioctl(uint64_t fd,uint64_t request,uint64_t user_arg) {
         return (uint64_t)-EBADF;
     unsigned slot=nas_current_task->fds->entries[fd].slot;
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+    if(request==NAS_DRM_IOCTL_PRIME_HANDLE_TO_FD ||
+       request==NAS_DRM_IOCTL_PRIME_FD_TO_HANDLE) {
+        if(!drm_present(render_file(slot)?128U:0U))
+            return (uint64_t)-ENODEV;
+        return request==NAS_DRM_IOCTL_PRIME_HANDLE_TO_FD ?
+            prime_handle_to_fd(slot,user_arg):
+            prime_fd_to_handle(slot,user_arg);
+    }
     if(render_file(slot) || tgos_virtgpu_vendor_ioctl(request)) {
         if(!drm_present(128U))return (uint64_t)-ENODEV;
         if(request==NAS_DRM_IOCTL_VERSION)return drm_version(user_arg,true);
