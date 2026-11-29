@@ -61,6 +61,7 @@ jobs:
             build/tgos-weston-alpine/qmp-input.log
             build/tgos-weston-alpine/qmp-terminal-before.xwd
             build/tgos-weston-alpine/qmp-terminal-after.xwd
+            build/tgos-weston-alpine/qmp-host-desktop-ready.xwd
             build/tgos-weston-alpine/qmp-editor-before.xwd
             build/tgos-weston-alpine/qmp-editor-after.xwd
             build/tgos-weston-alpine/qmp-documents-attempt-*.xwd

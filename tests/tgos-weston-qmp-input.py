@@ -164,12 +164,43 @@ def changed_pixels(first, second):
                for n in range(0, len(first), 4))
 
 
+def wait_for_real_host_desktop(socket_path):
+    """Do not send GUI keys to the UEFI boot screen.
+
+    The original guest can print its Wayland/GTK ready marker *before* QEMU's
+    SDL GL window has replaced the firmware frame. A real 600x600 desktop
+    contains >350k nonblack pixels; the TianoCore firmware contains ~14k.
+    Synchronize on real host XWD pixels, not arbitrary fixed startup delays.
+    """
+    end = time.monotonic() + 90
+    last_lit = 0
+    for attempt in range(90):
+        pixels = host_region_pixels(240, 840, 160, 760)
+        lit = sum(any(pixels[i:i+3])
+                  for i in range(0, len(pixels), 4*17))
+        last_lit = lit
+        if lit >= 12000:
+            print("TGOS_WESTON_REAL_HOST_SDL_DESKTOP_READY "
+                  f"sampled_nonblack={lit} attempt={attempt+1}", flush=True)
+            subprocess.run(
+                ["xwd", "-root", "-silent", "-out",
+                 os.path.join(os.path.dirname(socket_path),
+                              "qmp-host-desktop-ready.xwd")],
+                check=True, timeout=20)
+            return
+        time.sleep(min(1, max(0.1, end - time.monotonic())))
+    raise RuntimeError(
+        "real QEMU SDL still shows UEFI/black frame when guest claims GTK "
+        f"ready: sampled_nonblack={last_lit}")
+
+
 def main():
     if len(sys.argv) != 3 or sys.argv[2] not in ("editor", "fileops", "terminal"):
         raise SystemExit(
             "usage: tgos-weston-qmp-input.py QMP_SOCKET editor|fileops|terminal")
     socket_path, phase = sys.argv[1:]
     with QMP(socket_path) as qmp:
+        wait_for_real_host_desktop(socket_path)
         mice = qmp.call("query-mice")
         print("TGOS_WESTON_2D_APPS_HOST_QMP_MICE: " + repr(mice), flush=True)
         if not any("Virtio" in mouse.get("name", "") and
