@@ -118,7 +118,7 @@ test -x "$root/usr/bin/python3"
 test -e "$root/usr/lib/libdrm.so.2"
 test -e "$root/lib/ld-musl-x86_64.so.1"
 if [ "$desktop_apps_mode" = "1" ]; then
-    sudo cp tests/tgos-weston-2d-apps.py "$root/root/tgos-weston-2d-apps.py"
+    sudo cp tests/tgos-weston-2d-apps.py "$root/root/tgos_weston_2d_apps.py"
 fi
 (cd "$root" && sudo find . -print | LC_ALL=C sort |
     sudo cpio -o -H newc --quiet --owner=0:0) > "$work/rootfs.cpio"
