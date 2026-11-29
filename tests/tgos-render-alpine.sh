@@ -83,6 +83,19 @@ docker run --rm -v "$root:/target" \
 # target Alpine rootfs. Build them with the ORIGINAL target binaries before
 # packing the immutable CPIO. This is distro packaging, not a fake GTK shim.
 if [ "$weston_mode" = "1" ]; then
+    # GdkPixbuf 2.42 uses GIO MIME sniffing on Alpine. The --no-scripts
+    # rootfs installation omitted shared-mime-info's update-mime-database
+    # trigger, so even the BUILTIN libpng decoder could not be selected.
+    # Reconstruct the original distro MIME cache before testing PNG.
+    test -s "$root/usr/share/mime/packages/freedesktop.org.xml" || {
+        echo "FAIL: actual Alpine shared-mime-info XML not installed" >&2
+        exit 1
+    }
+    sudo chroot "$root" /usr/bin/update-mime-database /usr/share/mime
+    test -s "$root/usr/share/mime/mime.cache" || {
+        echo "FAIL: original Alpine GIO MIME database absent" >&2
+        exit 1
+    }
     sudo chroot "$root" /usr/bin/gdk-pixbuf-query-loaders --update-cache
     sudo chroot "$root" /usr/bin/glib-compile-schemas /usr/share/glib-2.0/schemas
     pixbuf_cache="$root/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"
