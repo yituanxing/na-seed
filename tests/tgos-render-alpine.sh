@@ -90,12 +90,31 @@ if [ "$weston_mode" = "1" ]; then
         echo "FAIL: original Alpine GDK-Pixbuf loader cache was not generated" >&2
         exit 1
     }
-    # Require a real PNG decoder. A nonempty loaders.cache could contain
-    # only BMP/WebP/XPM entries while GTK's embedded PNG icons still crash.
-    grep -Fq '"png"' "$pixbuf_cache" || {
-        echo "FAIL: original Alpine GDK-Pixbuf PNG loader missing" >&2
+    # GdkPixbuf 2.42 on Alpine can compile the PNG decoder directly into
+    # libgdk_pixbuf (via libpng), so a PNG entry in loaders.cache is *not*
+    # required. Test real image decoding with the ORIGINAL Alpine utility,
+    # not an invalid cache-text grep or a fake GTK shim. The generated PNG
+    # exists only for an image-decoder smoke test and is excluded from CPIO.
+    sudo python3 - "$root/tmp/pixbuf-probe.png" <<'PY_PNG'
+import pathlib, struct, sys, zlib
+def chunk(kind, payload):
+    return (struct.pack(">I", len(payload)) + kind + payload +
+            struct.pack(">I", zlib.crc32(kind + payload) & 0xffffffff))
+scanline = b"\\x00" + b"\\xf0\\x40\\x20\\xff"
+png = (b"\\x89PNG\\r\\n\\x1a\\n" +
+       chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0)) +
+       chunk(b"IDAT", zlib.compress(scanline)) +
+       chunk(b"IEND", b""))
+pathlib.Path(sys.argv[1]).write_bytes(png)
+PY_PNG
+    sudo chroot "$root" /usr/bin/gdk-pixbuf-thumbnailer -s 16 \
+        /tmp/pixbuf-probe.png /tmp/pixbuf-probe-decoded.png
+    test -s "$root/tmp/pixbuf-probe-decoded.png" || {
+        echo "FAIL: original Alpine GdkPixbuf could not decode PNG" >&2
         exit 1
     }
+    sudo rm -f "$root/tmp/pixbuf-probe.png" "$root/tmp/pixbuf-probe-decoded.png"
+    echo "TGOS_WESTON_ORIGINAL_ALPINE_PNG_DECODER_PASS"
     test -s "$root/usr/share/glib-2.0/schemas/gschemas.compiled" || {
         echo "FAIL: original Alpine GSettings compiled schemas missing" >&2
         exit 1
