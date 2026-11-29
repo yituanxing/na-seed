@@ -50,6 +50,7 @@ sudo touch "$root/lib/modules/$kernel_release/modules.dep"
 echo "PASS: exported Alpine is a real installed OS, not a Docker container"
 sudo rm -f "$root/root/install-profile.sh"
 sudo install -m 0755 tests/full-alpine-dac-probe.py "$root/root/naseed-dac-probe.py"
+sudo install -m 0755 tests/full-alpine-unix-probe.py "$root/root/naseed-unix-probe.py"
 printf 'naseed-alpine\n' | sudo tee "$root/etc/hostname" >/dev/null
 # Preserve the stock Alpine OpenRC runlevels after Docker export.
 # These are symlinks to ORIGINAL APK init scripts, not synthetic services.
