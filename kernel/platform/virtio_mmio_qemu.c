@@ -52,7 +52,8 @@ int nas_qemu_virtio_mmio_probe(uint64_t physical, uint64_t virtual_base,
             .vendor_id=reg[3],
             .resource={.kind=NAS_BUS_RESOURCE_VIRTIO_MMIO,
                        .irq={.domain=irq_domain,.hwirq=irq_first+slot},
-                       .view.mmio={.registers=reg,.mapped_bytes=stride}},
+                       .view.mmio={.registers=reg,.mapped_bytes=stride,
+                                   .physical_base=physical+(uint64_t)slot*stride}},
             .virtio=&transports[slot]
         };
         rc=nas_bus_device_register(&devices[slot]);
