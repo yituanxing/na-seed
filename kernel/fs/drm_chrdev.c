@@ -39,7 +39,8 @@ extern int nas_tgos_drm_check_original_abi(void);
 #define NAS_DRM_IOCTL_VIRTGPU_EXECBUFFER UINT32_C(0xc0406442)
 #define NAS_DRM_IOCTL_VIRTGPU_WAIT UINT32_C(0xc0086448)
 #define NAS_TGOS_MAX_RENDER_COMMAND (1024U*1024U)
-#define NAS_TGOS_MAX_RENDER_BOS 16U
+/* Bound real Mesa EXECBUFFER handles to the same TGOS per-File table. */
+#define NAS_TGOS_MAX_RENDER_BOS 64U
 #define NAS_DRM_IOCTL_VIRTGPU_RESOURCE_CREATE UINT32_C(0xc0386444)
 #define NAS_DRM_IOCTL_VIRTGPU_RESOURCE_INFO UINT32_C(0xc0106445)
 #define NAS_DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST UINT32_C(0xc02c6446)
@@ -818,8 +819,8 @@ uint64_t nas_drm_chrdev_ioctl(uint64_t fd,uint64_t request,uint64_t user_arg) {
         return dumb_destroy(slot,user_arg,false);
     if(request==NAS_DRM_IOCTL_GEM_CLOSE) {
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
-        /* Per-file VirGL handles 1..16 are reserved. Dumb GEM handles
-         * start at 17 in this experimental kernel; never destroy an
+        /* Per-file VirGL handles 1..64 are reserved. Dumb GEM handles
+         * start at 65 in this experimental kernel; never destroy an
          * in-flight GPU BO with dumb_destroy before the host fence. */
         struct nas_drm_gem_close req;
         if(!nas_user_read_bytes(user_arg,(uint8_t *)&req,sizeof(req)))
