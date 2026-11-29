@@ -119,6 +119,28 @@ int nas_netlink_kobject_get_passcred(unsigned slot,bool *value) {
     return 0;
 }
 
+/* Ordinary libudev multicast uses group=2 and actual caller identity,
+ * never Linux's trusted kernel group=1. Both groups share one bounded FIFO
+ * per subscribed socket; no application may inject a kernel-origin event. */
+static bool queue_event(struct kobject_socket *s,const uint8_t *bytes,
+                        unsigned length,unsigned group,
+                        uint32_t pid,uint32_t uid,uint32_t gid) {
+    if(!s || length>KOBJECT_EVENT_BYTES ||
+       s->ep.count>=KOBJECT_QUEUE_LIMIT ||
+       (uint64_t)s->queued_bytes+length>s->ep.receive_quota) {
+        if(s)s->overrun=true;
+        return false;
+    }
+    struct kobject_record *m=&s->queue[
+        (s->ep.head+s->ep.count)%KOBJECT_QUEUE_LIMIT];
+    m->length=(uint16_t)length;
+    m->group=(uint16_t)group;
+    m->pid=pid;m->uid=uid;m->gid=gid;
+    memcpy(m->data,bytes,length);
+    s->queued_bytes+=length;
+    s->ep.count++;
+    return true;
+}
 /* A sysfs "uevent" write can re-announce only a device that is still
  * registered with the real input core. This is the same operation invoked
  * by stock udevadm trigger. Merely opening a monitor emits nothing.
@@ -163,28 +185,6 @@ static void event_device_path(struct event_builder *b,unsigned index,
         append_piece(b,"/event");
         append_integer(b,index);
     }
-}
-/* Ordinary libudev multicast uses group=2 and actual caller identity,
- * never Linux's trusted kernel group=1. Both groups share one bounded FIFO
- * per subscribed socket; no application may inject a kernel-origin event. */
-static bool queue_event(struct kobject_socket *s,const uint8_t *bytes,
-                        unsigned length,unsigned group,
-                        uint32_t pid,uint32_t uid,uint32_t gid) {
-    if(!s || length>KOBJECT_EVENT_BYTES ||
-       s->ep.count>=KOBJECT_QUEUE_LIMIT ||
-       (uint64_t)s->queued_bytes+length>s->ep.receive_quota) {
-        if(s)s->overrun=true;
-        return false;
-    }
-    struct kobject_record *m=&s->queue[
-        (s->ep.head+s->ep.count)%KOBJECT_QUEUE_LIMIT];
-    m->length=(uint16_t)length;
-    m->group=(uint16_t)group;
-    m->pid=pid;m->uid=uid;m->gid=gid;
-    memcpy(m->data,bytes,length);
-    s->queued_bytes+=length;
-    s->ep.count++;
-    return true;
 }
 int nas_netlink_kobject_emit_input(unsigned index,bool event_node,
                                   const char *action) {
