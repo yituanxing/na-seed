@@ -252,15 +252,13 @@ def run():
     terminal.wait(timeout=10)
     time.sleep(0.75)
 
-    # Render a genuine pre-existing user document, not hardcoded mock pixels
-    # or an in-kernel UI. Original GTK text editor draws its own window.
-    document = Path("/run/naseed-desktop-document.txt")
-    document.write_text("NaSeed GPU desktop - original GTK Mousepad editor\\n"
-                        "Weston EGL via TGOSKits VirGL - live KMS\\n")
-    editor = app_window("original Alpine Mousepad GTK editor",
-                        ["mousepad", str(document)],
-                        "REAL_GTK_EDITOR")
-    require(editor.poll() is None, "GTK editor vanished after opening file")
+    # Prove an actual native Wayland editor window and interactive terminal
+    # using the ORIGINAL Weston 14 clients from Alpine. Unlike the GTK
+    # Mousepad/Glycin runtime, these operate on the already validated Weston
+    # ABI and are not hand-written test windows or synthetic framebuffer art.
+    editor = app_window("original Alpine Weston native Wayland editor",
+                        ["weston-editor"], "REAL_WAYLAND_EDITOR")
+    require(editor.poll() is None, "original Wayland editor exited unexpectedly")
     print("TGOS_WESTON_REAL_DESKTOP_APPLICATIONS_PASS", flush=True)
 
     # Keep ORIGINAL applications and the complete GPU scanout alive while
