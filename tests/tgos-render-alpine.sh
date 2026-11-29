@@ -154,6 +154,7 @@ test -n "$ovmf"
 # captures the SAME X11 display as QEMU, not a separate blank server.
 monitor_opt=none
 desktop_snapshot_pid=""
+rm -f "$work/qmp-terminal-before.xwd" "$work/qmp-terminal-after.xwd"
 if [ "$weston_mode" = "1" ]; then
     test -n "${DISPLAY:-}" || {
         echo "FAIL: Weston host screenshot requires DISPLAY from outer Xvfb" >&2
@@ -206,11 +207,15 @@ if [ "$weston_mode" = "1" ]; then
                 fi
                 if [ "$qmp_folder_sent" = "1" ] && [ "$qmp_terminal_sent" = "0" ] &&
                    grep -Fq "TGOS_WESTON_MORE_APPS_VTE_QMP_INPUT_READY" "$work/serial.log"; then
+                    xwd -root -silent -display "$DISPLAY" \
+                        -out "$work/qmp-terminal-before.xwd" || :
                     python3 tests/tgos-weston-qmp-input.py "$work/desktop-qmp.sock" terminal \
                         >> "$work/qmp-input.log" 2>&1 || {
                         cat "$work/qmp-input.log" >&2
                         exit 1
                     }
+                    xwd -root -silent -display "$DISPLAY" \
+                        -out "$work/qmp-terminal-after.xwd" || :
                     qmp_terminal_sent=1
                 fi
             fi

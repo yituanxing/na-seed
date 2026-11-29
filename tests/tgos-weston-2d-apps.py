@@ -247,6 +247,13 @@ def run_replay(env, weston, app_window, require, show_file):
         require(weston.poll() is None and applications[-1][1].poll() is None,
                 "real Xfce VTE or VirGL compositor died during input")
         time.sleep(0.4)
+    if not terminal_file.is_file():
+        show_file(Path("/run/tgos-REAL_XFCE4_TERMINAL.log"))
+        probe = subprocess.run(["pidof", "sh"], capture_output=True,
+                               text=True, timeout=10)
+        print("TGOS_WESTON_VTE_SHELL_PROCESSES "
+              f"rc={probe.returncode} pids={probe.stdout.strip()!r}",
+              flush=True)
     require(terminal_file.is_file(),
             "QMP VirtIO keyboard did not execute touch in original Xfce VTE shell")
     require(note.read_text().strip() == expected,
