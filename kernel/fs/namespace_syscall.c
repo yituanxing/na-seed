@@ -531,10 +531,32 @@ static uint64_t sys_mount(uint64_t source_ptr,uint64_t target_ptr,
     if(!rc)rc=nas_user_read_cstr(type_ptr,fstype,sizeof(fstype));
     if(!rc && data_ptr)rc=nas_user_read_cstr(data_ptr,data,sizeof(data));
     if(rc)return (uint64_t)(int64_t)rc;
-    if(strcmp(fstype,"tmpfs") && strcmp(fstype,"proc"))
+    if(strcmp(fstype,"tmpfs") && strcmp(fstype,"proc") &&
+       strcmp(fstype,"devtmpfs"))
         return (uint64_t)-ENODEV;
     rc=mount_target(target_ptr,target);
     if(rc)return (uint64_t)(int64_t)rc;
+    if(!strcmp(fstype,"devtmpfs")) {
+        /* A physical Alpine root already has one REAL class-backed /dev
+         * superblock, registered before PID1. Linux's OpenRC devfs init
+         * asks mount(2) to mount/remount the SAME devtmpfs at /dev.
+         * Verify the live VFS mount, rather than attach an overlay or
+         * conceal an unrelated mount. Metadata-mutating remount flags
+         * remain unsupported because this provider has no such operation. */
+        const uint64_t MS_REMOUNT=32ULL, MS_SILENT=1ULL<<15;
+        if(strcmp(target,"/dev") ||
+           (strcmp(source,"dev") && strcmp(source,"devtmpfs")) ||
+           (flags & ~(MS_REMOUNT|MS_SILENT|2ULL|4ULL|8ULL)) ||
+           data[0])return (uint64_t)-EOPNOTSUPP;
+        for(unsigned i=0;;i++) {
+            struct nas_vfs_mount_snapshot entry;
+            rc=nas_vfs_mount_snapshot(i,&entry);
+            if(rc)return (uint64_t)-ENODEV;
+            if(strcmp(entry.target,"/dev"))continue;
+            return !strcmp(entry.fstype,"devtmpfs") &&
+                   !entry.read_only ? 0 : (uint64_t)-EBUSY;
+        }
+    }
     if(!strcmp(fstype,"proc")) {
         if(strcmp(source,"proc") || (flags&~14ULL) || data[0] ||
            strcmp(target,"/proc"))return (uint64_t)-EINVAL;

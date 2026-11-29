@@ -1,0 +1,125 @@
+#!/bin/sh
+set -eu
+arch=$1
+case "$arch" in
+ x86_64) platform=linux/amd64 ;;
+ aarch64) platform=linux/arm64 ;;
+ riscv64) platform=linux/riscv64 ;;
+ *) exit 2 ;;
+esac
+work="$PWD/build/full-alpine/$arch"
+root="$work/root"
+mkdir -p "$work"
+version=3.23.7
+archive="alpine-minirootfs-$version-$arch.tar.gz"
+url="https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/$arch/$archive"
+curl -fLsS --retry 3 -o "$work/$archive" "$url"
+curl -fLsS --retry 3 -o "$work/$archive.sha256" "$url.sha256"
+(cd "$work" && sha256sum -c "$archive.sha256")
+# Execute Alpine's own apk and package hooks under a real Linux container
+# of the target ISA. No --no-scripts, patched packages or guest helper ELF.
+tag="naseed-full-alpine:$arch"
+docker import --platform "$platform" "$work/$archive" "$tag" >/dev/null
+cid=$(docker create --platform "$platform" "$tag" /bin/sh /root/install-profile.sh)
+trap 'docker rm -f "$cid" >/dev/null 2>&1 || :' EXIT
+docker cp tests/full-alpine-install.sh "$cid:/root/install-profile.sh"
+docker start -a "$cid"
+test "$(docker inspect -f '{{.State.ExitCode}}' "$cid")" = 0
+docker export "$cid" > "$work/installed-root.tar"
+sudo rm -rf "$root"
+mkdir -p "$root"
+sudo tar --numeric-owner -xf "$work/installed-root.tar" -C "$root"
+# Docker export includes the container sentinel /.dockerenv. It belongs to
+# the image-building *host*, not to the installed Alpine operating system.
+# If carried into the physical ext4, OpenRC classifies NaSeed as [DOCKER]
+# and deliberately skips the entire sysinit/udev chain. Remove the export
+# provenance only; leave stock OpenRC scripts and runtime rules untouched.
+sudo rm -f "$root/.dockerenv" "$root/run/.containerenv"
+test ! -e "$root/.dockerenv" && test ! -e "$root/run/.containerenv"
+echo "PASS: exported Alpine is a real installed OS, not a Docker container"
+sudo rm -f "$root/root/install-profile.sh"
+printf 'naseed-alpine\n' | sudo tee "$root/etc/hostname" >/dev/null
+# Preserve the stock Alpine OpenRC runlevels after Docker export.
+# These are symlinks to ORIGINAL APK init scripts, not synthetic services.
+for entry in \
+    sysinit/devfs sysinit/dmesg sysinit/udev sysinit/udev-trigger \
+    sysinit/udev-settle boot/hostname boot/bootmisc boot/localmount \
+    default/seatd default/dbus; do
+    level=${entry%/*}
+    service=${entry#*/}
+    test -x "$root/etc/init.d/$service" || {
+        echo "FAIL: stock Alpine OpenRC service unavailable: $service" >&2
+        exit 1
+    }
+    sudo mkdir -p "$root/etc/runlevels/$level"
+    sudo ln -sfn "/etc/init.d/$service" "$root/etc/runlevels/$entry"
+    test -L "$root/etc/runlevels/$entry"
+done
+echo "PASS: original Alpine sysinit/boot/default service symlinks staged"
+sudo cat "$root/root/installed-package-manifest.txt" > "$work/packages.txt"
+sudo cat "$root/etc/apk/world" > "$work/apk-world.txt"
+test "$(wc -l < "$work/packages.txt")" -gt 100
+# Exact upstream BusyBox and loader as an immutable rescue module only.
+mkdir -p "$work/rescue/bin" "$work/rescue/lib"
+sudo cat "$root/bin/busybox" > "$work/rescue/bin/busybox"
+sudo cat "$root/lib/ld-musl-$arch.so.1" > "$work/rescue/lib/ld-musl-$arch.so.1"
+chmod 755 "$work/rescue/bin/busybox" "$work/rescue/lib/ld-musl-$arch.so.1"
+(cd "$work/rescue" && find . -print | LC_ALL=C sort | cpio -o -H newc --quiet --owner=0:0) > "$work/rescue.cpio"
+disk="$work/root.ext4"
+rm -f "$disk"
+truncate -s 3072M "$disk"
+sudo mkfs.ext4 -q -F -t ext4 -b 4096 -O '^metadata_csum,^64bit' -d "$root" "$disk"
+e2fsck -fn "$disk"
+if [ "$arch" = x86_64 ]; then
+    out="$work/kernel"
+    make ARCH=x86_64 OUT="$out" NAS_ENABLE_LWEXT4=1 NAS_ENABLE_VIRTIO_BLK=1 \
+        NAS_ENABLE_M191_ALPINE_ROOT=1 NAS_ENABLE_VIRTIO_GPU=1 NAS_ENABLE_VIRTIO_INPUT=1 \
+        NAS_EXPERIMENT_TGOS_DRM_FFI=1 NAS_EXPERIMENT_TGOS_GPU_OWNER=1 iso
+    cp "$work/rescue.cpio" "$out/iso/boot/rootfs.cpio"
+    printf 'timeout: 0\n/NaSeed\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: naseed.argv=/sbin/init\n    module_path: boot():/boot/rootfs.cpio\n' > "$out/iso/boot/limine/limine.conf"
+    xorriso -as mkisofs -R -r -J --efi-boot boot/limine/limine-uefi-cd.bin \
+        --efi-boot-part --efi-boot-image -o "$work/boot.iso" "$out/iso"
+    # Match the proven M191 x86 partition layout.
+    truncate -s 3074M "$work/root.img"
+    printf 'label: dos\nunit: sectors\n\nstart=4096, type=83\n' | sfdisk "$work/root.img"
+    dd if="$disk" of="$work/root.img" bs=1M seek=2 conv=notrunc,fsync status=none
+else
+    make ARCH="$arch" kernel
+    sh tests/native-boot.sh "$arch"
+    NAS_ENABLE_LWEXT4=1 NAS_ENABLE_VIRTIO_BLK=1 NAS_ENABLE_VIRTIO_INPUT=1 \
+    NAS_ENABLE_VIRTIO_GPU=1 NAS_ENABLE_M191_ALPINE_ROOT=1 NAS_M241_PLATFORM_POWERDOWN=1 \
+    NAS_EXPERIMENT_TGOS_DRM_FFI=1 NAS_EXPERIMENT_TGOS_GPU_OWNER=1 make ARCH="$arch" kernel
+    cp "build/native-boot/$arch/efi.img" "$work/boot-efi.img"
+    mcopy -o -i "$work/boot-efi.img" "build/port-$arch/full/kernel.elf" ::/boot/kernel
+    mcopy -i "$work/boot-efi.img" "$work/rescue.cpio" ::/boot/rescue.cpio
+    printf 'timeout: 0\n/NaSeed\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: naseed.realtime=%s naseed.argv=/sbin/init\n    module_path: boot():/boot/rescue.cpio\n    dtb_path: boot():/boot/qemu-virt.dtb\n' "$(date -u +%s)" > "$work/limine.conf"
+    mcopy -o -i "$work/boot-efi.img" "$work/limine.conf" ::/boot/limine/limine.conf
+fi
+# Both original Alpine boots always run: a compositor failure on the first
+# boot cannot conceal APK/GCC/Git/SQLite persistence on the second.
+# Retain the failure verdict and never repair a dirty ext4 behind QEMU.
+failed=0
+for phase in install reboot; do
+    if LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
+      xvfb-run -a -s "-screen 0 1280x800x24 +extension GLX" \
+      python3 tests/full-alpine-boot.py "$arch" "$work" "$phase"; then
+        echo "PASS: $arch $phase full original Alpine guest acceptance"
+    else
+        echo "FAIL: $arch $phase full original Alpine guest acceptance" >&2
+        failed=1
+    fi
+    if [ "$arch" = x86_64 ]; then
+        dd if="$work/root.img" of="$disk" bs=1M skip=2 status=none
+    fi
+    e2fsck -fn "$disk"
+    if debugfs -R 'cat /root/full-rootfs-result.txt' "$disk" \
+        > "$work/result-$phase.txt" 2> "$work/result-$phase.stderr" \
+       && test "$(cat "$work/result-$phase.txt")" = 'native installed Alpine'; then
+        echo "PASS: $arch $phase real guest C program persisted on ext4"
+    else
+        echo "FAIL: $arch $phase original C program persistence" >&2
+        failed=1
+    fi
+done
+test "$failed" -eq 0
+echo "PASS: $arch installed Alpine complete profile booted, apk/desktop/toolchain and reboot verified"

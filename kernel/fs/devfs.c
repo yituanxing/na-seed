@@ -246,3 +246,24 @@ const struct nas_vfs_type nas_devfs_type={
     .chmod=device_chmod,.chown=device_chown,
     .statfs=statfs,.read_only=false
 };
+
+/* The external distro /dev is backed by the same live chrdev/block class
+ * registry as NaSeed's boot /dev, not a copy of static device files.
+ * The devtmpfs mount identity exposes that real kernel-populated namespace
+ * to stock OpenRC and udev. Linux devtmpfs reports TMPFS_MAGIC; no blocks
+ * or fake capacity are advertised since the backing devices are class-owned.
+ * Symlink/mknod policy is still limited by real devfs provider operations. */
+static int devtmpfs_statfs(const struct nas_fs_node *node,
+                           struct nas_vfs_statfs *out) {
+    int rc=statfs(node,out);
+    if(!rc)out->magic=0x01021994ULL;
+    return rc;
+}
+const struct nas_vfs_type nas_devtmpfs_type={
+    .name="devtmpfs",.exec_source_label="devtmpfs",
+    .root=root,.lookup_child=lookup_child,.read_dir=read_dir,
+    .getattr=getattr,.validate_inode=validate_inode,
+    .first_inode_pin=first_inode_pin,.last_inode_unpin=last_inode_unpin,
+    .chmod=device_chmod,.chown=device_chown,
+    .statfs=devtmpfs_statfs,.read_only=false
+};
