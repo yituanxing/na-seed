@@ -19,6 +19,7 @@
 #include "io.h"
 #include "file_ops.h"
 #include "unix_socket.h"
+#include "unix_record.h"
 #include "syscall.h"
 #include "socket_syscall.h"
 #include "path_request.h"
@@ -65,12 +66,17 @@ static uint64_t lwip_control_result(int rc) {
  * and socketpair. A listener owns pending accepted slots, never a task-local
  * FD until accept transfers ownership. All ISA-specific numbers are decoded
  * above this shared implementation. */
+static bool record_fd(uint64_t fd) {
+    return fd<NAS_FD_LIMIT && TASK.fds->entries[fd].kind==FD_SOCKET &&
+           nas_unix_record_is_slot(TASK.fds->entries[fd].slot);
+}
 static bool unix_fd(uint64_t fd) {
     return fd<NAS_FD_LIMIT && TASK.fds->entries[fd].kind==FD_SOCKET &&
            nas_file_slot_live(TASK.fds->entries[fd].slot)
            && !nas_lwip_socket_is_slot(TASK.fds->entries[fd].slot)
            && !nas_netlink_core_is_slot(TASK.fds->entries[fd].slot)
            && !nas_packet_socket_is_slot(TASK.fds->entries[fd].slot)
+           && !nas_unix_record_is_slot(TASK.fds->entries[fd].slot)
            ;
 }
 static uint64_t sys_socket(uint64_t domain,uint64_t type,uint64_t protocol) {
@@ -80,6 +86,7 @@ static uint64_t sys_socket(uint64_t domain,uint64_t type,uint64_t protocol) {
     unsigned socket_type=(unsigned)(type&15U);
     if(((domain==16 || domain==17) && socket_type!=3U) ||
        (socket_type!=1U
+        && !(domain==1 && (socket_type==2U || socket_type==5U))
         && !(domain==2 && (socket_type==2U || socket_type==3U))
         && !(domain==16 && socket_type==3U) /* SOCK_RAW Netlink */
         && !(domain==17 && socket_type==3U) /* SOCK_RAW Ethernet */
@@ -113,7 +120,11 @@ static uint64_t sys_socket(uint64_t domain,uint64_t type,uint64_t protocol) {
     if(!nas_fd_install_new(nas_current_task,fd,slot,FD_SOCKET,
                            2ULL|(type&0x800ULL),(type&0x80000ULL)!=0))
         nas_fail("reserved socket descriptor became occupied");
-    if(domain==1) {
+    if(domain==1 && socket_type!=1U) {
+        int rc=nas_unix_record_open(slot,socket_type);
+        if(rc) {nas_fs_close_fd(fd);return (uint64_t)(int64_t)rc;}
+    }
+    if(domain==1 && socket_type==1U) {
         int rc=nas_unix_socket_init(slot);
         if(rc) {
             nas_fs_close_fd(fd);
