@@ -1,0 +1,103 @@
+name: Native VirGL physical GUI and independent cold reboot
+on:
+  pull_request:
+    branches: [experiment/virgl-3isa-fiveapps-20261129]
+    paths:
+      - "tests/native-boot.py"
+      - "tests/tgos-weston-qmp-input.py"
+      - "kernel/fd.h"
+      - "kernel/fd.c"
+      - "kernel/fs/procfs.c"
+      - "kernel/fs/epoll.c"
+      - "kernel/fs/socket_syscall.c"
+      - "ports/lwip/netconn_bridge.h"
+      - "kernel/task.h"
+      - "tests/native-desktop.sh"
+      - ".github/workflows/native-virgl-cold-reboot.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-cold-reboot-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native-fiveapps:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            rust_target: aarch64-unknown-none
+          - arch: riscv64
+            rust_target: riscv64imac-unknown-none-elf
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install real QEMU VirGL EGL and cross-ISA Alpine toolchains
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends \
+            git clang lld make binutils curl python3 python3-pexpect \
+            cpio xorriso qemu-system-arm qemu-system-misc qemu-system-gui \
+            qemu-efi-aarch64 qemu-efi-riscv64 ipxe-qemu \
+            dosfstools mtools e2fsprogs openssl \
+            libvirglrenderer1 libegl1 libgl1-mesa-dri libgl1 \
+            xvfb xauth x11-apps imagemagick
+          rustup toolchain install nightly-2026-11-13 --profile minimal \
+            --component rust-src --target ${{ matrix.rust_target }}
+      - name: Validate original native desktop and kernel startup scripts
+        run: |
+          sh -n scripts/build-native-full.sh
+          sh -n scripts/build-tgoskits-drm-ffi.sh
+          sh -n tests/native-desktop.sh
+          sh -n tests/native-root.sh
+          sh -n tests/native-openrc.sh
+          python3 -m py_compile tests/native-boot.py tests/tgos-weston-qmp-input.py
+      - name: Boot standard native kernel and verify original Alpine binaries
+        run: |
+          make ARCH=${{ matrix.arch }} kernel
+          sh tests/native-boot.sh "${{ matrix.arch }}"
+          sh tests/native-alpine.sh "${{ matrix.arch }}"
+      - name: Compile real original Rust GPU with ext4 and VirtIO-MMIO inputs
+        env:
+          NAS_ENABLE_LWEXT4: "1"
+          NAS_ENABLE_VIRTIO_BLK: "1"
+          NAS_ENABLE_VIRTIO_INPUT: "1"
+          NAS_ENABLE_VIRTIO_GPU: "1"
+          NAS_ENABLE_M191_ALPINE_ROOT: "1"
+          NAS_EXPERIMENT_TGOS_DRM_FFI: "1"
+          NAS_EXPERIMENT_TGOS_GPU_OWNER: "1"
+        run: make ARCH=${{ matrix.arch }} kernel
+      - name: Verify genuine Alpine BusyBox on physical ext4 root
+        run: sh tests/native-root.sh "${{ matrix.arch }}"
+      - name: Build original GPU kernel for authorized OpenRC shutdown
+        env:
+          NAS_ENABLE_LWEXT4: "1"
+          NAS_ENABLE_VIRTIO_BLK: "1"
+          NAS_ENABLE_VIRTIO_INPUT: "1"
+          NAS_ENABLE_VIRTIO_GPU: "1"
+          NAS_ENABLE_M191_ALPINE_ROOT: "1"
+          NAS_M241_PLATFORM_POWERDOWN: "1"
+          NAS_EXPERIMENT_TGOS_DRM_FFI: "1"
+          NAS_EXPERIMENT_TGOS_GPU_OWNER: "1"
+        run: make ARCH=${{ matrix.arch }} kernel
+      - name: Check real Alpine OpenRC PID1 and clean ext4 poweroff
+        run: sh tests/native-openrc.sh "${{ matrix.arch }}"
+      - name: Native five real VirGL apps physical VTE and Mousepad then independent ext4 reboot
+        env:
+          NAS_NATIVE_VIRGL_DESKTOP: "1"
+          NAS_NATIVE_FIVE_APPS: "1"
+          NAS_NATIVE_COLD_REBOOT: "1"
+        run: sh tests/native-desktop.sh "${{ matrix.arch }}"
+      - name: Archive genuine Alpine/QEMU five-app kernel serial and SDL frames
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.arch }}-cold-reboot-virgl
+          path: |
+            build/native-boot/${{ matrix.arch }}/desktop-virgl*serial.log
+            build/native-boot/${{ matrix.arch }}/gui-*.txt
+            build/native-boot/${{ matrix.arch }}/*-desktop-gl-host-*.ppm
+            build/native-boot/${{ matrix.arch }}/gui-*.log
+          if-no-files-found: ignore

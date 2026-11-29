@@ -223,12 +223,37 @@ mcopy -o -i "$base/desktop-efi.img" "$base/desktop-limine.conf" \
 if [ "$virgl_mode" = 1 ]; then
     # Same REAL Alpine/OpenRC/Weston/Thunar; only compositor renderer and
     # QEMU GPU switch to VirGL. Host XWD is required (QMP lacks GL Surface).
+    phase=
+    if [ "${NAS_NATIVE_COLD_REBOOT:-0}" = 1 ]; then
+        test "$five_apps" = 1
+        phase=edit
+    fi
+    NAS_NATIVE_ROUNDTRIP_PHASE="$phase" \
     NAS_NATIVE_VIRGL_DESKTOP=1 NAS_NATIVE_FIVE_APPS="$five_apps" \
       LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
       xvfb-run -a -s "-screen 0 1280x800x24 +extension GLX" \
       python3 tests/native-boot.py "$arch" "$base/desktop-efi.img" \
       "$base/desktop-virgl-serial.log" desktop "$disk"
     e2fsck -fn "$disk"
+    if [ "$phase" = edit ]; then
+        # First QEMU has exited. No formatting, staging or write access to
+        # the guest files between independent boot processes.
+        debugfs -R 'cat /root/desktop/documents/note.txt' "$disk" > "$base/gui-note-first.txt"
+        test "$(cat "$base/gui-note-first.txt")" = 'naseed gui roundtrip'
+        debugfs -R 'stat /root/desktop/vtetermok' "$disk" > "$base/gui-vte-first.txt"
+        grep -Fq 'Type: regular' "$base/gui-vte-first.txt"
+        NAS_NATIVE_ROUNDTRIP_PHASE=reopen NAS_NATIVE_VIRGL_DESKTOP=1 NAS_NATIVE_FIVE_APPS=1 \
+          LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
+          xvfb-run -a -s "-screen 0 1280x800x24 +extension GLX" \
+          python3 tests/native-boot.py "$arch" "$base/desktop-efi.img" \
+          "$base/desktop-virgl-reopen-serial.log" desktop "$disk"
+        e2fsck -fn "$disk"
+        debugfs -R 'cat /root/desktop/documents/note.txt' "$disk" > "$base/gui-note-reopen.txt"
+        test "$(cat "$base/gui-note-reopen.txt")" = 'naseed gui roundtrip'
+        debugfs -R 'stat /root/desktop/vtetermok' "$disk" > "$base/gui-vte-reopen.txt"
+        grep -Fq 'Type: regular' "$base/gui-vte-reopen.txt"
+        echo "PASS: $arch two independent VirGL GUI boots and persisted VTE/Mousepad effects"
+    fi
     if [ "$five_apps" = 1 ]; then
         echo "PASS: $arch five original Alpine apps under shared Weston VirGL GL with real host pixels and clean ext4"
     else

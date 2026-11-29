@@ -205,7 +205,179 @@ def capture_real_host_gl_frame(filename: pathlib.Path):
         raise RuntimeError("host SDL GL PPM had truncated/invalid pixels")
     return width, height, rgb
 
-deadline = time.monotonic() + (900 if five_apps else
+
+# Optional independent cold-boot experiment: do not change the original
+# five-app smoke test. All mutations below go through real QMP GUI input.
+roundtrip_phase = os.environ.get("NAS_NATIVE_ROUNDTRIP_PHASE", "")
+if roundtrip_phase and (not five_apps or roundtrip_phase not in ("edit", "reopen")):
+    raise RuntimeError("native cold reboot requires the complete five-app VirGL session")
+
+
+def native_roundtrip(proc):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "native_qmp_input", pathlib.Path(__file__).with_name("tgos-weston-qmp-input.py"))
+    driver = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(driver)
+
+    def observe(condition, attempts=1):
+        # Only short, read-only guest observations. Start reading after the
+        # command is sent and accept exact output lines, never command echo.
+        offset = log.stat().st_size
+        cmd = (f"for i in $(seq 1 {attempts}); do "
+               f"if {condition}; then echo NATIVE_OBS_YES; break; fi; "
+               f"if [ \"$i\" = {attempts} ]; then echo NATIVE_OBS_NO; "
+               "else sleep 1; fi; done\n")
+        proc.stdin.write(cmd.encode())
+        proc.stdin.flush()
+        end = time.monotonic() + attempts + 35
+        while time.monotonic() < end:
+            with log.open("rb") as reader:
+                reader.seek(offset)
+                lines = reader.read().decode("utf-8", errors="replace").splitlines()
+            if "NATIVE_OBS_YES" in lines:
+                return True
+            if "NATIVE_OBS_NO" in lines:
+                return False
+            if proc.poll() is not None:
+                break
+            time.sleep(0.25)
+        raise RuntimeError("native read-only observer did not complete: " + condition)
+
+    def require(condition, message, attempts=1):
+        if not observe(condition, attempts):
+            raise RuntimeError(message)
+
+    def shot(label):
+        return capture_real_host_gl_frame(
+            log.parent / f"{arch}-desktop-gl-host-{roundtrip_phase}-{label}.ppm")
+
+    def native_click(qmp, x, y):
+        # Native MMIO libinput calibration was measured by the existing
+        # physical GUI roundtrip (different from the x86 PCI QMP seat).
+        # These are real relative VirtIO mouse events; no compositor hooks.
+        for _ in range(24):
+            qmp.relative("x", -50)
+            qmp.relative("y", -50)
+        dx, dy = round(x * 0.60), round(y * 0.56)
+        while dx or dy:
+            sx, sy = min(35, dx), min(35, dy)
+            if sx:
+                qmp.relative("x", sx)
+            if sy:
+                qmp.relative("y", sy)
+            dx -= sx
+            dy -= sy
+        qmp.click()
+        time.sleep(0.45)
+
+    note = "/root/desktop/documents/note.txt"
+    marker = "/root/desktop/vtetermok"
+    saved = f'test "$(cat {note})" = "naseed gui roundtrip"'
+    with driver.QMP(qmp_socket) as qmp:
+        def focus(app):
+            # Observe genuine incoming wl_keyboard enter/leave, rather than
+            # assuming x86 pixel coordinates apply to a native MMIO seat.
+            condition = (
+                "awk '/wl_keyboard[@#][0-9]+[.]enter[(]/{f=1} "
+                "/wl_keyboard[@#][0-9]+[.]leave[(]/{f=0} "
+                "END{exit !f}' /var/log/naseed-desktop/" + app + ".log")
+            for count in range(10):
+                if count:
+                    qmp.key("meta_l", True)
+                    try:
+                        for _ in range(count):
+                            qmp.chord("tab")
+                    finally:
+                        qmp.key("meta_l", False)
+                    time.sleep(0.8)
+                if observe(condition):
+                    print(f"PASS: {arch} real Wayland keyboard focus on {app}", flush=True)
+                    return
+            shot("focus-failed-" + app)
+            raise RuntimeError("real Wayland keyboard focus not observed for " + app)
+
+        if roundtrip_phase == "edit":
+            require(f"test ! -e {marker}", "VTE marker existed before keyboard input")
+            focus("xfce4-terminal")
+            native_click(qmp, 380, 260)
+            shot("vte-before")
+            qmp.type_text(f"touch {marker}\n")
+            marker_exists = observe(f"test -f {marker}", 8)
+            if not marker_exists:
+                # A Wayland keyboard-enter record alone is insufficient:
+                # mapping Ristretto can transfer the seat between observer
+                # and QMP input. Restore focus with real mouse/key events.
+                for retry in range(3):
+                    shot(f"vte-retry-{retry}-before")
+                    qmp.chord("ctrl", "c")
+                    focus("xfce4-terminal")
+                    native_click(qmp, 380, 260)
+                    qmp.type_text(f"touch {marker}\n")
+                    if observe(f"test -f {marker}", 8):
+                        marker_exists = True
+                        break
+            if not marker_exists:
+                shot("vte-command-failed")
+                raise RuntimeError("physical VTE keyboard did not create marker")
+            shot("vte-after")
+            print(f"PASS: {arch} physical Xfce VTE shell command on ext4", flush=True)
+            focus("mousepad")
+            require(f'test "$(cat {note})" = "original native text"',
+                    "initial note not in expected pristine state")
+            qmp.chord("ctrl", "a")
+            qmp.type_text("naseed gui roundtrip\n")
+            qmp.chord("ctrl", "s")
+            require(saved, "physical Mousepad input did not save the note", 30)
+            shot("editor-saved")
+            print(f"PASS: {arch} real Mousepad edited and saved ext4 note", flush=True)
+        else:
+            require(saved + f" && test -f {marker}",
+                    "new QEMU boot did not recover original GUI effects")
+            shot("reopen-preclose")
+            focus("mousepad")
+            # Mousepad itself supports Ctrl+W. Weston desktop-shell's
+            # Alt+F4 is not a reliable close request on this native seat.
+            # Real keyboard input only; observe process exit before re-open.
+            qmp.chord("ctrl", "w")
+            editor_closed = observe("! pidof mousepad >/dev/null", 5)
+            if not editor_closed:
+                for retry in range(4):
+                    shot(f"reopen-close-retry-{retry}")
+                    qmp.chord("meta_l", "tab")
+                    focus("mousepad")
+                    native_click(qmp, 340, 180)
+                    qmp.chord("ctrl", "w")
+                    if observe("! pidof mousepad >/dev/null", 5):
+                        editor_closed = True
+                        break
+            if not editor_closed:
+                shot("reopen-editor-close-failed")
+                raise RuntimeError("original editor did not close through physical GUI")
+            require("pidof thunar >/dev/null", "Thunar died during original editor close")
+            focus("thunar")
+            before = shot("thunar-before-open")
+            qmp.chord("ctrl", "l")
+            qmp.chord("ctrl", "a")
+            qmp.type_text(note + "\n")
+            require("pidof mousepad >/dev/null", "Thunar did not reopen Mousepad", 60)
+            for _ in range(40):
+                time.sleep(0.75)
+                after = shot("thunar-reopened-editor")
+                if before[:2] == after[:2]:
+                    change = sum(before[2][i:i+3] != after[2][i:i+3]
+                                 for i in range(0, len(after[2]), 3*17))
+                    if change > 1000:
+                        break
+            else:
+                raise RuntimeError("reopened editor did not change real SDL pixels")
+            require(saved + f" && test -f {marker}",
+                    "reopening changed persisted GUI effects")
+            print(f"PASS: {arch} independent VirGL cold boot, Thunar reopened "
+                  "original Mousepad and persisted VTE marker", flush=True)
+
+
+deadline = time.monotonic() + (1500 if roundtrip_phase else 900 if five_apps else
                                  300 if scenario == "desktop" else
                                  210 if scenario == "virgl" else 145)
 succeeded = False
@@ -317,6 +489,8 @@ with log.open("wb") as f:
                             subprocess.CalledProcessError) as exc:
                         print(f"Native real GPU scanout diagnostic: {exc}", flush=True)
                     if desktop_painted:
+                        if roundtrip_phase:
+                            native_roundtrip(proc)
                         proc.stdin.write(b"poweroff\n")
                         proc.stdin.flush()
                         stage = 4

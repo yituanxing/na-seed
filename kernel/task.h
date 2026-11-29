@@ -14,12 +14,13 @@
  * Each task has its own kernel entry stack; switching still occurs at a
  * syscall boundary; each task retains its own user CPU/VM state.
  * Process slots are finite; exhaustion returns Linux EAGAIN from fork.
- * A 48-task bounded registry supports GNU Make -j4, GNU xargs -P4 and
- * 24+ concurrently parked fork children with independent 16 KiB stacks.
+ * The bounded registry accommodates genuine concurrent GTK/VTE desktop
+ * processes and threads plus independent 16 KiB syscall stacks. Exhaustion
+ * is reported rather than silently discarding a fork/clone request.
  * Scheduler/exit/futex/group-signal loops follow this shared limit;
  * open-file-description pool has its own independent capacity.
  */
-#define NAS_TASK_LIMIT 48
+#define NAS_TASK_LIMIT 96
 #define NAS_POSIX_TIMERS 8
 struct nas_posix_timer {
     uint64_t deadline_ns,interval_ns,thread_tid;
