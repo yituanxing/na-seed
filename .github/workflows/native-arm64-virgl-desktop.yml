@@ -53,14 +53,24 @@ jobs:
           NAS_ENABLE_VIRTIO_INPUT: "1"
           NAS_ENABLE_VIRTIO_GPU: "1"
           NAS_ENABLE_M191_ALPINE_ROOT: "1"
+          NAS_EXPERIMENT_TGOS_DRM_FFI: "1"
+          NAS_EXPERIMENT_TGOS_GPU_OWNER: "1"
+        run: make ARCH=aarch64 kernel
+      - name: Verify real ext4 root with original Alpine BusyBox
+        run: sh tests/native-root.sh aarch64
+      - name: Rebuild original TGOS GPU kernel for authorized OpenRC shutdown
+        env:
+          NAS_ENABLE_LWEXT4: "1"
+          NAS_ENABLE_VIRTIO_BLK: "1"
+          NAS_ENABLE_VIRTIO_INPUT: "1"
+          NAS_ENABLE_VIRTIO_GPU: "1"
+          NAS_ENABLE_M191_ALPINE_ROOT: "1"
           NAS_M241_PLATFORM_POWERDOWN: "1"
           NAS_EXPERIMENT_TGOS_DRM_FFI: "1"
           NAS_EXPERIMENT_TGOS_GPU_OWNER: "1"
         run: make ARCH=aarch64 kernel
-      - name: Boot original Alpine from real ext4 and start OpenRC PID1
-        run: |
-          sh tests/native-root.sh aarch64
-          sh tests/native-openrc.sh aarch64
+      - name: Verify original Alpine OpenRC PID1 and genuine poweroff
+        run: sh tests/native-openrc.sh aarch64
       - name: Run original Alpine OpenRC Weston GL VirGL and Thunar desktop
         env:
           NAS_NATIVE_VIRGL_DESKTOP: "1"
