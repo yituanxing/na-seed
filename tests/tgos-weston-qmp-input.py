@@ -165,9 +165,9 @@ def changed_pixels(first, second):
 
 
 def main():
-    if len(sys.argv) != 3 or sys.argv[2] not in ("editor", "fileops"):
+    if len(sys.argv) != 3 or sys.argv[2] not in ("editor", "fileops", "reopen"):
         raise SystemExit(
-            "usage: tgos-weston-qmp-input.py QMP_SOCKET editor|fileops")
+            "usage: tgos-weston-qmp-input.py QMP_SOCKET editor|fileops|reopen")
     socket_path, phase = sys.argv[1:]
     with QMP(socket_path) as qmp:
         mice = qmp.call("query-mice")
@@ -176,7 +176,7 @@ def main():
                    mouse.get("current") for mouse in mice):
             raise RuntimeError("physical VirtIO mouse is not active")
 
-        if phase == "editor":
+        if phase in ("editor", "reopen"):
             # EXACT physical 2D GUI order, not blind input into an already
             # launched stack of independent GTK windows.
             qmp.move_to(520, 340)
@@ -197,7 +197,7 @@ def main():
                     time.sleep(0.55)
                 qmp.chord("ctrl", "l")
                 qmp.chord("ctrl", "a")
-                qmp.type_text("/run/desktop/documents\n")
+                qmp.type_text("/mnt/desktop/documents\n")
                 time.sleep(1.2)
                 after = host_address_pixels()
                 delta = changed_pixels(before, after)
@@ -225,6 +225,12 @@ def main():
             qmp.chord("ret")
             time.sleep(2.0)
             print("TGOS_WESTON_2D_GUI_NOTE_GUI_OPEN_SENT", flush=True)
+            if phase == "reopen":
+                # The second boot only OPENS the persisted document through
+                # the unmodified Thunar/MIME handler; it must not type a new
+                # test string or modify the ext4 file through the guest shell.
+                print("TGOS_WESTON_EXT4_HOST_REOPEN_SENT", flush=True)
+                return
             qmp.move_to(240, 180)
             qmp.click()
             time.sleep(0.6)
