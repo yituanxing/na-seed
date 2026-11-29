@@ -246,12 +246,10 @@ def run():
     egl.wait(timeout=10)
     time.sleep(0.75)
 
-    foot = app_window("original Alpine Wayland terminal", [
-        "foot", "-e", "/bin/sh", "-c",
-        "printf 'NaSeed original Wayland terminal running\\n'; sleep 40"
-    ], "REAL_TERMINAL")
-    foot.terminate()
-    foot.wait(timeout=10)
+    terminal = app_window("original Alpine Weston Wayland terminal",
+                          ["weston-terminal"], "REAL_TERMINAL")
+    terminal.terminate()
+    terminal.wait(timeout=10)
     time.sleep(0.75)
 
     # Render a genuine pre-existing user document, not hardcoded mock pixels
