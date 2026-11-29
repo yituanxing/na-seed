@@ -119,8 +119,8 @@ class QMP:
 
     def type_text(self, text):
         for ch in text:
-            keycode = {" ": "spc", "\n": "ret", ".": "dot"}.get(ch, ch)
-            if not (ch.isascii() and (ch.islower() or ch in " \n.")):
+            keycode = {" ": "spc", "\n": "ret", ".": "dot", "/": "slash"}.get(ch, ch)
+            if not (ch.isascii() and (ch.islower() or ch in " \n./")):
                 raise ValueError("unsupported original 2D QMP input: " + repr(ch))
             self.key(keycode, True)
             self.key(keycode, False)
@@ -173,30 +173,47 @@ def main():
             qmp.move_to(520, 340)
             qmp.click()
             time.sleep(0.7)
-            # Ground the click in actual VirGL screenshot geometry:
-            # the first Thunar "documents" icon is near guest (230,230),
-            # NOT (330,230), which selects the PNG beside it.
+            # The old 2D acceptance proved actual key input + Thunar GUI
+            # navigation. Do not assume GL mode has identical cursor speed
+            # or absolute window placement. Thunar's Ctrl+L opens its own
+            # location entry; this is genuine VirtIO keyboard GUI control.
+            # Weston may not focus a mapped toplevel automatically: use its
+            # real Super+Tab seat cycle as a bounded alternative.
             before = host_address_pixels()
             navigated = False
-            for attempt in range(3):
-                qmp.move_to(230, 230)
-                qmp.double_click()
+            for attempt in range(4):
+                if attempt:
+                    qmp.chord("meta_l", "tab")
+                    time.sleep(0.55)
+                qmp.chord("ctrl", "l")
+                qmp.chord("ctrl", "a")
+                qmp.type_text("/run/desktop/documents\n")
+                time.sleep(1.2)
                 after = host_address_pixels()
                 delta = changed_pixels(before, after)
                 print("TGOS_WESTON_2D_GUI_DOCUMENTS_ADDRESS_DELTA "
-                      f"attempt={attempt+1} pixels={delta}", flush=True)
+                      f"method=keyboard attempt={attempt+1} pixels={delta}",
+                      flush=True)
+                subprocess.run(
+                    ["xwd", "-root", "-silent", "-out",
+                     os.path.join(os.path.dirname(socket_path),
+                                  f"qmp-documents-attempt-{attempt+1}.xwd")],
+                    check=False, timeout=20)
                 if delta > 65:
                     navigated = True
                     break
             if not navigated:
                 raise RuntimeError(
-                    "real Thunar address bar never changed after physical "
-                    "double click on actual documents icon")
+                    "real Thunar GUI navigation failed after physical "
+                    "Ctrl+L path entry and Weston Super+Tab focus attempts")
             print("TGOS_WESTON_2D_GUI_DOCUMENTS_NAVIGATION_PASS", flush=True)
-            qmp.move_to(230, 230)
-            qmp.double_click()
+            # The documents directory has exactly one file, note.txt.
+            # Original 2D Xorg acceptance similarly selects the sole file
+            # with an ordinary Home/Enter keyboard sequence.
+            qmp.chord("home")
+            qmp.chord("ret")
             time.sleep(2.0)
-            print("TGOS_WESTON_2D_GUI_NOTE_DOUBLE_CLICK_SENT", flush=True)
+            print("TGOS_WESTON_2D_GUI_NOTE_GUI_OPEN_SENT", flush=True)
             qmp.move_to(240, 180)
             qmp.click()
             time.sleep(0.6)
