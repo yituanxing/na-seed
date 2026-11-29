@@ -23,9 +23,9 @@ if [ "$gpu_kms_mode" = "1" ]; then
 elif [ "$weston_mode" = "1" ]; then
     work="$PWD/build/tgos-weston-alpine"
     guest_script=tgos-weston-guest.py
-    extra_packages="mesa-dri-gallium mesa-egl mesa-gbm mesa-gles weston weston-backend-drm weston-shell-desktop weston-clients wayland-utils libseat seatd eudev xkeyboard-config"
-    memory=2048M
-    timeout_seconds=110
+    extra_packages="mesa-dri-gallium mesa-egl mesa-gbm mesa-gles weston weston-backend-drm weston-shell-desktop weston-clients wayland-utils libseat seatd eudev xkeyboard-config foot mousepad font-dejavu"
+    memory=3072M
+    timeout_seconds=160
 elif [ "$mesa_mode" = "1" ]; then
     work="$PWD/build/tgos-mesa-alpine"
     guest_script=tgos-mesa-guest.py
@@ -135,6 +135,11 @@ elif [ "$weston_mode" = "1" ]; then
         "TGOS_WESTON_REAL_CLIENT_PASS" \
         "TGOS_WESTON_KMS_STAGING_PIXELS_PASS" \
         "TGOS_WESTON_GL_DESKTOP_BRINGUP_PASS" \
+        "TGOS_WESTON_NATIVE_EGL_APP_PASS" \
+        "TGOS_WESTON_REAL_TERMINAL_PASS" \
+        "TGOS_WESTON_REAL_GTK_EDITOR_PASS" \
+        "TGOS_WESTON_REAL_DESKTOP_APPLICATIONS_PASS" \
+        "TGOS_WESTON_REAL_DESKTOP_STABLE_PASS" \
         "[PASS] cmdline userspace exit 0"; do
         grep -Fq "$marker" "$work/serial.log" || {
             echo "FAIL: real Weston GL acceptance missing $marker" >&2
