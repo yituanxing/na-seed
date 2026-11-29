@@ -6,6 +6,7 @@ on:
       - "tests/native-boot.py"
       - "kernel/fd.h"
       - "kernel/fd.c"
+      - "kernel/fs/procfs.c"
       - "kernel/task.h"
       - "tests/native-desktop.sh"
       - ".github/workflows/native-virgl-fiveapps.yml"
