@@ -36,8 +36,21 @@ sudo tar --numeric-owner -xf "$work/installed-root.tar" -C "$root"
 # provenance only; leave stock OpenRC scripts and runtime rules untouched.
 sudo rm -f "$root/.dockerenv" "$root/run/.containerenv"
 test ! -e "$root/.dockerenv" && test ! -e "$root/run/.containerenv"
+# AF_UNIX is statically built into NaSeed's kernel. Original Alpine
+# OpenRC legitimately calls "modprobe -q unix" before starting the upstream
+# udev daemon. Install the standard Linux built-in-module inventory for the
+# actual kernel's uname release. It is truthful installation metadata, not a
+# pretend loadable driver or a modification of Alpine's init scripts.
+kernel_release=$(sed -n 's/.*"Linux", "", "\([^"]*\)", "NaSeed experimental".*/\1/p' kernel/syscall/dispatch.c | head -n 1)
+test -n "$kernel_release" && test -d "$root/lib" && test ! -L "$root/lib"
+sudo mkdir -p "$root/lib/modules/$kernel_release"
+printf '%s\n' 'kernel/net/unix/unix.ko' | \
+    sudo tee "$root/lib/modules/$kernel_release/modules.builtin" >/dev/null
+sudo touch "$root/lib/modules/$kernel_release/modules.dep"
 echo "PASS: exported Alpine is a real installed OS, not a Docker container"
 sudo rm -f "$root/root/install-profile.sh"
+sudo install -m 0755 tests/full-alpine-dac-probe.py "$root/root/naseed-dac-probe.py"
+sudo install -m 0755 tests/full-alpine-unix-probe.py "$root/root/naseed-unix-probe.py"
 printf 'naseed-alpine\n' | sudo tee "$root/etc/hostname" >/dev/null
 # Preserve the stock Alpine OpenRC runlevels after Docker export.
 # These are symlinks to ORIGINAL APK init scripts, not synthetic services.
@@ -74,7 +87,8 @@ if [ "$arch" = x86_64 ]; then
     out="$work/kernel"
     make ARCH=x86_64 OUT="$out" NAS_ENABLE_LWEXT4=1 NAS_ENABLE_VIRTIO_BLK=1 \
         NAS_ENABLE_M191_ALPINE_ROOT=1 NAS_ENABLE_VIRTIO_GPU=1 NAS_ENABLE_VIRTIO_INPUT=1 \
-        NAS_EXPERIMENT_TGOS_DRM_FFI=1 NAS_EXPERIMENT_TGOS_GPU_OWNER=1 iso
+        NAS_EXPERIMENT_TGOS_DRM_FFI=1 NAS_EXPERIMENT_TGOS_GPU_OWNER=1 \
+        NAS_ENABLE_M253_NONROOT_DAC=1 NAS_M253_DAC_ENFORCEMENT_COMPLETE=1 iso
     cp "$work/rescue.cpio" "$out/iso/boot/rootfs.cpio"
     printf 'timeout: 0\n/NaSeed\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: naseed.argv=/sbin/init\n    module_path: boot():/boot/rootfs.cpio\n' > "$out/iso/boot/limine/limine.conf"
     xorriso -as mkisofs -R -r -J --efi-boot boot/limine/limine-uefi-cd.bin \
@@ -88,7 +102,8 @@ else
     sh tests/native-boot.sh "$arch"
     NAS_ENABLE_LWEXT4=1 NAS_ENABLE_VIRTIO_BLK=1 NAS_ENABLE_VIRTIO_INPUT=1 \
     NAS_ENABLE_VIRTIO_GPU=1 NAS_ENABLE_M191_ALPINE_ROOT=1 NAS_M241_PLATFORM_POWERDOWN=1 \
-    NAS_EXPERIMENT_TGOS_DRM_FFI=1 NAS_EXPERIMENT_TGOS_GPU_OWNER=1 make ARCH="$arch" kernel
+    NAS_EXPERIMENT_TGOS_DRM_FFI=1 NAS_EXPERIMENT_TGOS_GPU_OWNER=1 \
+    NAS_ENABLE_M253_NONROOT_DAC=1 NAS_M253_DAC_ENFORCEMENT_COMPLETE=1 make ARCH="$arch" kernel
     cp "build/native-boot/$arch/efi.img" "$work/boot-efi.img"
     mcopy -o -i "$work/boot-efi.img" "build/port-$arch/full/kernel.elf" ::/boot/kernel
     mcopy -i "$work/boot-efi.img" "$work/rescue.cpio" ::/boot/rescue.cpio
@@ -102,7 +117,7 @@ failed=0
 for phase in install reboot; do
     if LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
       xvfb-run -a -s "-screen 0 1280x800x24 +extension GLX" \
-      python3 tests/full-alpine-boot.py "$arch" "$work" "$phase"; then
+      env NAS_ENABLE_M253_PROBE=1 python3 tests/full-alpine-boot.py "$arch" "$work" "$phase"; then
         echo "PASS: $arch $phase full original Alpine guest acceptance"
     else
         echo "FAIL: $arch $phase full original Alpine guest acceptance" >&2

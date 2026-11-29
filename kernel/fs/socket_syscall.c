@@ -1114,6 +1114,22 @@ static uint64_t netlink_rx_import(struct nas_netlink_rx_snapshot *p,
             nas_fs_io_vectors_release(&p->vectors);
             return (uint64_t)-EFAULT;
         }
+        /* A subscribed KOBJECT listener can receive genuine kernel
+         * uevent credentials as Linux SCM_CREDENTIALS. Preflight the
+         * ancillary destination BEFORE dequeueing its real netlink record.
+         * Non-kobject netlink owners never advertise this ancillary ABI. */
+        if(nas_netlink_core_protocol(p->slot)==15 &&
+           p->msg.control && p->msg.controllen>=32U) {
+            bool subscribed=false;
+            int credential_rc=nas_netlink_kobject_get_passcred(
+                p->slot,&subscribed);
+            if(credential_rc || (subscribed &&
+               !nas_user_prepare_write(p->msg.control,32U))) {
+                nas_fs_io_vectors_release(&p->vectors);
+                return (uint64_t)(int64_t)(credential_rc ?
+                                           credential_rc:-EFAULT);
+            }
+        }
     } else {
         /* musl getifaddrs() calls recvfrom(..., MSG_DONTWAIT) with no
          * sockaddr. Preserve optional sockaddr/len preflight in full. */
@@ -1159,6 +1175,34 @@ static uint64_t netlink_rx_execute(const struct nas_netlink_rx_snapshot *p) {
             msg.namelen=source_length;
         } else msg.namelen=0;
         msg.controllen=0;msg.flags=received_flags;
+        /* Kernel-origin NETLINK_KOBJECT_UEVENT datagrams are authenticated
+         * by sockaddr_nl pid=0/group=1. Only those genuine records carry
+         * ucred(pid=0,uid=0,gid=0); no userspace NETLINK_ROUTE record may
+         * acquire kernel credentials by opting into a socket option. */
+        if(nas_netlink_core_protocol(p->slot)==15 &&
+           source_length>=NAS_NETLINK_SOCKADDR_SIZE) {
+            bool subscribed=false;
+            int cred_rc=nas_netlink_kobject_get_passcred(p->slot,
+                                                         &subscribed);
+            if(cred_rc)return (uint64_t)(int64_t)cred_rc;
+            uint32_t origin_pid=UINT32_MAX,origin_group=0;
+            memcpy(&origin_pid,source+4,4);
+            memcpy(&origin_group,source+8,4);
+            if(subscribed && !origin_pid && origin_group==1U) {
+                if(p->msg.control && p->msg.controllen>=32U) {
+                    uint8_t cmsg[32]={0};
+                    const uint64_t cmsg_len=28ULL;
+                    const uint32_t level=1U,kind=2U; /* SOL_SOCKET/SCM_CREDENTIALS */
+                    memcpy(cmsg,&cmsg_len,8);
+                    memcpy(cmsg+8,&level,4);
+                    memcpy(cmsg+12,&kind,4);
+                    /* Last twelve bytes are the actual kernel identity. */
+                    if(!nas_user_write_bytes(p->msg.control,cmsg,sizeof(cmsg)))
+                        return (uint64_t)-EFAULT;
+                    msg.controllen=sizeof(cmsg);
+                } else msg.flags|=0x8U; /* MSG_CTRUNC */
+            }
+        }
         return nas_user_write_bytes(p->user_ptr,(const uint8_t *)&msg,
                                     sizeof(msg)) ? (uint64_t)got:(uint64_t)-EFAULT;
     }

@@ -78,6 +78,14 @@ with log.open("w") as output:
 
         run("cat /etc/alpine-release && test -s /etc/apk/world && "
             "test -x /usr/bin/startxfce4 && apk info -e alpine-base openrc xfce4", "ROOTFS")
+        if os.environ.get("NAS_ENABLE_M253_PROBE") == "1":
+            run("python3 /root/naseed-dac-probe.py", "REAL_NONROOT_DAC", 120)
+        # OpenRC legitimately loads built-in AF_UNIX via stock modprobe;
+        # then assert actual Linux listen(0) and record boundaries, not
+        # merely a socket() success stub.
+        run("modprobe -q unix && test -s /lib/modules/$(uname -r)/modules.builtin",
+            "UNIX_BUILTIN")
+        run("python3 /root/naseed-unix-probe.py", "UNIX_REAL_ABI", 120)
         # A failed system daemon must not conceal independent distro
         # capability results. The final verdict still fails closed.
         # Real unmodified Alpine eudev must enumerate physical VirtIO input
@@ -92,17 +100,29 @@ with log.open("w") as output:
             "udevadm info --query=property --name=/dev/input/event0 | grep -q ID_INPUT",
             "UDEV_REAL_DEVICE", required=False)
         if not udev_ok:
-            # Capture the exact upstream OpenRC error, original daemon error
-            # and actual sysfs device state instead of attributing all failures
-            # to absent devtmpfs or to a simulated event property.
-            run("cat /proc/filesystems; cat /proc/mounts; ls -l /dev/input; "
-                "ls -l /sys/class/input/; "
-                "udevadm info --query=property --name=/dev/input/event0 2>&1; "
-                "rc-service udev start 2>&1; "
-                "rc-status -a; "
-                "command -v udevd; "
-                "timeout 8 udevd --debug --resolve-names=never 2>&1; "
-                "true", "UDEV_FAILURE_DIAG", 90, required=False)
+            # Distinguish absent live udevd, control socket IPC, failed
+            # uevent dispatch, and rules not assigning ID_INPUT. The test
+            # remains FAILED: none of this is substituted for boot-time udev.
+            run("rc-service udev status; pidof udevd || :; "
+                "ls -la /run/udev /run/udev/control /run/udev/data 2>&1; "
+                "cat /sys/devices/virtual/input/input0/event0/uevent; "
+                "cat /sys/devices/virtual/input/input0/capabilities/ev; "
+                "cat /sys/devices/virtual/input/input0/capabilities/key; "
+                "cat /sys/devices/virtual/input/input1/capabilities/rel; "
+                "timeout 8 udevadm control --ping 2>&1; true",
+                "UDEV_LIVE_STATE", 80, required=False)
+            run("timeout 12 udevadm trigger --action=add "
+                "--subsystem-match=input --verbose 2>&1; "
+                "timeout 12 udevadm settle --timeout=8 2>&1; "
+                "udevadm info --query=property --name=/dev/input/event0; "
+                "udevadm info --query=property --name=/dev/input/event1; "
+                "ls -la /run/udev/data 2>&1; true",
+                "UDEV_REAL_TRIGGER_DIAG", 80, required=False)
+            run("timeout 12 udevadm test --action=add "
+                "/sys/devices/virtual/input/input0/event0 "
+                "> /root/naseed-udev-test.log 2>&1; "
+                "tail -100 /root/naseed-udev-test.log; true",
+                "UDEV_UPSTREAM_RULE_DIAG", 80, required=False)
         seatd_ok = run("rc-status -a; rc-service seatd status", "SEATD", required=False)
         system_dbus_ok = run("rc-service dbus status", "SYSTEM_DBUS", required=False)
         if not system_dbus_ok:
