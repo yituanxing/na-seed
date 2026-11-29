@@ -6,6 +6,7 @@
 #include "drm_gem.h"
 #include "drm_kms.h"
 #include "syscall.h"
+#include "io.h"
 #include "eventfd.h"
 #include "../drivers/core/chrdev.h"
 #include "../drivers/display/virtio_gpu.h"
