@@ -61,9 +61,14 @@ jobs:
               TGOS_WESTON_EXT4_REOPEN=1 sh tests/tgos-render-alpine.sh
             grep -Fq "TGOS_WESTON_EXT4_GUI_REOPEN_PASS" "$work/serial.log"
             grep -Fq "TGOS_WESTON_EXT4_REOPEN_VTE_COMMAND_PERSISTED_PASS" "$work/serial.log"
-            grep -Fq "TGOS_WESTON_EXT4_OFFLINE_VTE_COMMAND_PASS" "$work/serial.log"
-            grep -Fq "TGOS_WESTON_EXT4_OFFLINE_CONTENT_PASS phase=reopen" \
-              "$work/serial.log" || test "$(cat "$work/ext4-note.txt")" = "naseed gui roundtrip"
+            # Host e2fsck/debugfs assertions run in tgos-render-alpine.sh
+            # after each QEMU exits; their PASS lines belong to the host job
+            # log, not the guest serial.log. Independently verify the offline
+            # artifact files instead of grep'ing host messages in serial.
+            grep -Fq "Type: regular" "$work/ext4-vte-command.txt"
+            test "$(cat "$work/ext4-note.txt")" = "naseed gui roundtrip"
+            test "$(cat "$work/ext4-archive.txt")" = "naseed gui roundtrip"
+            test -s "$work/qmp-reopen-visible.xwd"
             echo "TGOS_WESTON_EXT4_INDEPENDENT_REBOOT_PASS"
           '
       - name: Preserve original desktop apps, QEMU host screen and kernel serial evidence
