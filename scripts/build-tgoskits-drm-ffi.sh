@@ -12,7 +12,9 @@ target=build/tgos-rust-target
 port=${1:-x86_64}
 case "$port" in
     x86_64) triple=x86_64-unknown-none; model=kernel ;;
-    riscv64) triple=riscv64gc-unknown-none-elf; model=medium ;;
+    # NaSeed RV64 C uses -mabi=lp64 (soft-float); Rust RV64GC defaults
+    # to LP64D and cannot link to the kernel. RV64IMAC uses matching LP64.
+    riscv64) triple=riscv64imac-unknown-none-elf; model=medium ;;
     aarch64) triple=aarch64-unknown-none; model=large ;;
     *) echo "unsupported TGOS Rust ABI architecture: $port" >&2; exit 2 ;;
 esac

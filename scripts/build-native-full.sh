@@ -173,7 +173,7 @@ tgos_linker="kernel/arch/$port/linker.ld"
 if [ "${NAS_EXPERIMENT_TGOS_DRM_FFI:-0}" = 1 ]; then
     sh scripts/build-tgoskits-drm-ffi.sh "$port"
     case "$port" in
-        riscv64) rust_triple=riscv64gc-unknown-none-elf ;;
+        riscv64) rust_triple=riscv64imac-unknown-none-elf ;;
         aarch64) rust_triple=aarch64-unknown-none ;;
     esac
     tgos_archive="build/tgos-rust-target/$rust_triple/release/libnaseed_tgoskits_drm_ffi.a"

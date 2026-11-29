@@ -32,7 +32,7 @@ jobs:
             libvirglrenderer1 libegl1 libgl1-mesa-dri libgl1 \
             xvfb xauth x11-apps imagemagick
           rustup toolchain install nightly-2026-11-13 --profile minimal \
-            --component rust-src --target riscv64gc-unknown-none-elf
+            --component rust-src --target riscv64imac-unknown-none-elf
           docker info
       - name: Check real guest and native GL boot syntax
         run: |
@@ -41,6 +41,11 @@ jobs:
           sh -n tests/native-root.sh
           sh -n scripts/build-native-full.sh
           python3 -m py_compile tests/native-boot.py
+      - name: Boot native base kernel and unmodified Alpine before ext4 profile
+        run: |
+          make ARCH=riscv64 kernel
+          sh tests/native-boot.sh riscv64
+          sh tests/native-alpine.sh riscv64
       - name: Compile original TGOS Rust GPU plus genuine native ext4 and input
         env:
           NAS_ENABLE_LWEXT4: "1"
@@ -52,10 +57,8 @@ jobs:
           NAS_EXPERIMENT_TGOS_DRM_FFI: "1"
           NAS_EXPERIMENT_TGOS_GPU_OWNER: "1"
         run: make ARCH=riscv64 kernel
-      - name: Prepare and boot original Alpine root/OpenRC under native kernel
+      - name: Boot original Alpine from real ext4 and start OpenRC PID1
         run: |
-          sh tests/native-boot.sh riscv64
-          sh tests/native-alpine.sh riscv64
           sh tests/native-root.sh riscv64
           sh tests/native-openrc.sh riscv64
       - name: Run original Alpine OpenRC Weston GL VirGL and Thunar desktop
