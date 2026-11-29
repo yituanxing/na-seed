@@ -38,11 +38,17 @@ struct record_socket {
 static const struct nas_file_ops ops;
 static uint64_t next_identity=1;
 static struct record_socket *at(unsigned slot) {
-    if(slot>=NAS_OPEN_FILE_LIMIT || nas_open_files[slot].ops!=&ops ||
-       !nas_open_files[slot].refcount)return NULL;
+    /* final-close calls FileOps.release AFTER refcount drops to zero.
+     * Ownership is the FileOps identity and its private provider pointer,
+     * not the current reference count. This also prevents socket leaks. */
+    if(slot>=NAS_OPEN_FILE_LIMIT || nas_open_files[slot].ops!=&ops)
+        return NULL;
     return (struct record_socket *)nas_open_files[slot].private.provider;
 }
-bool nas_unix_record_is_slot(unsigned slot){return at(slot)!=NULL;}
+bool nas_unix_record_is_slot(unsigned slot) {
+    return slot<NAS_OPEN_FILE_LIMIT && nas_open_files[slot].refcount &&
+           at(slot)!=NULL;
+}
 const struct nas_file_ops *nas_unix_record_ops(void){return &ops;}
 int nas_unix_record_type(unsigned slot) {
     const struct record_socket *s=at(slot);
