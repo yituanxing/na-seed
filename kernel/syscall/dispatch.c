@@ -535,34 +535,6 @@ uint64_t nas_ptrace_syscall_dispatch(uint64_t *args) {
             nas_print("\n");
         }
     }
-    /* Experimental, bounded x86 VTE diagnosis. Log real process-creation
-     * and session calls plus meaningful errors in the original Alpine
-     * xfce4-terminal thread group. Never fabricate syscall success or alter
-     * scheduling; remove after the generic ABI cause is established. */
-#if defined(__x86_64__)
-    if(original && nas_current_task==original && original->group_leader &&
-       !strcmp(original->group_leader->comm,"xfce4-terminal")) {
-        static unsigned vte_probe_count;
-        const uint64_t linux_nr=args[0];
-        const int64_t signed_result=(int64_t)result;
-        const bool error=signed_result<0 && signed_result>=-4095;
-        const bool process_call=linux_nr==56U || linux_nr==57U ||
-            linux_nr==58U || linux_nr==59U || linux_nr==109U ||
-            linux_nr==112U || linux_nr==435U;
-        const bool interesting_error=error && signed_result!=-2 &&
-            signed_result!=-4 && signed_result!=-11;
-        if((process_call || interesting_error) && vte_probe_count++<180U) {
-            nas_print("[VTE_SYSCALL] pid=");nas_dec(original->pid);
-            nas_print(" nr=");nas_dec(linux_nr);
-            nas_print(" arg1=");nas_hex(args[1]);
-            nas_print(" arg2=");nas_hex(args[2]);
-            nas_print(" result=");
-            if(error) {nas_print("-");nas_dec((uint64_t)(-signed_result));}
-            else nas_hex(result);
-            nas_print("\n");
-        }
-    }
-#endif
     /* ptrace fork/exec event logic has already emitted its required
      * syscall-exit stop. The suspended native C continuation now returns
      * through this original gate: do not manufacture a second exit stop. */

@@ -4,6 +4,8 @@ on:
     branches: [experiment/tgoskits-weston-gl-20261129, experiment/virgl-gtk-physical-input-20261129, experiment/virgl-reuse-proven-2d-gui-20261129, experiment/virgl-alpine-more-apps-20261129, experiment/virgl-bounded-bo-capacity-20261129, experiment/virgl-vte-execute-64bo-20261129]
     paths:
       - "tests/tgos-weston-2d-apps.py"
+      - "kernel/drivers/pty.c"
+      - "kernel/syscall/dispatch.c"
       - "tests/tgos-weston-qmp-input.py"
       - "tests/tgos-weston-guest.py"
       - "kernel/platform/x86_virtio_pci.c"
