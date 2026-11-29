@@ -288,6 +288,34 @@ def run_replay(env, weston, app_window, require, show_file):
             os.close(session_slave)
         os.close(session_master)
 
+    # Exercise Linux's real PTY packet framing, not just successful ioctl.
+    # VTE 0.82 enables TIOCPKT during PTY creation and rejects ENOTTY.
+    import fcntl
+    packet_master, packet_slave = os.openpty()
+    try:
+        fcntl.ioctl(packet_master, 0x5420, struct.pack("i", 1))
+        setting = struct.unpack("i", fcntl.ioctl(
+            packet_master, 0x80045438, bytes(4)))[0]
+        require(setting == 1, "TIOCGPKT did not report enabled packet mode")
+        os.write(packet_slave, b"naseed-packet")
+        ready, _, _ = select.select([packet_master], [], [], 5)
+        require(bool(ready), "TIOCPKT master never became readable")
+        observed = os.read(packet_master, 64)
+        require(observed == b"\0naseed-packet",
+                "TIOCPKT master read lacked real data prefix: " + repr(observed))
+        fcntl.ioctl(packet_master, 0x5420, struct.pack("i", 0))
+        require(struct.unpack("i", fcntl.ioctl(
+            packet_master, 0x80045438, bytes(4)))[0] == 0,
+            "TIOCGPKT did not report disabled packet mode")
+        os.write(packet_slave, b"naseed-raw")
+        ready, _, _ = select.select([packet_master], [], [], 5)
+        require(bool(ready) and os.read(packet_master, 64) == b"naseed-raw",
+                "normal master PTY framing changed after TIOCPKT disable")
+        print("TGOS_WESTON_MORE_APPS_REAL_TIOCPKT_PASS", flush=True)
+    finally:
+        os.close(packet_slave)
+        os.close(packet_master)
+
     # Do not launch Ristretto before the interactive terminal: its genuine
     # thumbnail-service warning is a modal GTK toplevel and can occlude VTE.
     # The original Xfce CLI accepts '--execute' followed by the exact child

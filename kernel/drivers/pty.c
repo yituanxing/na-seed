@@ -26,7 +26,8 @@ static struct pty_signal_event signal_fifo[PTY_SIGNAL_FIFO_CAP];
 static unsigned signal_fifo_head,signal_fifo_count;
 struct pty_ring { uint8_t bytes[PTY_RING_CAP]; unsigned head,count; };
 struct pty {
-    bool used,master_open,locked;
+    bool used,master_open,locked,packet_mode;
+    uint8_t packet_status; /* pending TIOCPKT control events */
     unsigned slave_descriptions;
     uint64_t sid,pgid;
     struct nas_termios termios;
@@ -193,7 +194,7 @@ bool nas_pty_read_ready(unsigned slot) {
     struct pty *p=get(slot);
     if(!p)return true;
     if(slot_is_master[slot])
-        return p->master_input.count || !p->slave_descriptions;
+        return p->packet_status || p->master_input.count || !p->slave_descriptions;
     if(p->termios.lflag&0000002)
         return p->input.ready || p->input.eof || !p->master_open;
     return nas_ldisc_noncanon_poll(&p->termios,p->slave_input.count) ||
@@ -254,6 +255,9 @@ uint16_t nas_pty_poll(unsigned slot,uint16_t events) {
     }
     uint16_t ready=0;
     if((events&1U) && nas_pty_read_ready(slot))ready|=1U;
+    /* TIOCPKT control status is urgent data on the master endpoint. */
+    if((events&2U) && slot_is_master[slot] && p->packet_status)
+        ready|=2U; /* POLLPRI */
     if((events&4U) && nas_pty_write_ready(slot))ready|=4U;
     return ready;
 }
@@ -279,11 +283,19 @@ uint64_t nas_pty_read_plan_mode(unsigned slot,uint64_t requested,
         return nas_ldisc_peek(&p->input,&p->termios,snapshot,limit);
     }
     const struct pty_ring *ring=master?&p->master_input:&p->slave_input;
-    if(!ring->count && !(master?p->slave_descriptions:p->master_open))
-        return master?(uint64_t)-EIO:0;
-    if(master)return ring->count ?
-                   (requested>ring->count ? ring->count:requested):
-                   (uint64_t)-EAGAIN;
+    if(master) {
+        /* Linux TIOCPKT: control bytes are returned separately; ordinary
+         * slave output is prefixed with one zero byte. Plan exactly the
+         * destination size that read_mode will write before usercopy. */
+        if(p->packet_mode && p->packet_status)return 1;
+        if(!ring->count)return p->slave_descriptions ?
+                            (uint64_t)-EAGAIN:(uint64_t)-EIO;
+        if(!p->packet_mode)return requested>ring->count?ring->count:requested;
+        uint64_t payload=requested-1;
+        if(payload>ring->count)payload=ring->count;
+        return payload+1;
+    }
+    if(!ring->count && !p->master_open)return 0;
     /* Hangup terminates the wait: return the buffered short tail even if
      * it is below VMIN, then EOF. A blocked read must not repark forever
      * after its master's final description closed. */
@@ -322,6 +334,24 @@ uint64_t nas_pty_read_mode(unsigned slot,uint8_t *dst,uint64_t count,
     }
     bool master=slot_is_master[slot]!=0;
     struct pty_ring *ring=master?&p->master_input:&p->slave_input;
+    if(master && p->packet_mode) {
+        if(p->packet_status) {
+            dst[0]=p->packet_status;
+            p->packet_status=0;
+            return 1;
+        }
+        /* Data packets contain a mandatory TIOCPKT_DATA (zero) prefix.
+         * A one-byte read returns the prefix without losing payload. */
+        dst[0]=0;
+        if(budget==1)return 1;
+        unsigned payload=(unsigned)budget-1;
+        unsigned first=payload;
+        if(first>PTY_RING_CAP-ring->head)first=PTY_RING_CAP-ring->head;
+        memcpy(dst+1,ring->bytes+ring->head,first);
+        if(payload>first)memcpy(dst+1+first,ring->bytes,payload-first);
+        for(unsigned i=0;i<payload;i++)(void)ring_take(ring);
+        return (uint64_t)payload+1;
+    }
     if(!master && (p->termios.lflag&0000002)) {
         uint8_t buffer[NAS_LDISC_CAPACITY];
         unsigned n=nas_ldisc_peek(&p->input,&p->termios,buffer,(unsigned)budget);
@@ -417,6 +447,18 @@ uint64_t nas_pty_ioctl(uint64_t fd,uint64_t cmd,uint64_t arg) {
     if(!p)return (uint64_t)-EBADF;
     bool master=slot_is_master[slot]!=0;
     switch(cmd) {
+    case 0x5420ULL: { /* TIOCPKT: master packet mode, Linux tty ABI */
+        if(!master)return (uint64_t)-ENOTTY;
+        uint32_t enabled;
+        if(!nas_user_read_bytes(arg,(uint8_t *)&enabled,4))
+            return (uint64_t)-EFAULT;
+        p->packet_mode=enabled!=0;
+        if(!p->packet_mode)p->packet_status=0;
+        return 0;
+    }
+    case 0x80045438ULL: /* TIOCGPKT */
+        return master?copy_u32(arg,p->packet_mode?1U:0U):
+                      (uint64_t)-ENOTTY;
     case 0x80045430ULL: /* TIOCGPTN */
         return master?copy_u32(arg,nas_pty_number(slot)):(uint64_t)-ENOTTY;
     case 0x40045431ULL: { /* TIOCSPTLCK */
@@ -436,7 +478,12 @@ uint64_t nas_pty_ioctl(uint64_t fd,uint64_t cmd,uint64_t arg) {
             return (uint64_t)-EFAULT;
         if(new_termios.line)return (uint64_t)-EINVAL;
         p->termios=new_termios;
-        if(cmd==0x5404ULL)nas_ldisc_reset(&p->input);
+        if(cmd==0x5404ULL) {
+            nas_ldisc_reset(&p->input);
+            /* TCSETSF discards the slave's pending input. The master can
+             * observe a real FLUSHREAD event when packet mode is enabled. */
+            if(!master && p->packet_mode)p->packet_status|=0x01U;
+        }
         return 0;
     }
     case 0x5413ULL: /* TIOCGWINSZ */
