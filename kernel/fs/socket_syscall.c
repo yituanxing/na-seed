@@ -695,26 +695,32 @@ static uint64_t sys_ipv4_name(uint64_t fd,uint64_t address,
 }
 static uint64_t sys_unix_setsockopt(uint64_t fd,uint64_t level,
                                     uint64_t opt,uint64_t address,uint64_t size) {
-    if(!unix_fd(fd))return (uint64_t)-EBADF;
-    if(level!=1 || opt!=2)return (uint64_t)-ENOPROTOOPT;
+    if(!unix_fd(fd) && !record_fd(fd))return (uint64_t)-EBADF;
+    if(level!=1 || (opt!=2 && !(record_fd(fd) && opt==16)))return (uint64_t)-ENOPROTOOPT;
     if(size<4)return (uint64_t)-EINVAL;
     uint32_t value;
     if(!nas_user_read_bytes(address,(uint8_t *)&value,4))
         return (uint64_t)-EFAULT;
-    int rc=nas_unix_socket_reuseaddr(TASK.fds->entries[fd].slot,true,value!=0);
+    unsigned slot=TASK.fds->entries[fd].slot;
+    int rc=record_fd(fd) ?
+        (opt==16 ? nas_unix_record_passcred(slot,true,value!=0) :
+                   nas_unix_record_reuseaddr(slot,true,value!=0)) :
+        nas_unix_socket_reuseaddr(slot,true,value!=0);
     return rc<0?(uint64_t)(int64_t)rc:0;
 }
 static uint64_t sys_unix_getsockopt(uint64_t fd,uint64_t level,
                                     uint64_t opt,uint64_t address,
                                     uint64_t size_ptr) {
-    if(!unix_fd(fd))return (uint64_t)-EBADF;
+    if(!unix_fd(fd) && !record_fd(fd))return (uint64_t)-EBADF;
     if(level!=1)return (uint64_t)-ENOPROTOOPT;
     uint32_t size;
     if(!nas_user_read_bytes(size_ptr,(uint8_t *)&size,4))
         return (uint64_t)-EFAULT;
     if(opt==17) { /* SO_PEERCRED: Linux struct ucred {pid,uid,gid}. */
         uint32_t credentials[3];
-        int rc=nas_unix_socket_peercred(TASK.fds->entries[fd].slot,credentials);
+        int rc=record_fd(fd) ?
+            nas_unix_record_peercred(TASK.fds->entries[fd].slot,credentials) :
+            nas_unix_socket_peercred(TASK.fds->entries[fd].slot,credentials);
         if(rc)return (uint64_t)(int64_t)rc;
         if(size<sizeof(credentials))return (uint64_t)-EINVAL;
         size=sizeof(credentials);
@@ -727,11 +733,19 @@ static uint64_t sys_unix_getsockopt(uint64_t fd,uint64_t level,
     if(size<4)return (uint64_t)-EINVAL;
     uint32_t value;
     if(opt==2) { /* SO_REUSEADDR */
-        int rc=nas_unix_socket_reuseaddr(TASK.fds->entries[fd].slot,false,false);
+        int rc=record_fd(fd) ?
+            nas_unix_record_reuseaddr(TASK.fds->entries[fd].slot,false,false) :
+            nas_unix_socket_reuseaddr(TASK.fds->entries[fd].slot,false,false);
         if(rc<0)return (uint64_t)(int64_t)rc;
         value=(uint32_t)rc;
     }
-    else if(opt==3)value=1; /* SO_TYPE: stream */
+    else if(opt==3)value=record_fd(fd) ?
+        (uint32_t)nas_unix_record_type(TASK.fds->entries[fd].slot) : 1U;
+    else if(opt==16 && record_fd(fd)) {
+        int rc=nas_unix_record_passcred(TASK.fds->entries[fd].slot,false,false);
+        if(rc<0)return (uint64_t)(int64_t)rc;
+        value=(uint32_t)rc;
+    }
     else if(opt==4)value=0; /* SO_ERROR: no pending asynchronous error */
     else return (uint64_t)-ENOPROTOOPT;
     size=4;
