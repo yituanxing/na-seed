@@ -19,6 +19,8 @@ int nas_unix_record_connect_abstract(unsigned slot,const uint8_t *name,unsigned 
 int nas_unix_record_accept(unsigned slot,unsigned *new_slot);
 bool nas_unix_record_listening(unsigned slot);
 int nas_unix_record_reuseaddr(unsigned slot,bool set,bool value);
+int nas_unix_record_passcred(unsigned slot,bool set,bool value);
+
 unsigned nas_unix_record_name(unsigned slot,bool peer,uint8_t out[108]);
 int nas_unix_record_peercred(unsigned slot,uint32_t credentials[3]);
 int64_t nas_unix_record_sendto(unsigned slot,const struct nas_vfs_path *target,
@@ -26,5 +28,6 @@ int64_t nas_unix_record_sendto(unsigned slot,const struct nas_vfs_path *target,
                                const uint8_t *data,unsigned length);
 int64_t nas_unix_record_recvfrom(unsigned slot,uint8_t *data,unsigned cap,
                                  bool peek,uint8_t source[110],
-                                 unsigned *source_len,unsigned *original_len);
+                                 unsigned *source_len,unsigned *original_len,
+                                 uint32_t credentials[3]);
 #endif
