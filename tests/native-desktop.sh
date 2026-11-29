@@ -59,6 +59,8 @@ for marker, relative in entries:
             "ls -la /dev/dri /sys/class/drm /sys/dev/char/226:0 "
             "/sys/devices/platform 2>&1; "
             "readlink /sys/class/drm/card0 2>&1; "
+            "readlink /sys/dev/char/226:0/device/subsystem 2>&1; "
+            "cat /sys/dev/char/226:0/device/uevent 2>&1; "
             "udevadm info --query=all --name=/dev/dri/card0 2>&1; "
             "python3 -c 'import os; f=os.open(\"/dev/dri/card0\",os.O_RDWR);"
             " print(\"NASEED_DRM_REAL_OPEN_PASS\",f);os.close(f)' 2>&1; "
