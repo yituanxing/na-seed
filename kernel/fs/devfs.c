@@ -226,6 +226,15 @@ static int device_chmod(const struct nas_fs_node *node,uint64_t mode) {
 }
 static int device_chown(const struct nas_fs_node *node,uint32_t uid,
                         uint32_t gid) {
+    /* Actual symlinks are owner-bearing devtmpfs inodes. VFS assigns
+     * fsuid/fsgid before creating the positive cached Dentry; rejecting
+     * that assignment would leave a stale namespace under M253 DAC. */
+    struct devfs_link *ln=link_inode(node);
+    if(ln) {
+        if(uid!=UINT32_MAX)ln->uid=uid;
+        if(gid!=UINT32_MAX)ln->gid=gid;
+        return 0;
+    }
     struct nas_chrdev_node *d=NULL;
     int rc=metadata_device(node,&d);
     if(rc)return rc;
