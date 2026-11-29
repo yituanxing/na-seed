@@ -186,6 +186,70 @@ def run():
     print("TGOS_WESTON_KMS_STAGING_PIXELS_PASS", flush=True)
     print("TGOS_WESTON_GL_DESKTOP_BRINGUP_PASS", flush=True)
 
+    # A real desktop is more than a shell/socket and one SHM demo. Exercise
+    # ORIGINAL Alpine apps in the SAME DRM/GL session: guest EGL drawing,
+    # a practical Wayland terminal, then the GTK file editor.
+    #
+    # Stop animated samples between comparisons: an unrelated animation must
+    # not be mistaken for the newly started application's window pixels.
+    client.terminate()
+    client.wait(timeout=10)
+    time.sleep(0.75)
+
+    def changes(previous, current):
+        require(len(previous) == len(current), "framebuffer resized unexpectedly")
+        return sum(previous[i:i+4] != current[i:i+4]
+                   for i in range(0, len(current), 4))
+
+    def app_window(name, command, marker, required_pixels=500):
+        baseline = snapshot_fb()
+        proc = start(name, command, Path("/run/tgos-" + marker + ".log"))
+        time.sleep(3.0)
+        require(proc.poll() is None and weston.poll() is None,
+                f"{name} exited during real Wayland desktop rendering: "
+                f"app={proc.poll()} compositor={weston.poll()}")
+        observed = changes(baseline, snapshot_fb())
+        print(f"TGOS_WESTON_{marker}_DISPLAY_CHANGED_PIXELS: {observed}",
+              flush=True)
+        require(observed >= required_pixels,
+                f"real {name} window did not alter Weston/KMS pixels")
+        print(f"TGOS_WESTON_{marker}_PASS", flush=True)
+        return proc
+
+    egl = app_window("original EGL app", ["weston-simple-egl"],
+                     "NATIVE_EGL_APP")
+    egl.terminate()
+    egl.wait(timeout=10)
+    time.sleep(0.75)
+
+    foot = app_window("original Alpine Wayland terminal", [
+        "foot", "-e", "/bin/sh", "-c",
+        "printf 'NaSeed original Wayland terminal running\\n'; sleep 40"
+    ], "REAL_TERMINAL")
+    foot.terminate()
+    foot.wait(timeout=10)
+    time.sleep(0.75)
+
+    # Render a genuine pre-existing user document, not hardcoded mock pixels
+    # or an in-kernel UI. Original GTK text editor draws its own window.
+    document = Path("/tmp/naseed-desktop-document.txt")
+    document.write_text("NaSeed GPU desktop - original GTK Mousepad editor\\n"
+                        "Weston EGL via TGOSKits VirGL - live KMS\\n")
+    editor = app_window("original Alpine Mousepad GTK editor",
+                        ["mousepad", str(document)],
+                        "REAL_GTK_EDITOR")
+    require(editor.poll() is None, "GTK editor vanished after opening file")
+    print("TGOS_WESTON_REAL_DESKTOP_APPLICATIONS_PASS", flush=True)
+
+    # Keep ORIGINAL applications and the complete GPU scanout alive while
+    # the GitHub CI QEMU monitor captures a HOST screendump. This remains
+    # only a test hold, never a kernel or compositor timing workaround.
+    time.sleep(6)
+    require(editor.poll() is None and weston.poll() is None,
+            "real GPU desktop collapsed before host screenshot")
+    print("TGOS_WESTON_REAL_DESKTOP_STABLE_PASS", flush=True)
+
+
 
 try:
     run()
