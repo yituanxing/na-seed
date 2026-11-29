@@ -205,7 +205,7 @@ def capture_real_host_gl_frame(filename: pathlib.Path):
         raise RuntimeError("host SDL GL PPM had truncated/invalid pixels")
     return width, height, rgb
 
-deadline = time.monotonic() + (480 if five_apps else
+deadline = time.monotonic() + (900 if five_apps else
                                  300 if scenario == "desktop" else
                                  210 if scenario == "virgl" else 145)
 succeeded = False
@@ -287,6 +287,41 @@ with log.open("wb") as f:
                                 ("xfce4-terminal", "xfce4-terminal"),
                                 ("ristretto", "ristretto")
                             )
+                        )
+                        # Full ARM CPU emulation starts four heavyweight GTK
+                        # processes and VTE after Weston; they can submit
+                        # genuine xdg_toplevel later than the 100-s single-app
+                        # smoke window. Keep every original positive gate.
+                        assert cmd.count("for i in $(seq 1 100); do ") == 1
+                        cmd = cmd.replace("for i in $(seq 1 100); do ",
+                                          "for i in $(seq 1 200); do ")
+                        # Failure-only factual per-app diagnostics. Don't use
+                        # the stdout from these checks for success markers.
+                        diag = ""
+                        for app, label in (
+                            ("thunar", "thunar"),
+                            ("pcmanfm", "pcmanfm"),
+                            ("mousepad", "mousepad"),
+                            ("xfce4-terminal", "xfce4-terminal"),
+                            ("ristretto", "ristretto")
+                        ):
+                            prefix = "FIVEAPP_DIAG_" + label.upper().replace("-", "_")
+                            diag += (
+                                "if pidof " + app + " >/dev/null; then "
+                                "echo " + prefix + "_PID=1; else echo " +
+                                prefix + "_PID=0; fi; "
+                                "if grep -q get_toplevel "
+                                "/var/log/naseed-desktop/" + label +
+                                ".log 2>/dev/null; then echo " + prefix +
+                                "_TOPLEVEL=1; else echo " + prefix +
+                                "_TOPLEVEL=0; fi; "
+                            )
+                        error_context = "else tail -80 /var/log/naseed-desktop/*.log; "
+                        assert cmd.count(error_context) == 1
+                        cmd = cmd.replace(
+                            error_context,
+                            "else " + diag +
+                            "tail -12 /var/log/naseed-desktop/*.log; "
                         )
                         # Don't race Thunar's first window and then claim all
                         # five apps are ready; wait until ALL four extra
