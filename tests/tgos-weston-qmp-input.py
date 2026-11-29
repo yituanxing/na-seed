@@ -268,8 +268,20 @@ def main():
             print("TGOS_WESTON_2D_GUI_NOTE_GUI_OPEN_SENT", flush=True)
             qmp.move_to(240, 180)
             qmp.click()
-            time.sleep(0.6)
-            qmp.chord("ctrl", "a")
+            time.sleep(1.0)
+            # Real Mousepad/GTK can interpret Ctrl+A as moving to the
+            # beginning of a line instead of selecting the whole document.
+            # The prior QMP log showed the new text PREFIXED to the old
+            # 92-byte fixture. Use standard terminal-document navigation:
+            # move to end, select backwards to beginning with physical
+            # Ctrl+Shift+Home, then type over the actual selection.
+            qmp.chord("ctrl", "end")
+            qmp.chord("ctrl", "shift", "home")
+            subprocess.run(
+                ["xwd", "-root", "-silent", "-out",
+                 os.path.join(os.path.dirname(socket_path),
+                              "qmp-editor-selected.xwd")],
+                check=False, timeout=20)
             qmp.type_text("naseed gui roundtrip\n")
             qmp.chord("ctrl", "s")
             print("TGOS_WESTON_2D_GUI_MOUSEPAD_SAVE_SENT", flush=True)
