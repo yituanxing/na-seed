@@ -164,18 +164,81 @@ def changed_pixels(first, second):
                for n in range(0, len(first), 4))
 
 
+def wait_for_real_host_desktop(socket_path):
+    """Do not send GUI keys to the UEFI boot screen.
+
+    The original guest can print its Wayland/GTK ready marker *before* QEMU's
+    SDL GL window has replaced the firmware frame. A real 600x600 desktop
+    contains >350k nonblack pixels; the TianoCore firmware contains ~14k.
+    Synchronize on real host XWD pixels, not arbitrary fixed startup delays.
+    """
+    end = time.monotonic() + 90
+    last_lit = 0
+    for attempt in range(90):
+        pixels = host_region_pixels(240, 840, 160, 760)
+        lit = sum(any(pixels[i:i+3])
+                  for i in range(0, len(pixels), 4*17))
+        last_lit = lit
+        if lit >= 12000:
+            print("TGOS_WESTON_REAL_HOST_SDL_DESKTOP_READY "
+                  f"sampled_nonblack={lit} attempt={attempt+1}", flush=True)
+            subprocess.run(
+                ["xwd", "-root", "-silent", "-out",
+                 os.path.join(os.path.dirname(socket_path),
+                              "qmp-host-desktop-ready.xwd")],
+                check=True, timeout=20)
+            return
+        time.sleep(min(1, max(0.1, end - time.monotonic())))
+    raise RuntimeError(
+        "real QEMU SDL still shows UEFI/black frame when guest claims GTK "
+        f"ready: sampled_nonblack={last_lit}")
+
+
 def main():
-    if len(sys.argv) != 3 or sys.argv[2] not in ("editor", "fileops"):
+    if len(sys.argv) != 3 or sys.argv[2] not in ("editor", "fileops", "terminal"):
         raise SystemExit(
-            "usage: tgos-weston-qmp-input.py QMP_SOCKET editor|fileops")
+            "usage: tgos-weston-qmp-input.py QMP_SOCKET editor|fileops|terminal")
     socket_path, phase = sys.argv[1:]
     with QMP(socket_path) as qmp:
+        wait_for_real_host_desktop(socket_path)
         mice = qmp.call("query-mice")
         print("TGOS_WESTON_2D_APPS_HOST_QMP_MICE: " + repr(mice), flush=True)
         if not any("Virtio" in mouse.get("name", "") and
                    mouse.get("current") for mouse in mice):
             raise RuntimeError("physical VirtIO mouse is not active")
 
+        if phase == "terminal":
+            # A KMS display delta can come from another app's popup, and
+            # the original Ristretto thumbnail warning has occluded VTE.
+            # Verify that the ACTUAL host SDL region is the black original
+            # Xfce VTE text canvas before sending physical keyboard events.
+            qmp.move_to(380, 260)
+            qmp.click()
+            deadline = time.monotonic() + 75
+            samples = dark = 0
+            while time.monotonic() < deadline:
+                pixels = host_region_pixels(310, 735, 335, 690)
+                sample = range(0, len(pixels), 4 * 17)
+                samples = len(sample)
+                dark = sum(max(pixels[i:i+3]) <= 28 for i in sample)
+                if dark >= samples * 0.90:
+                    break
+                time.sleep(0.6)
+            if dark < samples * 0.90:
+                raise RuntimeError(
+                    "original Xfce terminal VTE was not foreground on REAL "
+                    f"QEMU SDL: dark_pixels={dark}/{samples}")
+            print("TGOS_WESTON_MORE_APPS_REAL_VTE_FOREGROUND_PASS "
+                  f"dark_pixels={dark}/{samples}", flush=True)
+            # A first mouse click can dismiss the Ristretto modal window
+            # while only now mapping VTE. Refocus its REAL text area AFTER
+            # verifying black VTE pixels, then type through physical VirtIO.
+            qmp.move_to(380, 260)
+            qmp.click()
+            time.sleep(0.8)
+            qmp.type_text("touch /run/desktop/vtetermok\n")
+            print("TGOS_WESTON_MORE_APPS_REAL_VTE_COMMAND_SENT", flush=True)
+            return
         if phase == "editor":
             # EXACT physical 2D GUI order, not blind input into an already
             # launched stack of independent GTK windows.
@@ -227,8 +290,43 @@ def main():
             print("TGOS_WESTON_2D_GUI_NOTE_GUI_OPEN_SENT", flush=True)
             qmp.move_to(240, 180)
             qmp.click()
-            time.sleep(0.6)
-            qmp.chord("ctrl", "a")
+            time.sleep(1.0)
+            # Real Mousepad/GTK can interpret Ctrl+A as moving to the
+            # beginning of a line instead of selecting the whole document.
+            # The prior QMP log showed the new text PREFIXED to the old
+            # 92-byte fixture. Use standard terminal-document navigation:
+            # move to end, select backwards to beginning with physical
+            # Ctrl+Shift+Home, then type over the actual selection.
+            # Detect whether the *actual* GTK text became selected before
+            # typing. Previous full QEMU artifacts show this command is
+            # occasionally lost: a white, unselected Mousepad then prepends
+            # new text to old content. An original XWD selection flips
+            # thousands of text-area pixels to GTK blue; a caret blink alone
+            # changes only a few. Never accept a keyboard injection ACK as
+            # proof that the editor selected the document.
+            before_selection = host_region_pixels(395, 1023, 305, 338)
+            qmp.chord("ctrl", "end")
+            qmp.chord("ctrl", "shift", "home")
+            selection_delta = changed_pixels(
+                before_selection, host_region_pixels(395, 1023, 305, 338))
+            if selection_delta < 4000:
+                # The ordinary GTK Select All accelerator is a second real
+                # physical keyboard route, not a guest-side file mutation.
+                qmp.chord("ctrl", "a")
+                selection_delta = changed_pixels(
+                    before_selection, host_region_pixels(395, 1023, 305, 338))
+            print("TGOS_WESTON_2D_GUI_MOUSEPAD_SELECTION_DELTA "
+                  f"pixels={selection_delta}", flush=True)
+            subprocess.run(
+                ["xwd", "-root", "-silent", "-out",
+                 os.path.join(os.path.dirname(socket_path),
+                              "qmp-editor-selected.xwd")],
+                check=False, timeout=20)
+            if selection_delta < 4000:
+                raise RuntimeError(
+                    "real original GTK Mousepad did not visually select "
+                    "the entire source document before physical typing")
+            print("TGOS_WESTON_2D_GUI_MOUSEPAD_SELECTION_PASS", flush=True)
             qmp.type_text("naseed gui roundtrip\n")
             qmp.chord("ctrl", "s")
             print("TGOS_WESTON_2D_GUI_MOUSEPAD_SAVE_SENT", flush=True)

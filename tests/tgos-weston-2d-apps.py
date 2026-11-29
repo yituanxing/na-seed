@@ -213,6 +213,77 @@ def run_replay(env, weston, app_window, require, show_file):
         require(weston.poll() is None,
                 f"Weston VirGL died while launching {title}")
 
+    # Differentiate basic genuine PTY+BusyBox shell process creation from
+    # Xfce VTE-specific spawn behavior. This runs original /bin/sh through
+    # the real NaSeed /dev/ptmx and /dev/pts implementation, never a fake
+    # terminal or direct host-side edit of the GUI verification document.
+    master, slave = os.openpty()
+    try:
+        pty_shell = subprocess.Popen(
+            ["/bin/sh", "-c", "printf naseed-pty-shell-ok"],
+            stdin=slave, stdout=slave, stderr=slave, env=env)
+        os.close(slave)
+        slave = -1
+        readable, _, _ = select.select([master], [], [], 15.0)
+        require(bool(readable), "real Alpine /bin/sh emitted no PTY output")
+        received = os.read(master, 512)
+        require(b"naseed-pty-shell-ok" in received,
+                "real Alpine /bin/sh PTY result incorrect: " + repr(received))
+        require(pty_shell.wait(timeout=15) == 0,
+                "original /bin/sh subprocess did not exit through PTY")
+        print("TGOS_WESTON_MORE_APPS_POSIX_PTY_SHELL_PASS", flush=True)
+    finally:
+        if slave >= 0:
+            os.close(slave)
+        os.close(master)
+
+    # Extend beyond the three original file applications. Use UNMODIFIED
+    # signed Alpine v3.23 GTK image viewer and VTE terminal packages.
+    # Ristretto opens the real decoded PNG created by the original GdkPixbuf
+    # acceptance, not a fake bitmap or a test-only Wayland app.
+    for title, argv, label in (
+        ("original Alpine Ristretto PNG image viewer",
+         ["ristretto", str(decoded_png)], "REAL_RISTRETTO_PNG"),
+        ("original Alpine Xfce VTE interactive terminal",
+         ["xfce4-terminal", "--disable-server", "--command=/bin/sh"],
+         "REAL_XFCE4_TERMINAL"),
+    ):
+        require(shutil.which(argv[0]) is not None,
+                f"signed Alpine {argv[0]} binary absent")
+        proc = app_window(title, argv, label, required_pixels=500,
+                          wait_seconds=75.0)
+        applications.append((title, proc,
+                             Path("/run/tgos-" + label + ".log")))
+        require(proc.poll() is None and weston.poll() is None,
+                f"real Alpine {argv[0]} failed after drawing")
+        print("TGOS_WESTON_MORE_APPS_" + label + "_PASS", flush=True)
+
+    # A terminal window alone is not enough. Inject the actual host QMP
+    # VirtIO keyboard into the upstream VTE + PTY + /bin/sh; only the
+    # unmodified in-guest shell can create this file.
+    terminal_file = base / "vtetermok"
+    require(not terminal_file.exists(), "VTE keyboard fixture already exists")
+    print("TGOS_WESTON_MORE_APPS_VTE_QMP_INPUT_READY", flush=True)
+    deadline = time.monotonic() + 75
+    while time.monotonic() < deadline:
+        if terminal_file.is_file():
+            break
+        require(weston.poll() is None and applications[-1][1].poll() is None,
+                "real Xfce VTE or VirGL compositor died during input")
+        time.sleep(0.4)
+    if not terminal_file.is_file():
+        show_file(Path("/run/tgos-REAL_XFCE4_TERMINAL.log"))
+        probe = subprocess.run(["pidof", "sh"], capture_output=True,
+                               text=True, timeout=10)
+        print("TGOS_WESTON_VTE_SHELL_PROCESSES "
+              f"rc={probe.returncode} pids={probe.stdout.strip()!r}",
+              flush=True)
+    require(terminal_file.is_file(),
+            "QMP VirtIO keyboard did not execute touch in original Xfce VTE shell")
+    require(note.read_text().strip() == expected,
+            "physical terminal input corrupted the previously saved GTK note")
+    print("TGOS_WESTON_MORE_APPS_REAL_XFCE4_VTE_SHELL_INPUT_PASS", flush=True)
+
     time.sleep(4)
     for title, proc, logfile in applications:
         if proc.poll() is not None:

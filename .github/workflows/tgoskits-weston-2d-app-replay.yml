@@ -1,12 +1,15 @@
 name: NaSeed full original 2D applications replay on Weston VirGL 3D
 on:
   push:
-    branches: [experiment/tgoskits-weston-gl-20261129, experiment/virgl-gtk-physical-input-20261129, experiment/virgl-reuse-proven-2d-gui-20261129]
+    branches: [experiment/tgoskits-weston-gl-20261129, experiment/virgl-gtk-physical-input-20261129, experiment/virgl-reuse-proven-2d-gui-20261129, experiment/virgl-alpine-more-apps-20261129]
     paths:
       - "tests/tgos-weston-2d-apps.py"
       - "tests/tgos-weston-qmp-input.py"
       - "tests/tgos-weston-guest.py"
       - "kernel/platform/x86_virtio_pci.c"
+      - "ports/tgoskits-drm-ffi/src/gpu.rs"
+      - "kernel/fs/drm_chrdev.c"
+      - "kernel/fs/drm_gem.c"
       - "tests/tgos-render-alpine.sh"
       - ".github/workflows/tgoskits-weston-2d-app-replay.yml"
       - "kernel/fs/drm_chrdev.c"
@@ -40,7 +43,7 @@ jobs:
         run: |
           sh -n tests/tgos-render-alpine.sh
           python3 -m py_compile tests/tgos-weston-guest.py tests/tgos-weston-2d-apps.py tests/tgos-weston-qmp-input.py
-      - name: Replay Thunar, PCManFM, Mousepad and D-Bus on one original Weston VirGL desktop
+      - name: Replay real Thunar, Mousepad, PCManFM, Ristretto PNG and Xfce VTE terminal on VirGL
         run: |
           TGOS_WESTON_PROBE=1 TGOS_WESTON_2D_APP_REPLAY=1 \
           xvfb-run -a -s "-screen 0 1280x800x24 +extension GLX" \
@@ -56,7 +59,11 @@ jobs:
             build/tgos-weston-alpine/weston-desktop.xwd
             build/tgos-weston-alpine/weston-monitor.log
             build/tgos-weston-alpine/qmp-input.log
+            build/tgos-weston-alpine/qmp-terminal-before.xwd
+            build/tgos-weston-alpine/qmp-terminal-after.xwd
+            build/tgos-weston-alpine/qmp-host-desktop-ready.xwd
             build/tgos-weston-alpine/qmp-editor-before.xwd
             build/tgos-weston-alpine/qmp-editor-after.xwd
+            build/tgos-weston-alpine/qmp-editor-selected.xwd
             build/tgos-weston-alpine/qmp-documents-attempt-*.xwd
           if-no-files-found: ignore

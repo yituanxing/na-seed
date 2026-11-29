@@ -314,6 +314,8 @@ except Exception as error:
     show_file(Path("/run/tgos-2D_APPS_GTK_THUNAR.log"))
     show_file(Path("/run/tgos-2D_APPS_GTK_PCMANFM.log"))
     show_file(Path("/run/tgos-2D_APPS_GTK_MOUSEPAD.log"))
+    show_file(Path("/run/tgos-REAL_XFCE4_TERMINAL.log"))
+    show_file(Path("/run/tgos-REAL_RISTRETTO_PNG.log"))
     raise
 finally:
     for proc in reversed(PROCS):
