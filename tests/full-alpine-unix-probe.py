@@ -98,5 +98,24 @@ try:
 finally:
     zero_receiver.close()
     zero_sender.close()
+# Linux read(2) of a zero-length record, with a nonzero requested byte
+# count, consumes exactly one packet on DGRAM and SEQPACKET socketpairs.
+# This is distinct from recvmsg() and must never return a permanent EOF.
+for kind in (socket.SOCK_DGRAM,socket.SOCK_SEQPACKET):
+    read_sender,read_receiver=socket.socketpair(socket.AF_UNIX,kind)
+    try:
+        read_receiver.setblocking(False)
+        assert read_sender.send(b"")==0
+        assert os.read(read_receiver.fileno(),64)==b""
+        try:
+            os.read(read_receiver.fileno(),64)
+        except BlockingIOError:
+            pass
+        else:
+            raise AssertionError("zero record was not consumed by read(2)")
+    finally:
+        read_receiver.close()
+        read_sender.close()
+print("NASEED_REAL_EMPTY_RECORD_READ_CONSUME_PASS",flush=True)
 print("NASEED_REAL_EMPTY_EUDEV_WORKER_DATAGRAM_PASS",flush=True)
 print("NASEED_REAL_AF_UNIX_STREAM_SEQPACKET_DGRAM_PASS",flush=True)
