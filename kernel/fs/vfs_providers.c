@@ -847,6 +847,7 @@ static const struct sys_entry sys_entries[SYS_NODE_COUNT]={
  * not a second PCI device. Represent its class and the fbdev consumer
  * as separate sysfs objects with an actual owner and subsystem link.
  * Physical transport discovery remains the real driver's responsibility. */
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
 static bool sys_gpu_has_pci_owner(void) {
     struct nas_tgos_gpu_pci_identity id;
     return nas_tgos_original_gpu_pci_identity(&id)==0;
@@ -855,6 +856,7 @@ static bool sys_gpu_has_mmio_owner(void) {
     struct nas_tgos_gpu_mmio_identity id;
     return nas_tgos_original_gpu_mmio_identity(&id)==0;
 }
+#endif
 static bool sys_entry_visible(unsigned id) {
     if(id>=SYS_CLASS_GRAPHICS && id<=SYS_DISPLAY_SUBSYSTEM)
         return nas_display_primary()!=NULL;
