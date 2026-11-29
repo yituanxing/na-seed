@@ -12,9 +12,20 @@
 struct nas_task;
 struct nas_file_ops;
 struct nas_chrdev_node;
-/* System-wide open descriptions, independent of per-process FD count. */
-#define NAS_OPEN_FILE_LIMIT 128
+/* System-wide open descriptions, independent of per-process FD count.
+ * Concurrent original Alpine GTK/Wayland/VTE applications need more than
+ * the old 128 shared descriptions. Keep the process-local 64-FD ABI and
+ * every existing File refcount/final-close contract unchanged.
+ *
+ * All shared File slot owners (fd entries, epoll/poll watches) currently
+ * encode the slot in uint8_t, so 256 is the MAXIMUM safe capacity without
+ * widening every one of those consumers. Never silently truncate a slot. */
+#define NAS_OPEN_FILE_LIMIT 256
 #define NAS_FD_LIMIT 64
+_Static_assert(NAS_OPEN_FILE_LIMIT <= UINT8_MAX + 1U,
+               "OpenFile slot needs a wider index before raising limit");
+_Static_assert(NAS_FD_LIMIT <= 64U,
+               "pending FD reservation mask must cover each process FD");
 #define NAS_FILE_ORIGIN_LIMIT 256U
 /* Shared FD kind identities until the file-object refactor. */
 enum { FD_CLOSED = 0, FD_UART = 1, FD_NULL = 2, FD_ZERO = 3,

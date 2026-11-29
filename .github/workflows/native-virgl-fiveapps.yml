@@ -4,6 +4,9 @@ on:
     branches: [experiment/virgl-3isa-fiveapps-20261129]
     paths:
       - "tests/native-boot.py"
+      - "kernel/fd.h"
+      - "kernel/fd.c"
+      - "kernel/task.h"
       - "tests/native-desktop.sh"
       - ".github/workflows/native-virgl-fiveapps.yml"
   workflow_dispatch:
