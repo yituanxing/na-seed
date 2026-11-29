@@ -157,8 +157,8 @@ if [ "$desktop_apps_mode" = "1" ]; then
     disk_root="$work/persistent-desktop-root"
     sudo rm -rf -- "$disk_root"
     mkdir -p "$disk_root/desktop/documents"
-    printf '%s\\n' 'naseed-original-alpine-virgl-ext4' > "$disk_root/desktop-persistence.marker"
-    printf 'NaSeed real 2D-to-3D application parity\\nOriginal Alpine Thunar / PCManFM / Mousepad / D-Bus\\n' \
+    printf '%s\n' 'naseed-original-alpine-virgl-ext4' > "$disk_root/desktop-persistence.marker"
+    printf 'NaSeed real 2D-to-3D application parity\nOriginal Alpine Thunar / PCManFM / Mousepad / D-Bus\n' \
         > "$disk_root/desktop/documents/note.txt"
     sudo chown -R 0:0 "$disk_root"
     disk="$work/desktop-persistent.ext4"
