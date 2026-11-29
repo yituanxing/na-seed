@@ -264,7 +264,7 @@ static int64_t queue_send(unsigned slot,struct record_socket *dst,
     m->credentials[1]=nas_current_task->credentials.ruid;
     m->credentials[2]=nas_current_task->credentials.rgid;
     m->source_length=(uint16_t)sender->name_len;
-    memcpy(m->data,bytes,length);
+    if(length)memcpy(m->data,bytes,length);
     if(m->source_length)memcpy(m->source,sender->name,m->source_length);
     dst->messages[(dst->head+dst->count)%RECORD_QUEUE]=m;
     dst->count++;
