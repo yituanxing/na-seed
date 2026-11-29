@@ -1,0 +1,76 @@
+name: NaSeed RV64/AArch64 original VirtIO-GPU VirGL MMIO
+on:
+  push:
+    branches: [experiment/virgl-native-mmio-3isa-20261129]
+    paths:
+      - "scripts/build-native-full.sh"
+      - "scripts/build-tgoskits-drm-ffi.sh"
+      - "Makefile"
+      - "ports/tgoskits-drm-ffi/**"
+      - "kernel/drivers/**"
+      - "kernel/fs/drm_*.c"
+      - "tests/native-boot.py"
+      - "tests/native-virgl-mmio.sh"
+      - ".github/workflows/native-virgl-mmio.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: naseed-native-virgl-mmio-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native-virgl:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: riscv64
+            rust_target: riscv64gc-unknown-none-elf
+          - arch: aarch64
+            rust_target: aarch64-unknown-none
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install real native QEMU VirGL, EFI and build dependencies
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends \
+            git clang lld make binutils curl python3 cpio xorriso \
+            qemu-system-arm qemu-system-misc qemu-system-gui \
+            qemu-efi-aarch64 qemu-efi-riscv64 ipxe-qemu \
+            dosfstools mtools e2fsprogs \
+            libvirglrenderer1 libegl1 libgl1-mesa-dri libgl1 \
+            xvfb xauth
+          rustup toolchain install nightly-2026-11-13 --profile minimal \
+            --component rust-src --target ${{ matrix.rust_target }}
+      - name: Validate native tools and real Alpine guest syntax
+        run: |
+          sh -n scripts/build-native-full.sh
+          sh -n scripts/build-tgoskits-drm-ffi.sh
+          sh -n tests/native-virgl-mmio.sh
+          python3 -m py_compile tests/native-boot.py
+      - name: Build actual native NaSeed kernel with pinned ORIGINAL Rust GPU
+        env:
+          NAS_ENABLE_VIRTIO_GPU: "1"
+          NAS_ENABLE_VIRTIO_INPUT: "1"
+          NAS_EXPERIMENT_TGOS_DRM_FFI: "1"
+          NAS_EXPERIMENT_TGOS_GPU_OWNER: "1"
+        run: make ARCH=${{ matrix.arch }} kernel
+      - name: Boot native kernel via real Limine EFI and execute signed Alpine
+        run: |
+          sh tests/native-boot.sh "${{ matrix.arch }}"
+          sh tests/native-alpine.sh "${{ matrix.arch }}"
+      - name: Boot pinned original Rust VirGL GPU on actual RV/ARM VirtIO-MMIO
+        run: sh tests/native-virgl-mmio.sh "${{ matrix.arch }}"
+      - name: Preserve real MMIO GPU, original Alpine and kernel serial evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-virgl-mmio-${{ matrix.arch }}
+          path: |
+            build/native-boot/${{ matrix.arch }}/serial.log
+            build/native-boot/${{ matrix.arch }}/alpine-serial.log
+            build/native-boot/${{ matrix.arch }}/virgl-serial.log
+            build/port-${{ matrix.arch }}/full/kernel.elf
+          if-no-files-found: ignore
