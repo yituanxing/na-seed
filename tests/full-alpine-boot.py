@@ -78,6 +78,8 @@ with log.open("w") as output:
 
         run("cat /etc/alpine-release && test -s /etc/apk/world && "
             "test -x /usr/bin/startxfce4 && apk info -e alpine-base openrc xfce4", "ROOTFS")
+        if os.environ.get("NAS_ENABLE_M253_PROBE") == "1":
+            run("python3 /root/naseed-dac-probe.py", "REAL_NONROOT_DAC", 120)
         # A failed system daemon must not conceal independent distro
         # capability results. The final verdict still fails closed.
         # Real unmodified Alpine eudev must enumerate physical VirtIO input
