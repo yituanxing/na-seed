@@ -249,8 +249,13 @@ static int64_t queue_send(unsigned slot,struct record_socket *dst,
                           const uint8_t *bytes,unsigned length) {
     struct record_socket *sender=at(slot);
     if(!sender || !dst)return -ENOTCONN;
-    if(!length || length>RECORD_BYTES)return -EMSGSIZE;
-    if(!bytes)return -EINVAL;
+    if(length>RECORD_BYTES)return -EMSGSIZE;
+    /* Linux's AF_UNIX SOCK_DGRAM zero-byte write is ONE REAL datagram.
+     * Original eudevd uses an empty struct worker_message: its worker
+     * calls write(fd, &message, 0) to signal completion to the manager.
+     * Ignore bytes only when length==0, but preserve credentials and
+     * queue occupancy exactly like any nonempty datagram. */
+    if(length && !bytes)return -EINVAL;
     if(dst->count>=RECORD_QUEUE)return -EAGAIN;
     struct record_message *m=nas_heap_calloc(1,sizeof(*m));
     if(!m)return -ENOMEM;
@@ -378,6 +383,7 @@ static void record_release(unsigned slot) {
 static const struct nas_file_ops ops={
     .read_plan=record_read_plan,.read=record_read,
     .write_plan=record_write_plan,.write=record_write,
+    .write_empty_record=true,
     .atomic_write_limit=RECORD_BYTES,
     .aggregate_readv=true,.aggregate_writev=true,
     .io_wait_flags=NAS_IO_WAIT_INITIAL_EAGAIN|NAS_IO_WAIT_RETRY,
