@@ -105,7 +105,7 @@ failed=0
 for phase in install reboot; do
     if LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
       xvfb-run -a -s "-screen 0 1280x800x24 +extension GLX" \
-      NAS_ENABLE_M253_PROBE=1 python3 tests/full-alpine-boot.py "$arch" "$work" "$phase"; then
+      env NAS_ENABLE_M253_PROBE=1 python3 tests/full-alpine-boot.py "$arch" "$work" "$phase"; then
         echo "PASS: $arch $phase full original Alpine guest acceptance"
     else
         echo "FAIL: $arch $phase full original Alpine guest acceptance" >&2
