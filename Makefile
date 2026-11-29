@@ -620,8 +620,8 @@ $(OUT)/fs_inotify.o: kernel/fs/inotify.c kernel/fs/inotify.h kernel/fs/vfs.h ker
 	clang $(CFLAGS) -MMD -MP -c $< -o $@
 
 $(OUT)/fs_unix_record.o: kernel/fs/unix_record.c kernel/fs/unix_record.h kernel/fs/vfs.h kernel/fd.h
-	@mkdir -p $(OUT)
-	$(CC) $(CFLAGS) -c $< -o $@
+	mkdir -p $(dir $@)
+	clang $(CFLAGS) -MMD -MP -c $< -o $@
 $(OUT)/fs_unix_socket.o: kernel/fs/unix_socket.c kernel/fs/unix_socket.h kernel/pipe.h kernel/fd.h
 	mkdir -p $(dir $@)
 	clang $(CFLAGS) -MMD -MP -c $< -o $@
