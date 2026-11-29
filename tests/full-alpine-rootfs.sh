@@ -95,16 +95,31 @@ else
     printf 'timeout: 0\n/NaSeed\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: naseed.realtime=%s naseed.argv=/sbin/init\n    module_path: boot():/boot/rescue.cpio\n    dtb_path: boot():/boot/qemu-virt.dtb\n' "$(date -u +%s)" > "$work/limine.conf"
     mcopy -o -i "$work/boot-efi.img" "$work/limine.conf" ::/boot/limine/limine.conf
 fi
-# Keep an actual bootable disk and repeat a normal login after clean shutdown.
+# Both original Alpine boots always run: a compositor failure on the first
+# boot cannot conceal APK/GCC/Git/SQLite persistence on the second.
+# Retain the failure verdict and never repair a dirty ext4 behind QEMU.
+failed=0
 for phase in install reboot; do
-    LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
+    if LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
       xvfb-run -a -s "-screen 0 1280x800x24 +extension GLX" \
-      python3 tests/full-alpine-boot.py "$arch" "$work" "$phase"
+      python3 tests/full-alpine-boot.py "$arch" "$work" "$phase"; then
+        echo "PASS: $arch $phase full original Alpine guest acceptance"
+    else
+        echo "FAIL: $arch $phase full original Alpine guest acceptance" >&2
+        failed=1
+    fi
     if [ "$arch" = x86_64 ]; then
         dd if="$work/root.img" of="$disk" bs=1M skip=2 status=none
     fi
     e2fsck -fn "$disk"
-    debugfs -R 'cat /root/full-rootfs-result.txt' "$disk" > "$work/result-$phase.txt"
-    test "$(cat "$work/result-$phase.txt")" = 'native installed Alpine'
+    if debugfs -R 'cat /root/full-rootfs-result.txt' "$disk" \
+        > "$work/result-$phase.txt" 2> "$work/result-$phase.stderr" \
+       && test "$(cat "$work/result-$phase.txt")" = 'native installed Alpine'; then
+        echo "PASS: $arch $phase real guest C program persisted on ext4"
+    else
+        echo "FAIL: $arch $phase original C program persistence" >&2
+        failed=1
+    fi
 done
+test "$failed" -eq 0
 echo "PASS: $arch installed Alpine complete profile booted, apk/desktop/toolchain and reboot verified"
