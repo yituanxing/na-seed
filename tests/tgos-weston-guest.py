@@ -181,6 +181,14 @@ def run():
             f"original wayland-info registry failed: {info.returncode}; "
             f"{info.stdout[-2500:]} {info.stderr[-2500:]}")
     print("TGOS_WESTON_WAYLAND_PROTOCOL_PASS", flush=True)
+    require("wl_seat" in info.stdout,
+            "original Weston has no genuine wl_seat for keyboard and pointer")
+    input_devices = sorted(Path("/dev/input").glob("event*"))
+    print("TGOS_WESTON_REAL_INPUT_EVENT_NODES: " +
+          " ".join(str(path) for path in input_devices), flush=True)
+    require(len(input_devices) >= 2,
+            "real QEMU keyboard and mouse are not available in NaSeed evdev")
+    print("TGOS_WESTON_REAL_VIRTIO_INPUT_SEAT_PASS", flush=True)
 
     client = start("wayland client", ["weston-simple-shm"],
                    Path("/run/tgos-weston-client.log"))
