@@ -167,6 +167,7 @@ if [ "$weston_mode" = "1" ]; then
         counter=0
         qmp_editor_sent=0
         qmp_folder_sent=0
+        qmp_terminal_sent=0
         while [ "$counter" -lt 8000 ]; do
             # Only actual guest process failure causes early HMP quit;
             # never treat a QEMU monitor 'quit' as a passing guest exit.
@@ -202,6 +203,15 @@ if [ "$weston_mode" = "1" ]; then
                         exit 1
                     }
                     qmp_folder_sent=1
+                fi
+                if [ "$qmp_folder_sent" = "1" ] && [ "$qmp_terminal_sent" = "0" ] &&
+                   grep -Fq "TGOS_WESTON_MORE_APPS_VTE_QMP_INPUT_READY" "$work/serial.log"; then
+                    python3 tests/tgos-weston-qmp-input.py "$work/desktop-qmp.sock" terminal \
+                        >> "$work/qmp-input.log" 2>&1 || {
+                        cat "$work/qmp-input.log" >&2
+                        exit 1
+                    }
+                    qmp_terminal_sent=1
                 fi
             fi
             if [ -f "$work/serial.log" ] &&
@@ -366,7 +376,8 @@ PY
             "TGOS_WESTON_2D_APPS_QMP_FILEOPS_PASS" \
             "TGOS_WESTON_2D_APPS_ORIGINAL_THUNAR_MOUSEPAD_GUI_PASS" \
             "TGOS_WESTON_MORE_APPS_REAL_RISTRETTO_PNG_PASS" \
-            "TGOS_WESTON_MORE_APPS_REAL_XFCE4_TERMINAL_PASS"; do
+            "TGOS_WESTON_MORE_APPS_REAL_XFCE4_TERMINAL_PASS" \
+            "TGOS_WESTON_MORE_APPS_REAL_XFCE4_VTE_SHELL_INPUT_PASS"; do
             grep -Fq "$marker" "$work/serial.log" || {
                 echo "FAIL: original 2D application under 3D VirGL missing $marker" >&2
                 exit 1

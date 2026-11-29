@@ -165,9 +165,9 @@ def changed_pixels(first, second):
 
 
 def main():
-    if len(sys.argv) != 3 or sys.argv[2] not in ("editor", "fileops"):
+    if len(sys.argv) != 3 or sys.argv[2] not in ("editor", "fileops", "terminal"):
         raise SystemExit(
-            "usage: tgos-weston-qmp-input.py QMP_SOCKET editor|fileops")
+            "usage: tgos-weston-qmp-input.py QMP_SOCKET editor|fileops|terminal")
     socket_path, phase = sys.argv[1:]
     with QMP(socket_path) as qmp:
         mice = qmp.call("query-mice")
@@ -176,6 +176,16 @@ def main():
                    mouse.get("current") for mouse in mice):
             raise RuntimeError("physical VirtIO mouse is not active")
 
+        if phase == "terminal":
+            # Real VT/PTY typing into unmodified Alpine xfce4-terminal.
+            # This shell command cannot be executed by the host or by guest
+            # serial commands: it MUST travel over the VirtIO keyboard.
+            qmp.move_to(380, 260)
+            qmp.click()
+            time.sleep(0.8)
+            qmp.type_text("touch /run/desktop/vtetermok\n")
+            print("TGOS_WESTON_MORE_APPS_REAL_VTE_COMMAND_SENT", flush=True)
+            return
         if phase == "editor":
             # EXACT physical 2D GUI order, not blind input into an already
             # launched stack of independent GTK windows.

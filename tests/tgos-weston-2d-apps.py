@@ -234,6 +234,25 @@ def run_replay(env, weston, app_window, require, show_file):
                 f"real Alpine {argv[0]} failed after drawing")
         print("TGOS_WESTON_MORE_APPS_" + label + "_PASS", flush=True)
 
+    # A terminal window alone is not enough. Inject the actual host QMP
+    # VirtIO keyboard into the upstream VTE + PTY + /bin/sh; only the
+    # unmodified in-guest shell can create this file.
+    terminal_file = base / "vtetermok"
+    require(not terminal_file.exists(), "VTE keyboard fixture already exists")
+    print("TGOS_WESTON_MORE_APPS_VTE_QMP_INPUT_READY", flush=True)
+    deadline = time.monotonic() + 75
+    while time.monotonic() < deadline:
+        if terminal_file.is_file():
+            break
+        require(weston.poll() is None and applications[-1][1].poll() is None,
+                "real Xfce VTE or VirGL compositor died during input")
+        time.sleep(0.4)
+    require(terminal_file.is_file(),
+            "QMP VirtIO keyboard did not execute touch in original Xfce VTE shell")
+    require(note.read_text().strip() == expected,
+            "physical terminal input corrupted the previously saved GTK note")
+    print("TGOS_WESTON_MORE_APPS_REAL_XFCE4_VTE_SHELL_INPUT_PASS", flush=True)
+
     time.sleep(4)
     for title, proc, logfile in applications:
         if proc.poll() is not None:
