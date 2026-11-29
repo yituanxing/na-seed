@@ -9,7 +9,7 @@
 #include <stddef.h>
 
 enum { DEV_ROOT_INO=1, DEV_INPUT_INO=2, DEV_PTS_INO=3,
-       DEV_DRI_INO=4, DEV_DIR_COUNT=4 };
+       DEV_DRI_INO=4, DEV_CHAR_INO=5, DEV_DIR_COUNT=5 };
 static const char directory_tags[DEV_DIR_COUNT];
 
 /* Writable devtmpfs symlinks are actual VFS inodes, independently owned by
@@ -94,7 +94,8 @@ static const char *child_name(const struct nas_chrdev_node *node,
                               unsigned directory) {
     const char *prefix=directory==DEV_ROOT_INO-1U?"/dev/":
         directory==DEV_INPUT_INO-1U?"/dev/input/":
-        directory==DEV_PTS_INO-1U?"/dev/pts/":"/dev/dri/";
+        directory==DEV_PTS_INO-1U?"/dev/pts/":
+        directory==DEV_DRI_INO-1U?"/dev/dri/":"/dev/char/";
     size_t length=strlen(prefix);
     if(strncmp(node->path,prefix,length))return NULL;
     const char *name=node->path+length;
@@ -116,6 +117,7 @@ static int lookup_child(const struct nas_fs_node *parent,const char *name,
     if(dir==0U && !strcmp(name,"input")) {dir_inode(1,out);return 0;}
     if(dir==0U && !strcmp(name,"pts")) {dir_inode(2,out);return 0;}
     if(dir==0U && !strcmp(name,"dri")) {dir_inode(DEV_DRI_INO-1U,out);return 0;}
+    if(dir==0U && !strcmp(name,"char")) {dir_inode(DEV_CHAR_INO-1U,out);return 0;}
     for(unsigned i=0;;i++) {
         struct nas_chrdev_node *node=nas_chrdev_node_at(i);
         if(!node)break;
@@ -250,7 +252,8 @@ static int entry_at(unsigned directory,uint64_t cursor,
         if(cursor==0U)return dirent(out,"input",DEV_INPUT_INO,4U);
         if(cursor==1U)return dirent(out,"pts",DEV_PTS_INO,4U);
         if(cursor==2U)return dirent(out,"dri",DEV_DRI_INO,4U);
-        cursor-=3U;
+        if(cursor==3U)return dirent(out,"char",DEV_CHAR_INO,4U);
+        cursor-=4U;
     }
     for(unsigned i=0;;i++) {
         struct nas_chrdev_node *node=nas_chrdev_node_at(i);
@@ -334,6 +337,52 @@ static int devlink_unlink(const struct nas_fs_node *parent,
     /* Live kernel-owned device nodes cannot be unregistered by unlink(2). */
     return -EPERM;
 }
+/* Atomic namespace rename for actual devtmpfs symlink inodes.
+ * A temporary udev link becomes /dev/char/<major>:<minor> without losing
+ * stable inode identity or invalidating existing VFS pins. Kernel-created
+ * device nodes cannot be renamed from userspace.
+ *
+ * Linux RENAME_NOREPLACE (1) is honored. Unsupported exchange/whiteout
+ * modes are not silently accepted; replacement keeps an open destination
+ * inode alive until the final VFS pin drops. */
+static int devlink_rename(const struct nas_fs_node *old_parent,
+                          const char *old_name,
+                          const struct nas_fs_node *new_parent,
+                          const char *new_name,uint64_t flags) {
+    const unsigned olddir=dir_number(old_parent);
+    const unsigned newdir=dir_number(new_parent);
+    if(olddir==DEV_DIR_COUNT || newdir==DEV_DIR_COUNT)
+        return -ENOTDIR;
+    if(flags&~1ULL)return -EINVAL;
+    if(!old_name || !new_name || !*old_name || !*new_name ||
+       strchr(old_name,'/') || strchr(new_name,'/') ||
+       strlen(old_name)>255U || strlen(new_name)>255U)
+        return -EINVAL;
+    struct devfs_link *moving=NULL,*replaced=NULL;
+    for(unsigned i=0;i<DEV_LINK_LIMIT;i++) {
+        struct devfs_link *ln=&links[i];
+        if(!ln->used || !ln->linked)continue;
+        if(ln->parent==olddir && !strcmp(ln->name,old_name))
+            moving=ln;
+        if(ln->parent==newdir && !strcmp(ln->name,new_name))
+            replaced=ln;
+    }
+    if(!moving)return -EPERM; /* Device class owners keep their names. */
+    if(moving==replaced)return 0; /* Same inode, no namespace change. */
+    if(!replaced) {
+        struct nas_fs_node existing={0};
+        int rc=lookup_child(new_parent,new_name,&existing);
+        if(!rc)return -EPERM; /* Cannot overwrite a driver or directory. */
+        if(rc!=-ENOENT)return rc;
+    } else {
+        if(flags&1ULL)return -EEXIST;
+        replaced->linked=false;
+        if(!replaced->refs)replaced->used=false;
+    }
+    moving->parent=newdir;
+    memcpy(moving->name,new_name,strlen(new_name)+1U);
+    return 0;
+}
 static int statfs(const struct nas_fs_node *node,struct nas_vfs_statfs *out) {
     (void)node;
     if(!out)return -EINVAL;
@@ -371,6 +420,7 @@ const struct nas_vfs_type nas_devtmpfs_type={
     .first_inode_pin=first_inode_pin,.last_inode_unpin=last_inode_unpin,
     .chmod=device_chmod,.chown=device_chown,
     .readlink=devlink_readlink,.symlink=devlink_symlink,
+    .rename=devlink_rename,.rename_replace_open_safe=true,
     .unlink=devlink_unlink,.unlink_open_safe=true,
     .statfs=devtmpfs_statfs,.read_only=false
 };
