@@ -8,6 +8,10 @@ on:
       - "scripts/build-native-full.sh"
       - "scripts/build-tgoskits-drm-ffi.sh"
       - "ports/tgoskits-drm-ffi/**"
+      - "kernel/drivers/core/bus.h"
+      - "kernel/platform/virtio_mmio_qemu.c"
+      - "kernel/fs/vfs_providers.c"
+      - "tests/native-desktop.sh"
       - ".github/workflows/native-arm64-virgl-desktop.yml"
   workflow_dispatch:
 permissions:

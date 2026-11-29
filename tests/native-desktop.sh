@@ -52,6 +52,23 @@ for marker, relative in entries:
         # Change ONLY the service command, never signed Alpine binaries.
         assert "--renderer=pixman" in content
         content = content.replace("--renderer=pixman", "--renderer=gl")
+        # Observe genuine udev + Linux DRM topology BEFORE Weston (no fake
+        # files, no rootfs mutation, no manually generated device IDs).
+        check = (
+            "echo NASEED_GPU_SYSFS_DIAG_BEGIN; "
+            "ls -la /dev/dri /sys/class/drm /sys/dev/char/226:0 "
+            "/sys/devices/platform 2>&1; "
+            "readlink /sys/class/drm/card0 2>&1; "
+            "udevadm info --query=all --name=/dev/dri/card0 2>&1; "
+            "python3 -c 'import os; f=os.open(\"/dev/dri/card0\",os.O_RDWR);"
+            " print(\"NASEED_DRM_REAL_OPEN_PASS\",f);os.close(f)' 2>&1; "
+            "echo NASEED_GPU_SYSFS_DIAG_END"
+        )
+        content = content.replace(
+            "weston --backend=drm", check +
+            " > /var/log/naseed-desktop/gpu-sysfs-diag.log 2>&1\n"
+            "weston --backend=drm", 1)
+
     dest.write_text(content)
     dest.chmod(0o755)
 PY
