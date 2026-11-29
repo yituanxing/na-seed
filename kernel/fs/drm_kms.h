@@ -1,9 +1,13 @@
 #ifndef NASEED_DRM_KMS_H
 #define NASEED_DRM_KMS_H
 #include <stdint.h>
+#include <stdbool.h>
 #include <stddef.h>
 int nas_drm_kms_open(unsigned slot);
 void nas_drm_kms_release(unsigned slot);
+/* Only real image BOs on this OpenFile may be pinned by KMS. Prevent
+ * upstream host RESOURCE_UNREF while a framebuffer still references it. */
+bool nas_drm_kms_gpu_bo_pinned(unsigned slot,uint32_t handle);
 /* Return -ENOTTY only for an ioctl not owned by KMS. */
 uint64_t nas_drm_kms_ioctl(unsigned slot,uint32_t cmd,uint64_t arg);
 /* Native Linux DRM variable-length event FIFO, wired through FileOps. */

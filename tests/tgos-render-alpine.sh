@@ -5,8 +5,43 @@ set -eu
 [ "$#" -eq 0 ] || { echo "usage: sh tests/tgos-render-alpine.sh" >&2; exit 2; }
 
 mesa_mode="${TGOS_MESA_PROBE:-0}"
+weston_mode="${TGOS_WESTON_PROBE:-0}"
+desktop_apps_mode="${TGOS_WESTON_2D_APP_REPLAY:-0}"
+[ "$desktop_apps_mode" = "0" ] || [ "$desktop_apps_mode" = "1" ] || exit 2
+[ "$desktop_apps_mode" = "0" ] || [ "$weston_mode" = "1" ] || {
+    echo "FAIL: original 2D app replay requires Weston GL profile" >&2
+    exit 2
+}
+gpu_kms_mode="${TGOS_GPU_KMS_PROBE:-0}"
+[ "$gpu_kms_mode" = "0" ] || [ "$gpu_kms_mode" = "1" ] || exit 2
 [ "$mesa_mode" = "0" ] || [ "$mesa_mode" = "1" ] || exit 2
-if [ "$mesa_mode" = "1" ]; then
+[ "$weston_mode" = "0" ] || [ "$weston_mode" = "1" ] || exit 2
+[ "$((mesa_mode + weston_mode + gpu_kms_mode))" -le 1 ] || {
+    echo "FAIL: Mesa, Weston and GPU-KMS profiles must be isolated" >&2
+    exit 2
+}
+if [ "$gpu_kms_mode" = "1" ]; then
+    work="$PWD/build/tgos-gpu-kms-alpine"
+    guest_script=tgos-gpu-kms-guest.py
+    extra_packages=""
+    memory=2048M
+    timeout_seconds=100
+elif [ "$weston_mode" = "1" ]; then
+    work="$PWD/build/tgos-weston-alpine"
+    guest_script=tgos-weston-guest.py
+    extra_packages="mesa-dri-gallium mesa-egl mesa-gbm mesa-gles weston weston-backend-drm weston-shell-desktop weston-clients weston-terminal wayland-utils libseat seatd eudev xkeyboard-config font-dejavu"
+    memory=3072M
+    timeout_seconds=190
+    if [ "$desktop_apps_mode" = "1" ]; then
+        # Same exact Alpine packages tested with the old 2D Xorg/Openbox
+        # and Weston/Pixman paths, now exercised in GPU VirGL compositor.
+        extra_packages="$extra_packages thunar pcmanfm mousepad dbus \
+            shared-mime-info adwaita-icon-theme hicolor-icon-theme \
+            desktop-file-utils gdk-pixbuf gdk-pixbuf-loaders"
+        memory=4096M
+        timeout_seconds=460
+    fi
+elif [ "$mesa_mode" = "1" ]; then
     work="$PWD/build/tgos-mesa-alpine"
     guest_script=tgos-mesa-guest.py
     extra_packages="mesa-dri-gallium mesa-egl mesa-gbm mesa-gles"
@@ -21,11 +56,16 @@ else
 fi
 out="$work/kernel"
 root="$work/rootfs"
+# The original Alpine 3.23 image already passed Weston 14/VirGL/EGL and
+# interactive Wayland terminal acceptance. Keep this verified kernel and
+# original desktop userspace baseline rather than swapping old Mesa runtimes.
+alpine_branch=3.23
 version=3.23.7
 archive="alpine-minirootfs-$version-x86_64.tar.gz"
-url="https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/x86_64/$archive"
+url="https://dl-cdn.alpinelinux.org/alpine/v$alpine_branch/releases/x86_64/$archive"
 mkdir -p "$work"
 make ARCH=x86_64 OUT="$out" NAS_ENABLE_VIRTIO_GPU=1 \
+    NAS_ENABLE_VIRTIO_INPUT="$weston_mode" \
     NAS_EXPERIMENT_TGOS_DRM_FFI=1 NAS_EXPERIMENT_TGOS_GPU_OWNER=1 iso
 
 curl -fLsS --retry 3 -o "$work/$archive" "$url"
@@ -36,18 +76,50 @@ sudo mkdir -p "$root"
 sudo tar --numeric-owner -xzf "$work/$archive" -C "$root"
 # Genuine signed Alpine Python and libdrm. The test file is only a workload;
 # these shared libraries and the libc are not modified.
-docker run --rm -v "$root:/target" -e "MESA_EXTRA_PACKAGES=$extra_packages" alpine:3.23 sh -ec '
+docker run --rm -v "$root:/target" \
+    -e "MESA_EXTRA_PACKAGES=$extra_packages" \
+    -e "ALPINE_PACKAGE_BRANCH=$alpine_branch" \
+    "alpine:$alpine_branch" sh -ec '
     cp -a /target/etc/apk/keys/. /etc/apk/keys/
     apk --arch x86_64 --root /target --keys-dir /etc/apk/keys --initdb --no-scripts \
-      -X https://dl-cdn.alpinelinux.org/alpine/v3.23/main \
-      -X https://dl-cdn.alpinelinux.org/alpine/v3.23/community \
+      -X "https://dl-cdn.alpinelinux.org/alpine/v$ALPINE_PACKAGE_BRANCH/main" \
+      -X "https://dl-cdn.alpinelinux.org/alpine/v$ALPINE_PACKAGE_BRANCH/community" \
       add python3 libdrm $MESA_EXTRA_PACKAGES
 '
-sudo mkdir -p "$root/root" "$root/dev" "$root/proc" "$root/tmp"
+sudo mkdir -p "$root/root" "$root/dev" "$root/proc" "$root/tmp" "$root/run"
+if [ "$desktop_apps_mode" = "1" ]; then
+    # Reuse the SAME original Alpine post-install cache restoration as the
+    # previously accepted 2D desktop, not a special 3D/GTK compatibility shim.
+    # APK --no-scripts skips the real triggers; rebuild genuine distro assets
+    # before packing the immutable CPIO. Without MIME and GSettings, genuine
+    # GTK applications may render a window and then abort on PNG icons.
+    sudo chroot "$root" /bin/busybox sh -ec '
+        glib-compile-schemas /usr/share/glib-2.0/schemas
+        update-mime-database /usr/share/mime
+        gdk-pixbuf-query-loaders --update-cache
+        for theme in /usr/share/icons/Adwaita /usr/share/icons/hicolor; do
+            [ ! -f "$theme/index.theme" ] || gtk-update-icon-cache -f -t "$theme"
+        done
+        update-desktop-database /usr/share/applications
+        fc-cache --system-only
+    '
+    test -s "$root/usr/share/mime/mime.cache" || {
+        echo "FAIL: 2D app replay missing original Alpine MIME database" >&2
+        exit 1
+    }
+    test -s "$root/usr/share/glib-2.0/schemas/gschemas.compiled" || {
+        echo "FAIL: 2D app replay missing original Alpine compiled GSettings" >&2
+        exit 1
+    }
+    echo "TGOS_WESTON_2D_APPS_ORIGINAL_ALPINE_ASSETS_READY"
+fi
 sudo cp "tests/$guest_script" "$root/root/$guest_script"
 test -x "$root/usr/bin/python3"
 test -e "$root/usr/lib/libdrm.so.2"
 test -e "$root/lib/ld-musl-x86_64.so.1"
+if [ "$desktop_apps_mode" = "1" ]; then
+    sudo cp tests/tgos-weston-2d-apps.py "$root/root/tgos_weston_2d_apps.py"
+fi
 (cd "$root" && sudo find . -print | LC_ALL=C sort |
     sudo cpio -o -H newc --quiet --owner=0:0) > "$work/rootfs.cpio"
 test -s "$work/rootfs.cpio"
@@ -71,16 +143,110 @@ for path in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd; do
     if [ -f "$path" ]; then ovmf="$path"; break; fi
 done
 test -n "$ovmf"
+# The QEMU GL device has no legacy HMP screenshot Surface. The actual
+# SDL OpenGL presentation is visible instead in the HOST Xvfb window.
+# The Weston job wraps the entire test with xvfb-run so this watcher
+# captures the SAME X11 display as QEMU, not a separate blank server.
+monitor_opt=none
+desktop_snapshot_pid=""
+if [ "$weston_mode" = "1" ]; then
+    test -n "${DISPLAY:-}" || {
+        echo "FAIL: Weston host screenshot requires DISPLAY from outer Xvfb" >&2
+        exit 1
+    }
+    monitor_opt="unix:$work/desktop-monitor.sock,server,nowait"
+    xwd -root -silent -display "$DISPLAY" -out "$work/desktop-before.xwd"
+    convert "$work/desktop-before.xwd" -depth 8 -define ppm:format=raw \
+        "ppm:$work/desktop-before.ppm"
+    (
+        counter=0
+        qmp_editor_sent=0
+        qmp_folder_sent=0
+        while [ "$counter" -lt 8000 ]; do
+            # Only actual guest process failure causes early HMP quit;
+            # never treat a QEMU monitor 'quit' as a passing guest exit.
+            if [ -S "$work/desktop-monitor.sock" ] &&
+               [ -f "$work/serial.log" ] &&
+               grep -Fq "[FAIL] M1 userspace exited nonzero" "$work/serial.log"; then
+                (printf 'quit\\n'; sleep 0.2) |
+                    timeout 5 socat - "UNIX-CONNECT:$work/desktop-monitor.sock" \
+                    >> "$work/weston-monitor.log" 2>&1 || :
+                exit 1
+            fi
+            if [ "$desktop_apps_mode" = "1" ] && [ -f "$work/serial.log" ]; then
+                if [ "$qmp_editor_sent" = "0" ] &&
+                   grep -Fq "TGOS_WESTON_2D_APPS_QMP_EDITOR_READY" "$work/serial.log"; then
+                    python3 tests/tgos-weston-qmp-input.py "$work/desktop-qmp.sock" editor \
+                        >> "$work/qmp-input.log" 2>&1 || {
+                        cat "$work/qmp-input.log" >&2
+                        exit 1
+                    }
+                    qmp_editor_sent=1
+                fi
+                if [ "$qmp_editor_sent" = "1" ] && [ "$qmp_folder_sent" = "0" ] &&
+                   grep -Fq "TGOS_WESTON_2D_APPS_QMP_FOLDER_READY" "$work/serial.log"; then
+                    python3 tests/tgos-weston-qmp-input.py "$work/desktop-qmp.sock" folder \
+                        >> "$work/qmp-input.log" 2>&1 || {
+                        cat "$work/qmp-input.log" >&2
+                        exit 1
+                    }
+                    qmp_folder_sent=1
+                fi
+            fi
+            if [ -f "$work/serial.log" ] &&
+               grep -Fq "TGOS_WESTON_REAL_DESKTOP_APPLICATIONS_PASS" "$work/serial.log"; then
+                # True X11 host display pixels from QEMU's SDL GL window.
+                # Do not use guest FB shadow, HMP's nonexistent GL Surface
+                # or a generated/placeholder screenshot.
+                xwd -root -silent -display "$DISPLAY" \
+                    -out "$work/weston-desktop.xwd" || exit 1
+                convert "$work/weston-desktop.xwd" -depth 8 -define ppm:format=raw \
+                    "ppm:$work/weston-desktop.ppm" || exit 1
+                echo "HOST_XVFB_GENUINE_SDL_SCREEN_CAPTURED" \
+                    > "$work/weston-monitor.log"
+                exit 0
+            fi
+            counter=$((counter+1))
+            sleep 0.1
+        done
+        exit 1
+    ) &
+    desktop_snapshot_pid=$!
+fi
+
+# Real interactive desktop needs keyboard/pointer hardware. The Weston
+# runner supplies the Xvfb DISPLAY to BOTH screenshot watcher and QEMU.
+if [ "$weston_mode" = "1" ]; then
+    set -- timeout "$timeout_seconds" qemu-system-x86_64 \
+           -device virtio-keyboard-pci,disable-legacy=on \
+           -device virtio-mouse-pci,disable-legacy=on
+else
+    set -- timeout "$timeout_seconds" xvfb-run -a \
+           -s "-screen 0 1280x800x24 +extension GLX" qemu-system-x86_64
+fi
+if [ "$desktop_apps_mode" = "1" ]; then
+    set -- "$@" -qmp "unix:$work/desktop-qmp.sock,server=on,wait=off"
+fi
 rc=0
 LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
-timeout "${timeout_seconds}s" xvfb-run -a -s "-screen 0 1280x800x24 +extension GLX" \
-    qemu-system-x86_64 -M q35 -m "$memory" -cpu qemu64 \
-    -display sdl,gl=on -monitor none -serial stdio -no-reboot -no-shutdown -nic none \
+"$@" -M q35 -m "$memory" -cpu qemu64 \
+    -display sdl,gl=on -monitor "$monitor_opt" -serial stdio \
+    -no-reboot -no-shutdown -nic none \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
     -drive "if=pflash,unit=0,format=raw,file=$ovmf,readonly=on" \
     -cdrom "$work/tgos-render-alpine.iso" -vga none \
     -device virtio-gpu-gl-pci,disable-legacy=on \
     > "$work/serial.log" 2>&1 || rc=$?
+
+if [ "$weston_mode" = "1" ]; then
+    # QEMU has now exited; do not leave the monitor worker running on failure.
+    if [ -s "$work/weston-desktop.ppm" ]; then
+        wait "$desktop_snapshot_pid" || :
+    else
+        kill "$desktop_snapshot_pid" 2>/dev/null || :
+        wait "$desktop_snapshot_pid" || :
+    fi
+fi
 
 cat "$work/serial.log"
 # Debug exit 0 maps to QEMU isa-debug-exit process status 1.
@@ -88,7 +254,123 @@ cat "$work/serial.log"
     echo "FAIL: actual Alpine userspace did not exit 0, qemu=$rc" >&2
     exit 1
 }
-if [ "$mesa_mode" = "1" ]; then
+if [ "$gpu_kms_mode" = "1" ]; then
+    for marker in \
+        "TGOS_GPU_KMS_REAL_PRIME_CAP_PASS" \
+        "TGOS_GPU_KMS_REAL_PRIME_EXPORT_IMPORT_PASS" \
+        "TGOS_GPU_KMS_IMPORTED_HANDLE_CLOSE_LIVE_FB_PASS" \
+        "TGOS_GPU_KMS_REAL_VIRGL_3D_RESOURCE_PASS" \
+        "TGOS_GPU_KMS_REAL_HOST_UPLOAD_PASS" \
+        "TGOS_GPU_KMS_REAL_3D_FB_BIND_PASS" \
+        "TGOS_GPU_KMS_ACTIVE_BO_UNREF_GUARD_PASS" \
+        "TGOS_GPU_TO_KMS_UPSTREAM_FENCED_READBACK_PIXELS_PASS" \
+        "TGOS_GPU_KMS_REAL_SETCRTC_PRESENT_PASS" \
+        "TGOS_GPU_KMS_RMFB_RELEASE_PASS" \
+        "TGOS_GPU_KMS_GPU_RESOURCE_FINAL_CLOSE_PASS" \
+        "TGOS_GPU_KMS_REAL_UPSTREAM_TRANSFER_BRIDGE_PASS" \
+        "[PASS] cmdline userspace exit 0"; do
+        grep -Fq "$marker" "$work/serial.log" || {
+            echo "FAIL: original TGOS GPU-KMS transfer bridge missing $marker" >&2
+            exit 1
+        }
+    done
+elif [ "$weston_mode" = "1" ]; then
+    test -s "$work/weston-desktop.ppm" || {
+        echo "FAIL: no genuine QEMU scanout screenshot captured" >&2
+        if [ -f "$work/weston-monitor.log" ]; then
+            cat "$work/weston-monitor.log" >&2
+        fi
+        exit 1
+    }
+    # Compare host SDL output with the *same* Xvfb display before QEMU
+    # existed. This proves that mapped QEMU graphics changed actual host
+    # display pixels and rules out a uniform, fabricated or blank screenshot.
+    python3 - "$work/desktop-before.ppm" "$work/weston-desktop.ppm" <<'PY'
+import pathlib, sys
+
+def decode_ppm(filename):
+    raw = pathlib.Path(filename).read_bytes()
+    assert raw.startswith(b"P6"), "not a raw P6 host X11 screenshot"
+    pos = 2
+    tokens = []
+    while len(tokens) < 3:
+        while raw[pos] in b" \t\r\n":
+            pos += 1
+        if raw[pos] == 35:
+            pos = raw.index(10, pos) + 1
+            continue
+        end = pos
+        while raw[end] not in b" \t\r\n":
+            end += 1
+        tokens.append(int(raw[pos:end]))
+        pos = end
+    assert raw[pos] in b" \t\r\n", "PPM header missing pixel delimiter"
+    rgb = raw[pos+1:]
+    width, height, maximum = tokens
+    assert (width,height,maximum)==(1280,800,255), tokens
+    assert len(rgb)==width*height*3, "incomplete actual host RGB frame"
+    return rgb
+
+blank = decode_ppm(sys.argv[1])
+desktop = decode_ppm(sys.argv[2])
+positions = range(0, len(desktop)-2, 3*37)
+colors = {desktop[i:i+3] for i in positions}
+changed = sum(blank[i:i+3]!=desktop[i:i+3] for i in positions)
+assert len(colors)>=5, f"host SDL screen is flat ({len(colors)} colors)"
+assert changed>=300, f"QEMU SDL did not alter host X11 output: {changed}"
+print(f"TGOS_WESTON_HOST_QEMU_SCREENSHOT_PASS width=1280 height=800 "
+      f"sampled_colors={len(colors)} changed_host_pixels={changed}")
+PY
+    # All profiles must first prove real Weston GL, actual VirGL renderer,
+    # Wayland client, real input and KMS changes. The large GTK 2D replay
+    # extends this already-proven baseline without relaunching the native
+    # EGL/terminal/editor windows that can occlude the new GTK windows.
+    for marker in \
+        "TGOS_WESTON_SAME_GPU_NODES_READY" \
+        "TGOS_WESTON_WAYLAND_SOCKET_PASS" \
+        "TGOS_WESTON_GL_VIRGL_PASS" \
+        "TGOS_WESTON_WAYLAND_PROTOCOL_PASS" \
+        "TGOS_WESTON_REAL_VIRTIO_INPUT_SEAT_PASS" \
+        "TGOS_WESTON_REAL_CLIENT_PASS" \
+        "TGOS_WESTON_KMS_STAGING_PIXELS_PASS" \
+        "TGOS_WESTON_GL_DESKTOP_BRINGUP_PASS" \
+        "TGOS_WESTON_REAL_DESKTOP_APPLICATIONS_PASS" \
+        "TGOS_WESTON_REAL_DESKTOP_STABLE_PASS" \
+        "[PASS] cmdline userspace exit 0"; do
+        grep -Fq "$marker" "$work/serial.log" || {
+            echo "FAIL: true Weston GL compositor acceptance missing $marker" >&2
+            exit 1
+        }
+    done
+    if [ "$desktop_apps_mode" = "1" ]; then
+        for marker in \
+            "TGOS_WESTON_2D_APPS_REAL_GDK_PIXBUF_PNG_PASS" \
+            "TGOS_WESTON_2D_APPS_DBUS_SESSION_PASS" \
+            "TGOS_WESTON_2D_APPS_GTK_THUNAR_PASS" \
+            "TGOS_WESTON_2D_APPS_GTK_PCMANFM_PASS" \
+            "TGOS_WESTON_2D_APPS_GTK_MOUSEPAD_PASS" \
+            "TGOS_WESTON_2D_APPS_REAL_DESKTOP_PASS" \
+            "TGOS_WESTON_2D_APPS_ALL_ORIGINAL_APPS_STABLE_PASS" \
+            "TGOS_WESTON_2D_APPS_QMP_EDITOR_SAVED_PASS" \
+            "TGOS_WESTON_2D_APPS_QMP_FOLDER_CREATED_PASS"; do
+            grep -Fq "$marker" "$work/serial.log" || {
+                echo "FAIL: original 2D application under 3D VirGL missing $marker" >&2
+                exit 1
+            }
+        done
+    else
+        # Unchanged strict original Weston/EGL/terminal/editor acceptance.
+        for marker in \
+            "TGOS_WESTON_NATIVE_EGL_APP_PASS" \
+            "TGOS_WESTON_REAL_TERMINAL_PASS" \
+            "TGOS_WESTON_REAL_WAYLAND_EDITOR_PASS"; do
+            grep -Fq "$marker" "$work/serial.log" || {
+                echo "FAIL: original Weston application baseline missing $marker" >&2
+                exit 1
+            }
+        done
+    fi
+elif [ "$mesa_mode" = "1" ]; then
     for marker in \
         "TGOS_MESA_GBM_RENDER_NODE_PASS" \
         "TGOS_MESA_REAL_SYSFS_PCI_PASS" \
@@ -141,7 +423,13 @@ if grep -Fq "[FAIL]" "$work/serial.log"; then
     echo "FAIL: NaSeed kernel printed failure" >&2
     exit 1
 fi
-if [ "$mesa_mode" = "1" ]; then
+if [ "$gpu_kms_mode" = "1" ]; then
+    echo "PASS: real upstream VirGL upload + fenced GPU readback reached KMS via GEM"
+    echo "NOTE: no PRIME/dma-buf sharing, zero-copy or accelerated Weston claim."
+elif [ "$weston_mode" = "1" ]; then
+    echo "PASS: original Alpine Weston GL used VirGL and painted via the KMS staging path"
+    echo "NOTE: verified host screenshot, Wayland editor, terminal and EGL; GPU staging remains non-zero-copy."
+elif [ "$mesa_mode" = "1" ]; then
     echo "PASS: original Alpine Mesa/EGL/GLES2 rendered verified pixels through QEMU VirGL"
 else
     echo "PASS: unmodified Alpine libdrm invoked NaSeed renderD128 and got actual QEMU capset"

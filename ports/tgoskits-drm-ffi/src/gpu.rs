@@ -37,6 +37,8 @@ unsafe extern "C" {
     // Existing NaSeed GEM supplies reference-counted PMM pages and VMA pins.
     // The Rust GPU owner must retire host DMA BEFORE the GEM handle is dropped.
     fn nas_drm_gem_tgos_backing_create(slot: u32, handle: u32, bytes: u32) -> i32;
+    fn nas_drm_gem_tgos_image_layout(slot: u32, handle: u32, width: u32,
+                                      height: u32, pitch: u32) -> i32;
     fn nas_drm_gem_tgos_backing_count(slot: u32, handle: u32, count: *mut u32) -> i32;
     fn nas_drm_gem_tgos_backing_page(slot: u32, handle: u32, page: u32, pa: *mut u64) -> i32;
     fn nas_drm_gem_destroy(slot: u32, handle: u32) -> i32;
@@ -493,6 +495,27 @@ pub extern "C" fn nas_tgos_original_gpu_render_resource_create(
                 RENDER_BO_SIZE[idx].store(0, Ordering::Release);
                 return Err(rc);
             }
+            /* Only truly allocated, uncompressed BGRA 2D textures may be
+             * exposed to KMS, never a generic VBO, blob or dummy scanout.
+             * Physical backing is rounded; logical rows remain packed. */
+            let image_bytes = req.width.checked_mul(req.height)
+                .and_then(|v| v.checked_mul(4));
+            let render_image = req.target == 2 &&
+                (req.format == 1 || req.format == 2) &&
+                req.depth == 1 && req.array_size == 1 &&
+                req.last_level == 0 && req.nr_samples == 0 &&
+                image_bytes.is_some_and(|n| n > 0 &&
+                    n.checked_add(4095).map(|v| v & !4095) == Some(req.size));
+            if render_image {
+                let rc = unsafe { nas_drm_gem_tgos_image_layout(
+                    slot, handle, req.width, req.height, req.width * 4
+                ) };
+                if rc != 0 {
+                    let _ = unsafe { nas_drm_gem_destroy(slot, handle) };
+                    RENDER_BO_SIZE[idx].store(0, Ordering::Release);
+                    return Err(rc);
+                }
+            }
             let segments = match backing_segments(slot, handle) {
                 Ok(segments) => segments,
                 Err(error) => {
@@ -522,11 +545,7 @@ pub extern "C" fn nas_tgos_original_gpu_render_resource_create(
             // admitted to GPU transfer IOCTLs. Other resource formats can
             // still be created, but never DMA-transferred without layout
             // validation against the pinned upstream axdrm buffer rules.
-            let transferable = req.target == 2 && req.format == 1 &&
-                req.depth == 1 && req.array_size == 1 &&
-                req.last_level == 0 && req.nr_samples == 0 &&
-                req.width.checked_mul(req.height)
-                    .and_then(|v| v.checked_mul(4)) == Some(req.size);
+            let transferable = render_image;
             if transferable {
                 RENDER_BO_WIDTH[idx].store(req.width, Ordering::Release);
                 RENDER_BO_HEIGHT[idx].store(req.height, Ordering::Release);
@@ -618,10 +637,12 @@ pub extern "C" fn nas_tgos_original_gpu_render_transfer(
         let size = RENDER_BO_SIZE[idx].load(Ordering::Acquire);
         if width == 0 || height == 0 || size == 0 { return Err(-95); }
         let row = width.checked_mul(4).ok_or(-22)?;
+        let logical = row.checked_mul(height).ok_or(-22)?;
+        let rounded = logical.checked_add(4095).ok_or(-22)? & !4095;
         if req.box_ != [0, 0, 0, width, height, 1] ||
             req.level != 0 || req.offset != 0 ||
-            req.stride != row || req.layer_stride != size ||
-            row.checked_mul(height) != Some(size) {
+            req.stride != row || req.layer_stride != logical ||
+            size != rounded {
             return Err(-95);
         }
         if !gpu_async_ok() { return Err(-5); }
@@ -635,7 +656,7 @@ pub extern "C" fn nas_tgos_original_gpu_render_transfer(
             offset: 0,
             level: 0,
             stride: row,
-            layer_stride: size,
+            layer_stride: logical,
         };
         if to_host == 1 {
             // Guest's CPU writes to mapped GEM pages must become globally
@@ -657,6 +678,26 @@ pub extern "C" fn nas_tgos_original_gpu_render_transfer(
         Ok(())
     });
     match outcome { Ok(()) => 0, Err(e) => e }
+}
+
+/* Synchronous, fenced original-upstream GPU readback for an already
+ * validated KMS image BO on the SAME shared OpenFile. The only thing this
+ * bridge does is call the existing exact VirGL TRANSFER_FROM_HOST_3D path;
+ * it cannot pass fake GPU output or share another File's BO. */
+#[unsafe(no_mangle)]
+pub extern "C" fn nas_tgos_original_gpu_render_readback_fb(
+    slot: u32, handle: u32, width: u32, height: u32, pitch: u32,
+) -> i32 {
+    if width == 0 || height == 0 || width.checked_mul(4) != Some(pitch) {
+        return -22;
+    }
+    let Some(logical) = pitch.checked_mul(height) else { return -22; };
+    let request = GuestTransfer3d {
+        bo_handle: handle,
+        box_: [0, 0, 0, width, height, 1],
+        level: 0, offset: 0, stride: pitch, layer_stride: logical,
+    };
+    nas_tgos_original_gpu_render_transfer(slot, &request, 0)
 }
 
 // Upstream axdrm's EXECBUFFER model: the caller hands us an encoded Mesa

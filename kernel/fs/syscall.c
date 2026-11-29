@@ -27,6 +27,9 @@
 #ifdef NAS_ENABLE_VIRTIO_GPU
 #include "drm_chrdev.h"
 #include "drm_kms.h"
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+#include "drm_gem.h"
+#endif
 #endif
 #include "../drivers/core/chrdev.h"
 #if defined(NAS_ENABLE_VIRTIO_INPUT) || \
@@ -1295,6 +1298,13 @@ static const struct nas_file_ops ops_drm={
     .ioctl=nas_drm_chrdev_ioctl,
     .release=nas_drm_chrdev_release
 };
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+/* dma-buf is a real, dup/fork/SCM_RIGHTS-aware File description. Its final
+ * close drops both the GEM reference and the source GPU owner's lease. */
+static const struct nas_file_ops ops_gpu_dmabuf={
+    .release=nas_drm_gem_dmabuf_release
+};
+#endif
 #endif
 /* Every mounted regular file/dir reuses the SAME read/write/poll File ops.
  * Filesystem types are selected only by the inode's provider callbacks. */
@@ -1522,6 +1532,9 @@ static const struct nas_file_ops *const ops_by_kind[]={
     [FD_FRAMEBUFFER]=&ops_fbdev,
 #ifdef NAS_ENABLE_VIRTIO_GPU
     [FD_DRM]=&ops_drm,
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+    [FD_GPU_DMABUF]=&ops_gpu_dmabuf,
+#endif
 #endif
 #if defined(NAS_ENABLE_VIRTIO_INPUT) || \
     defined(NAS_ENABLE_H12_QEMU_USB_HID_USERLAND) || \

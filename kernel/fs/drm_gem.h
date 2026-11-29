@@ -1,6 +1,7 @@
 #ifndef NASEED_DRM_GEM_H
 #define NASEED_DRM_GEM_H
 #include <stdint.h>
+#include <stdbool.h>
 struct nas_vm_device;
 struct nas_drm_gem_created {
     uint32_t handle,pitch;
@@ -12,6 +13,27 @@ struct nas_drm_gem_created {
 int nas_drm_gem_create(unsigned slot,uint32_t width,uint32_t height,
                        uint32_t bpp,uint32_t flags,
                        struct nas_drm_gem_created *out);
+/* Experimental TGOSKits BO uses existing GEM/VMA memory ownership.
+ * A real uncompressed 2D GPU resource may expose its packed row layout to
+ * card0's framebuffer path. This does NOT export a PRIME/dma-buf FD. */
+int nas_drm_gem_tgos_image_layout(unsigned slot,uint32_t handle,
+                                   uint32_t width,uint32_t height,
+                                   uint32_t pitch);
+int nas_drm_gem_tgos_image_info(unsigned slot,uint32_t handle,
+                                 uint32_t *width,uint32_t *height);
+/* Linux PRIME handle<->dma-buf FD adapter for original GPU images. The
+ * exported FD owns an independent GEM pin and original GPU OpenFile lease;
+ * imported handles own separate pins, never share numeric handle namespaces.
+ * The upstream Rust driver continues to own all actual GPU commands. */
+int nas_drm_gem_dmabuf_export(unsigned source_slot,uint32_t handle,
+                              unsigned dmabuf_slot);
+void nas_drm_gem_dmabuf_release(unsigned dmabuf_slot);
+int nas_drm_gem_dmabuf_import(unsigned dmabuf_slot,unsigned target_slot,
+                              uint32_t *out_handle);
+bool nas_drm_gem_tgos_external_pins(unsigned slot,uint32_t handle);
+int nas_drm_gem_tgos_image_source(unsigned slot,uint32_t handle,
+                                   uint32_t *source_slot,uint32_t *source_handle);
+
 /* Experimental TGOSKits BO uses existing GEM/VMA memory ownership. */
 int nas_drm_gem_tgos_backing_create(unsigned slot,uint32_t handle,uint32_t bytes);
 int nas_drm_gem_tgos_backing_count(unsigned slot,uint32_t handle,uint32_t *out_count);
