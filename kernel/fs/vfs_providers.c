@@ -4,6 +4,7 @@
 #include "../tmpfs.h"
 #include "procfs.h"
 #include "devfs.h"
+#include "netlink_kobject.h"
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
 #include "../../ports/tgoskits-drm-ffi/gpu_pci_identity.h"
 extern unsigned nas_tgos_original_gpu_scanout_active(void);
@@ -1351,7 +1352,9 @@ static void sys_input_fill(unsigned index,unsigned kind,
     int rc=dir||link?0:sys_input_text(index,kind,text);
     *out=(struct nas_fs_node){
         .ino=sys_input_inode(index,kind),
-        .mode=dir?0040555U:link?0120777U:0100444U,
+        .mode=dir?0040555U:link?0120777U:
+               (kind==SI_UEVENT || kind==SI_DEVICE_UEVENT) ? 0100644U :
+               0100444U,
         .nlink=dir?2U:1U,
         .size=!dir && !link && !rc?strlen(text):0U,
         .is_dir=dir,.is_symlink=link};
@@ -1851,11 +1854,31 @@ static int sys_readlink(const struct nas_fs_node *node,char target[256]) {
     if(sys_append(target,&n,dev->name))return -ENAMETOOLONG;
     return (int)n;
 }
+/* Real sysfs uevent control: write ACTION to an existing input device
+ * inode. This is used by stock udevadm trigger to re-announce hardware
+ * enumerated before eudevd subscribed. Reject unknown devices and all
+ * unrelated sysfs writes rather than pretending sysfs is a writable disk. */
+static int64_t sys_write_inode(const struct nas_fs_node *node,uint64_t offset,
+                               const uint8_t *source,uint64_t length) {
+    if(!node || !source || offset)return -EINVAL;
+    unsigned index,kind;
+    if(!sys_input_decode(node,&index,&kind) ||
+       (kind!=SI_UEVENT && kind!=SI_DEVICE_UEVENT))return -EROFS;
+    if(!length || length>8U)return -EINVAL;
+    char action[9];
+    memcpy(action,source,(size_t)length);
+    unsigned n=(unsigned)length;
+    if(action[n-1]=='\n')--n;
+    action[n]=0;
+    int rc=nas_netlink_kobject_emit_input(index,kind==SI_UEVENT,action);
+    return rc?rc:(int64_t)length;
+}
 static const struct nas_vfs_type sys_type={
     .name="sysfs",.exec_source_label="sysfs",
     .root=sys_root,.lookup_child=sys_child,
     .readlink=sys_readlink,.read_at=sys_read_inode,
-    .read_dir=sys_read_dir,.read_only=true
+    .write_at=sys_write_inode,.read_dir=sys_read_dir,
+    .read_only=false
 };
 static const struct nas_vfs_mount defaults[]={
     {.mountpoint="/",.type=&boot_type,.permanent=true},
