@@ -68,4 +68,32 @@ for kind in (socket.SOCK_STREAM,socket.SOCK_DGRAM,socket.SOCK_SEQPACKET):
     finally:
         left.close()
         right.close()
+# Unmodified eudevd 3.2.14 worker_send_message() writes a GNU C empty
+# struct worker_message (sizeof==0). Linux delivers one zero-length DGRAM,
+# including real SCM_CREDENTIALS, so the manager can mark its worker idle.
+# A successful zero-byte write WITHOUT an enqueued datagram is a broken ABI.
+import struct
+zero_sender,zero_receiver=socket.socketpair(socket.AF_UNIX,socket.SOCK_DGRAM)
+try:
+    zero_receiver.setsockopt(socket.SOL_SOCKET,socket.SO_PASSCRED,1)
+    zero_receiver.settimeout(6)
+    for send in (lambda: os.write(zero_sender.fileno(),b""),
+                 lambda: zero_sender.send(b""),
+                 lambda: zero_sender.sendmsg([b""])):
+        assert send()==0, "zero-record return value"
+        empty,anc,flags,_=zero_receiver.recvmsg(64,64)
+        assert empty==b"" and not flags, "zero record was not delivered"
+        cred=[struct.unpack("3i",data[:12]) for level,typ,data in anc
+              if level==socket.SOL_SOCKET and typ==socket.SCM_CREDENTIALS]
+        assert cred==[(os.getpid(),os.getuid(),os.getgid())], cred
+    try:
+        zero_receiver.recvmsg(64,64,socket.MSG_DONTWAIT)
+    except BlockingIOError:
+        pass
+    else:
+        raise AssertionError("consumed zero-record still in receive queue")
+finally:
+    zero_receiver.close()
+    zero_sender.close()
+print("NASEED_REAL_EMPTY_EUDEV_WORKER_DATAGRAM_PASS",flush=True)
 print("NASEED_REAL_AF_UNIX_STREAM_SEQPACKET_DGRAM_PASS",flush=True)
