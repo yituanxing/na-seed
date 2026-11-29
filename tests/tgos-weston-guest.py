@@ -221,22 +221,36 @@ def run():
         return sum(previous[i:i+4] != current[i:i+4]
                    for i in range(0, len(current), 4))
 
-    def app_window(name, command, marker, required_pixels=500):
+    def app_window(name, command, marker, required_pixels=500,
+                   wait_seconds=3.0):
         baseline = snapshot_fb()
         log_file = Path("/run/tgos-" + marker + ".log")
         proc = start(name, command, log_file)
-        time.sleep(3.0)
-        if proc.poll() is not None or weston.poll() is not None:
-            show_file(log_file)
-            show_file(LOG)
-        require(proc.poll() is None and weston.poll() is None,
-                f"{name} exited during real Wayland desktop rendering: "
-                f"app={proc.poll()} compositor={weston.poll()}")
-        observed = changes(baseline, snapshot_fb())
+        # A real GTK file manager needs GIO/MIME/D-Bus initialisation; unlike
+        # tiny Weston clients, rendering may be delayed while it loads the
+        # signed Alpine modules. Never accept mere process existence: wait for
+        # actual DIFFERENT screen pixels and reject a crashed compositor.
+        until = time.monotonic() + wait_seconds
+        observed = 0
+        while time.monotonic() < until:
+            time.sleep(min(1.5, max(0.1, until - time.monotonic())))
+            if proc.poll() is not None or weston.poll() is not None:
+                show_file(log_file)
+                show_file(LOG)
+                raise RuntimeError(
+                    f"{name} exited during real Wayland desktop rendering: "
+                    f"app={proc.poll()} compositor={weston.poll()}")
+            observed = changes(baseline, snapshot_fb())
+            if observed >= required_pixels:
+                break
         print(f"TGOS_WESTON_{marker}_DISPLAY_CHANGED_PIXELS: {observed}",
               flush=True)
+        if observed < required_pixels:
+            show_file(log_file)
+            show_file(LOG)
         require(observed >= required_pixels,
-                f"real {name} window did not alter Weston/KMS pixels")
+                f"real {name} window did not alter Weston/KMS pixels "
+                f"within {wait_seconds:.0f}s")
         print(f"TGOS_WESTON_{marker}_PASS", flush=True)
         return proc
 
