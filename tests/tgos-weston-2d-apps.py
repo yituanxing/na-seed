@@ -237,6 +237,57 @@ def run_replay(env, weston, app_window, require, show_file):
             os.close(slave)
         os.close(master)
 
+    # A simple openpty() with inherited descriptors does NOT cover VTE's
+    # session-leader/controlling-terminal setup. Run a real unmodified Alpine
+    # Python -> setsid -> TIOCSCTTY -> execve(/bin/sh) differential probe.
+    # This is diagnostic only: it never substitutes for VTE or relaxes the
+    # downstream five-original-application acceptance.
+    session_master, session_slave = os.openpty()
+    session_child = None
+    try:
+        ctty_code = (
+            "import fcntl, os, termios\n"
+            "os.setsid()\n"
+            "fcntl.ioctl(0, termios.TIOCSCTTY, 0)\n"
+            "os.execv('/bin/sh', ['/bin/sh', '-c', "
+            "'printf naseed-ctty-shell-ok'])\n"
+        )
+        session_child = subprocess.Popen(
+            [shutil.which("python3") or "/usr/bin/python3", "-c", ctty_code],
+            env=env, stdin=session_slave, stdout=session_slave,
+            stderr=session_slave)
+        os.close(session_slave)
+        session_slave = -1
+        data = bytearray()
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            readable, _, _ = select.select([session_master], [], [], 0.5)
+            if readable:
+                try:
+                    chunk = os.read(session_master, 512)
+                except OSError:  # Linux PTY master EIO after slave close
+                    break
+                if not chunk:
+                    break
+                data.extend(chunk)
+                if b"naseed-ctty-shell-ok" in data:
+                    break
+            if session_child.poll() is not None:
+                break
+        exit_code = session_child.wait(timeout=8)
+        print("TGOS_WESTON_VTE_CTTY_DIAGNOSTIC "
+              f"exit={exit_code} output={bytes(data)!r}", flush=True)
+        require(exit_code == 0 and b"naseed-ctty-shell-ok" in data,
+                "Alpine setsid/TIOCSCTTY/execve shell PTY chain failed")
+        print("TGOS_WESTON_MORE_APPS_CTTY_EXEC_SHELL_PASS", flush=True)
+    finally:
+        if session_child is not None and session_child.poll() is None:
+            session_child.kill()
+            session_child.wait(timeout=8)
+        if session_slave >= 0:
+            os.close(session_slave)
+        os.close(session_master)
+
     # Do not launch Ristretto before the interactive terminal: its genuine
     # thumbnail-service warning is a modal GTK toplevel and can occlude VTE.
     # The original Xfce CLI accepts '--execute' followed by the exact child
