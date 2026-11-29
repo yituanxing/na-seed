@@ -9,7 +9,6 @@ on:
       - "scripts/build-native-full.sh"
       - "scripts/build-tgoskits-drm-ffi.sh"
       - "ports/tgoskits-drm-ffi/**"
-      - ".github/workflows/native-rv64-virgl-desktop.yml"
   workflow_dispatch:
 permissions:
   contents: read
