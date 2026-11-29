@@ -42,6 +42,8 @@ struct nas_bus_resource {
         struct {
             volatile uint32_t *registers;
             uint32_t mapped_bytes;
+            /* FDT/board-derived actual MMIO aperture, not the mapped VA. */
+            uint64_t physical_base;
         } mmio;
         struct {
             const uint8_t *config;

@@ -697,6 +697,14 @@ enum {
     SYS_GPU_RENDER_SUBSYSTEM, SYS_GPU_CLASS_LINK, SYS_GPU_CHAR_LINK,
     SYS_GPU_CARD_DIR, SYS_GPU_CARD_DEV, SYS_GPU_CARD_UEVENT,
     SYS_GPU_CARD_DEVICE, SYS_GPU_CARD_SUBSYSTEM,
+    /* Real native platform MMIO device, never a fake PCI BDF. */
+    SYS_GPU_MMIO_PLATFORM, SYS_GPU_MMIO_DEVICE,
+    SYS_GPU_MMIO_DEVICE_MODALIAS, SYS_GPU_MMIO_DEVICE_UEVENT,
+    SYS_GPU_MMIO_DRM, SYS_GPU_MMIO_CARD, SYS_GPU_MMIO_CARD_DEV,
+    SYS_GPU_MMIO_CARD_UEVENT, SYS_GPU_MMIO_CARD_DEVICE,
+    SYS_GPU_MMIO_CARD_SUBSYSTEM, SYS_GPU_MMIO_RENDER,
+    SYS_GPU_MMIO_RENDER_DEV, SYS_GPU_MMIO_RENDER_UEVENT,
+    SYS_GPU_MMIO_RENDER_DEVICE, SYS_GPU_MMIO_RENDER_SUBSYSTEM,
 #endif
     SYS_NODE_COUNT
 };
@@ -809,28 +817,66 @@ static const struct sys_entry sys_entries[SYS_NODE_COUNT]={
     ,[SYS_GPU_CARD_DEVICE]={SYS_GPU_CARD_DIR,"device","../..",SYS_LINK}
     ,[SYS_GPU_CARD_SUBSYSTEM]={SYS_GPU_CARD_DIR,"subsystem",
         "../../../../../class/drm",SYS_LINK}
+    /* For RISC-V64/AArch64 QEMU virt, the GPU is a platform MMIO resource.
+     * The physical address in the path is copied from the actual enumerator;
+     * no PCI subsystem or virtual GPU is fabricated for Mesa/Weston. */
+    ,[SYS_GPU_MMIO_PLATFORM]={SYS_DEVICES,"platform",0,SYS_DIR}
+    ,[SYS_GPU_MMIO_DEVICE]={SYS_GPU_MMIO_PLATFORM,"",0,SYS_DIR}
+    ,[SYS_GPU_MMIO_DEVICE_MODALIAS]={SYS_GPU_MMIO_DEVICE,"modalias",
+                                      "platform:virtio-mmio\n",SYS_FILE}
+    ,[SYS_GPU_MMIO_DEVICE_UEVENT]={SYS_GPU_MMIO_DEVICE,"uevent",
+                                     "DRIVER=virtio_mmio\nMODALIAS=platform:virtio-mmio\n",SYS_FILE}
+    ,[SYS_GPU_MMIO_DRM]={SYS_GPU_MMIO_DEVICE,"drm",0,SYS_DIR}
+    ,[SYS_GPU_MMIO_CARD]={SYS_GPU_MMIO_DRM,"card0",0,SYS_DIR}
+    ,[SYS_GPU_MMIO_CARD_DEV]={SYS_GPU_MMIO_CARD,"dev","226:0\n",SYS_FILE}
+    ,[SYS_GPU_MMIO_CARD_UEVENT]={SYS_GPU_MMIO_CARD,"uevent",
+      "MAJOR=226\nMINOR=0\nDEVNAME=dri/card0\nDEVTYPE=drm_minor\n",SYS_FILE}
+    ,[SYS_GPU_MMIO_CARD_DEVICE]={SYS_GPU_MMIO_CARD,"device","../..",SYS_LINK}
+    ,[SYS_GPU_MMIO_CARD_SUBSYSTEM]={SYS_GPU_MMIO_CARD,"subsystem",
+      "../../../../../class/drm",SYS_LINK}
+    ,[SYS_GPU_MMIO_RENDER]={SYS_GPU_MMIO_DRM,"renderD128",0,SYS_DIR}
+    ,[SYS_GPU_MMIO_RENDER_DEV]={SYS_GPU_MMIO_RENDER,"dev","226:128\n",SYS_FILE}
+    ,[SYS_GPU_MMIO_RENDER_UEVENT]={SYS_GPU_MMIO_RENDER,"uevent",
+      "MAJOR=226\nMINOR=128\nDEVNAME=dri/renderD128\nDEVTYPE=drm_minor\n",SYS_FILE}
+    ,[SYS_GPU_MMIO_RENDER_DEVICE]={SYS_GPU_MMIO_RENDER,"device","../..",SYS_LINK}
+    ,[SYS_GPU_MMIO_RENDER_SUBSYSTEM]={SYS_GPU_MMIO_RENDER,"subsystem",
+      "../../../../../class/drm",SYS_LINK}
 #endif
 };
 /* The registered DisplayDevice is the owner of the fbdev endpoint,
  * not a second PCI device. Represent its class and the fbdev consumer
  * as separate sysfs objects with an actual owner and subsystem link.
  * Physical transport discovery remains the real driver's responsibility. */
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+static bool sys_gpu_has_pci_owner(void) {
+    struct nas_tgos_gpu_pci_identity id;
+    return nas_tgos_original_gpu_pci_identity(&id)==0;
+}
+static bool sys_gpu_has_mmio_owner(void) {
+    struct nas_tgos_gpu_mmio_identity id;
+    return nas_tgos_original_gpu_mmio_identity(&id)==0;
+}
+#endif
 static bool sys_entry_visible(unsigned id) {
     if(id>=SYS_CLASS_GRAPHICS && id<=SYS_DISPLAY_SUBSYSTEM)
         return nas_display_primary()!=NULL;
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
     if(id>=SYS_GPU_BUS && id<=SYS_GPU_CARD_SUBSYSTEM) {
+        if(id==SYS_GPU_CLASS_LINK || id==SYS_GPU_CHAR_LINK)
+            return sys_gpu_has_mmio_owner() || sys_gpu_has_pci_owner();
         if(id>=SYS_GPU_CARD_DIR && id<=SYS_GPU_CARD_SUBSYSTEM &&
            !nas_tgos_original_gpu_scanout_active())return false;
-        struct nas_tgos_gpu_pci_identity identity;
-        return nas_tgos_original_gpu_pci_identity(&identity)==0;
+        return sys_gpu_has_pci_owner();
     }
-    if(id==SYS_CLASS_DRM || id==SYS_DEV_CHAR) {
-        struct nas_tgos_gpu_pci_identity identity;
-        return nas_tgos_original_gpu_pci_identity(&identity)==0;
+    if(id>=SYS_GPU_MMIO_PLATFORM && id<=SYS_GPU_MMIO_RENDER_SUBSYSTEM) {
+        if(id>=SYS_GPU_MMIO_CARD && id<=SYS_GPU_MMIO_CARD_SUBSYSTEM &&
+           !nas_tgos_original_gpu_scanout_active())return false;
+        return sys_gpu_has_mmio_owner();
     }
-    /* With the original Rust owner, card0 must be linked to the actual
-     * PCI function; the old virtual-only 2D class object is not the owner. */
+    if(id==SYS_CLASS_DRM || id==SYS_DEV_CHAR)
+        return sys_gpu_has_pci_owner() || sys_gpu_has_mmio_owner();
+    /* PCI paths are shown only on the actual PCI transport; native MMIO
+     * uses its registered physical platform resource instead. */
     if(id>=SYS_VIRTUAL_DRM && id<=SYS_DRM_SUBSYSTEM)return false;
     if(id==SYS_DRM_LINK || id==SYS_DEV_CHAR_DRM_LINK)
         return nas_tgos_original_gpu_scanout_active()!=0;
@@ -1167,8 +1213,31 @@ static int sys_gpu_pci_text(unsigned id,char out[256]) {
        sys_append(out,&n,"\n"))return -ENAMETOOLONG;
     return 0;
 }
+static int sys_gpu_mmio_name(char out[256]) {
+    struct nas_tgos_gpu_mmio_identity mmio;
+    if(nas_tgos_original_gpu_mmio_identity(&mmio))return -ESTALE;
+    unsigned n=0;out[0]=0;
+    /* The actual physical MMIO address is immutable for the device's
+     * lifetime, and is the identity that Linux exposes under platform/. */
+    if(sys_append_hex(out,&n,mmio.physical_base,8) ||
+       sys_append(out,&n,".virtio_mmio"))return -ENAMETOOLONG;
+    return 0;
+}
 static int sys_gpu_link(unsigned id,char target[256]) {
     unsigned n=0;target[0]=0;
+    if(sys_gpu_has_mmio_owner()) {
+        if(id!=SYS_GPU_CLASS_LINK && id!=SYS_GPU_CHAR_LINK &&
+           id!=SYS_DRM_LINK && id!=SYS_DEV_CHAR_DRM_LINK)return -EINVAL;
+        char name[256];
+        if(sys_gpu_mmio_name(name))return -ESTALE;
+        if(sys_append(target,&n,"../../devices/platform/") ||
+           sys_append(target,&n,name) ||
+           sys_append(target,&n,"/drm/") ||
+           sys_append(target,&n,
+             (id==SYS_GPU_CLASS_LINK || id==SYS_GPU_CHAR_LINK)
+                ?"renderD128":"card0"))return -ENAMETOOLONG;
+        return (int)n;
+    }
     if(id!=SYS_GPU_CLASS_LINK && id!=SYS_GPU_CHAR_LINK &&
        id!=SYS_GPU_BUS_PCI_LINK && id!=SYS_DRM_LINK &&
        id!=SYS_DEV_CHAR_DRM_LINK)return -EINVAL;
@@ -1189,7 +1258,7 @@ static int sys_gpu_link(unsigned id,char target[256]) {
 }
 static bool sys_gpu_dynamic(unsigned id) {
     return id==SYS_GPU_PCI_ROOT || id==SYS_GPU_PCI_DEVICE ||
-           id==SYS_GPU_BUS_PCI_LINK;
+           id==SYS_GPU_BUS_PCI_LINK || id==SYS_GPU_MMIO_DEVICE;
 }
 #endif
 static int sys_input_name(const char *prefix,unsigned index,char out[256]) {
@@ -1504,7 +1573,8 @@ static int sys_child(const struct nas_fs_node *parent,const char *name,
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
         char dynamic[256];
         if(sys_gpu_dynamic(i)) {
-            if(sys_gpu_pci_name(i,dynamic))continue;
+            if((i==SYS_GPU_MMIO_DEVICE?sys_gpu_mmio_name(dynamic):
+                sys_gpu_pci_name(i,dynamic)))continue;
             candidate=dynamic;
         }
 #endif
@@ -1619,7 +1689,9 @@ static int sys_read_dir(const struct nas_fs_node *node,uint64_t cursor,
                 name=sys_entries[i].name;
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
                 if(sys_gpu_dynamic(i)) {
-                    if(sys_gpu_pci_name(i,generated_name))
+                    if(i==SYS_GPU_MMIO_DEVICE?
+                       sys_gpu_mmio_name(generated_name):
+                       sys_gpu_pci_name(i,generated_name))
                         return -ESTALE;
                     name=generated_name;
                 }
