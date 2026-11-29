@@ -1,0 +1,68 @@
+name: TGOS GPU-KMS bridge preserve original Alpine GPU and Mesa regressions
+on:
+  push:
+    branches: [experiment/tgoskits-weston-gl-20261129]
+    paths:
+      - "kernel/fs/drm_gem.c"
+      - "kernel/fs/drm_gem.h"
+      - "kernel/fs/drm_kms.c"
+      - "kernel/fs/drm_kms.h"
+      - "kernel/fs/drm_chrdev.c"
+      - "ports/tgoskits-drm-ffi/src/gpu.rs"
+      - "tests/tgos-render-alpine.sh"
+      - ".github/workflows/tgoskits-bridge-regressions.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: tgos-bridge-existing-userspace-regressions
+  cancel-in-progress: true
+jobs:
+  unchanged-original-alpine-render-node:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare pinned original QEMU and Rust owner
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends \
+            clang lld make binutils curl cpio xorriso ovmf \
+            qemu-system-x86 qemu-system-gui libvirglrenderer1 \
+            libegl1 libgl1-mesa-dri xvfb xauth
+          rustup toolchain install nightly-2026-11-13 --profile minimal \
+            --component rust-src --target x86_64-unknown-none
+          docker info >/dev/null
+      - name: Retain original transfer, fence, mmap and file isolation test
+        run: sh tests/tgos-render-alpine.sh
+      - name: Store full original render-node serial
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: original-alpine-render-regression
+          path: build/tgos-render-alpine/serial.log
+          if-no-files-found: ignore
+  unchanged-original-mesa-gles2:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare pinned original QEMU and Rust owner
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends \
+            clang lld make binutils curl cpio xorriso ovmf \
+            qemu-system-x86 qemu-system-gui libvirglrenderer1 \
+            libegl1 libgl1-mesa-dri xvfb xauth
+          rustup toolchain install nightly-2026-11-13 --profile minimal \
+            --component rust-src --target x86_64-unknown-none
+          docker info >/dev/null
+      - name: Retain original Mesa GBM/EGL/GLES2 shader readback acceptance
+        run: TGOS_MESA_PROBE=1 sh tests/tgos-render-alpine.sh
+      - name: Store full original Mesa application serial
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: original-alpine-mesa-regression
+          path: build/tgos-mesa-alpine/serial.log
+          if-no-files-found: ignore
