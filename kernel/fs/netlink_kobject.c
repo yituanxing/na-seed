@@ -121,6 +121,10 @@ int nas_netlink_kobject_get_passcred(unsigned slot,bool *value) {
  * Each datagram is the Linux NUL-delimited uevent environment format, not a
  * netlink nlmsghdr. Packet size, queue storage, multicast membership and
  * overrun are bounded independently for each real subscriber. */
+#if defined(NAS_ENABLE_VIRTIO_INPUT) || \
+    defined(NAS_ENABLE_H12_QEMU_USB_HID_USERLAND) || \
+    defined(NAS_ENABLE_H13_QEMU_USB_MOUSE_USERLAND) || \
+    defined(NAS_ENABLE_H14_QEMU_DUAL_HID_USERLAND)
 struct event_builder {
     uint8_t data[KOBJECT_EVENT_BYTES];
     unsigned length;
@@ -157,10 +161,6 @@ static void event_device_path(struct event_builder *b,unsigned index,
 }
 int nas_netlink_kobject_emit_input(unsigned index,bool event_node,
                                   const char *action) {
-#if defined(NAS_ENABLE_VIRTIO_INPUT) || \
-    defined(NAS_ENABLE_H12_QEMU_USB_HID_USERLAND) || \
-    defined(NAS_ENABLE_H13_QEMU_USB_MOUSE_USERLAND) || \
-    defined(NAS_ENABLE_H14_QEMU_DUAL_HID_USERLAND)
     const struct nas_input_device *device=nas_input_device_at(index);
     if(!device || !device->registered || device->index!=index)return -ENODEV;
     if(!action || (strcmp(action,"add") && strcmp(action,"change") &&
@@ -201,11 +201,14 @@ int nas_netlink_kobject_emit_input(unsigned index,bool event_node,
         s->ep.count++;
     }
     return 0;
+}
 #else
+int nas_netlink_kobject_emit_input(unsigned index,bool event_node,
+                                  const char *action) {
     (void)index;(void)event_node;(void)action;
     return -EOPNOTSUPP; /* Input core is absent from this kernel build. */
-#endif
 }
+#endif
 int64_t nas_netlink_kobject_sendto(unsigned slot,const uint8_t *bytes,
     unsigned length,const uint8_t *destination,unsigned destination_length) {
     (void)bytes;(void)length;(void)destination;(void)destination_length;
