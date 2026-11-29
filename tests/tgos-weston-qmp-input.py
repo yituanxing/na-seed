@@ -297,13 +297,36 @@ def main():
             # 92-byte fixture. Use standard terminal-document navigation:
             # move to end, select backwards to beginning with physical
             # Ctrl+Shift+Home, then type over the actual selection.
+            # Detect whether the *actual* GTK text became selected before
+            # typing. Previous full QEMU artifacts show this command is
+            # occasionally lost: a white, unselected Mousepad then prepends
+            # new text to old content. An original XWD selection flips
+            # thousands of text-area pixels to GTK blue; a caret blink alone
+            # changes only a few. Never accept a keyboard injection ACK as
+            # proof that the editor selected the document.
+            before_selection = host_region_pixels(395, 1023, 305, 338)
             qmp.chord("ctrl", "end")
             qmp.chord("ctrl", "shift", "home")
+            selection_delta = changed_pixels(
+                before_selection, host_region_pixels(395, 1023, 305, 338))
+            if selection_delta < 4000:
+                # The ordinary GTK Select All accelerator is a second real
+                # physical keyboard route, not a guest-side file mutation.
+                qmp.chord("ctrl", "a")
+                selection_delta = changed_pixels(
+                    before_selection, host_region_pixels(395, 1023, 305, 338))
+            print("TGOS_WESTON_2D_GUI_MOUSEPAD_SELECTION_DELTA "
+                  f"pixels={selection_delta}", flush=True)
             subprocess.run(
                 ["xwd", "-root", "-silent", "-out",
                  os.path.join(os.path.dirname(socket_path),
                               "qmp-editor-selected.xwd")],
                 check=False, timeout=20)
+            if selection_delta < 4000:
+                raise RuntimeError(
+                    "real original GTK Mousepad did not visually select "
+                    "the entire source document before physical typing")
+            print("TGOS_WESTON_2D_GUI_MOUSEPAD_SELECTION_PASS", flush=True)
             qmp.type_text("naseed gui roundtrip\n")
             qmp.chord("ctrl", "s")
             print("TGOS_WESTON_2D_GUI_MOUSEPAD_SAVE_SENT", flush=True)
