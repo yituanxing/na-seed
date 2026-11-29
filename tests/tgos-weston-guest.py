@@ -254,6 +254,21 @@ def run():
         print(f"TGOS_WESTON_{marker}_PASS", flush=True)
         return proc
 
+    # The signed 2D GUI app suite shares the SAME proven Weston GL device
+    # and kernel as the independent full Weston/EGL/terminal baseline.
+    # Do not start extra EGL/terminal/editor windows first: those original
+    # baseline clients already have their own passing QEMU workflow, and
+    # duplicate windows can occlude GTK's first mapped file manager.
+    if Path("/root/tgos_weston_2d_apps.py").is_file():
+        from tgos_weston_2d_apps import run_replay
+        run_replay(ENV, weston, app_window, require, show_file)
+        print("TGOS_WESTON_REAL_DESKTOP_APPLICATIONS_PASS", flush=True)
+        time.sleep(6)
+        require(weston.poll() is None,
+                "real VirGL desktop collapsed after original GTK GUI replay")
+        print("TGOS_WESTON_REAL_DESKTOP_STABLE_PASS", flush=True)
+        return
+
     egl = app_window("original EGL app", ["weston-simple-egl"],
                      "NATIVE_EGL_APP")
     egl.terminate()
@@ -274,12 +289,6 @@ def run():
                         ["weston-editor"], "REAL_WAYLAND_EDITOR")
     require(editor.poll() is None, "original Wayland editor exited unexpectedly")
 
-    # Identical original Alpine 2D GTK apps now run under the existing
-    # *unmodified* Weston VirGL renderer. This is an opt-in CI replay only:
-    # the already accepted original Weston/EGL baseline stays byte-equivalent.
-    if Path("/root/tgos_weston_2d_apps.py").is_file():
-        from tgos_weston_2d_apps import run_replay
-        run_replay(ENV, weston, app_window, require, show_file)
     print("TGOS_WESTON_REAL_DESKTOP_APPLICATIONS_PASS", flush=True)
 
     # Keep ORIGINAL applications and the complete GPU scanout alive while
