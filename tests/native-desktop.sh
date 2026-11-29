@@ -65,8 +65,8 @@ for marker, relative in entries:
             "echo NASEED_GPU_SYSFS_DIAG_END"
         )
         content = content.replace(
-            "weston --backend=drm", check +
-            " > /var/log/naseed-desktop/gpu-sysfs-diag.log 2>&1\n"
+            "weston --backend=drm", "(" + check +
+            ") > /var/log/naseed-desktop/gpu-sysfs-diag.log 2>&1\n"
             "weston --backend=drm", 1)
 
     dest.write_text(content)
