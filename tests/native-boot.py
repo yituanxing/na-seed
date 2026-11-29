@@ -252,6 +252,25 @@ def native_roundtrip(proc):
         return capture_real_host_gl_frame(
             log.parent / f"{arch}-desktop-gl-host-{roundtrip_phase}-{label}.ppm")
 
+    def native_click(qmp, x, y):
+        # Native MMIO libinput calibration was measured by the existing
+        # physical GUI roundtrip (different from the x86 PCI QMP seat).
+        # These are real relative VirtIO mouse events; no compositor hooks.
+        for _ in range(24):
+            qmp.relative("x", -50)
+            qmp.relative("y", -50)
+        dx, dy = round(x * 0.60), round(y * 0.56)
+        while dx or dy:
+            sx, sy = min(35, dx), min(35, dy)
+            if sx:
+                qmp.relative("x", sx)
+            if sy:
+                qmp.relative("y", sy)
+            dx -= sx
+            dy -= sy
+        qmp.click()
+        time.sleep(0.45)
+
     note = "/root/desktop/documents/note.txt"
     marker = "/root/desktop/vtetermok"
     saved = f'test "$(cat {note})" = "naseed gui roundtrip"'
@@ -281,9 +300,26 @@ def native_roundtrip(proc):
         if roundtrip_phase == "edit":
             require(f"test ! -e {marker}", "VTE marker existed before keyboard input")
             focus("xfce4-terminal")
+            native_click(qmp, 380, 260)
             shot("vte-before")
             qmp.type_text(f"touch {marker}\n")
-            require(f"test -f {marker}", "physical VTE keyboard did not create marker", 30)
+            marker_exists = observe(f"test -f {marker}", 8)
+            if not marker_exists:
+                # A Wayland keyboard-enter record alone is insufficient:
+                # mapping Ristretto can transfer the seat between observer
+                # and QMP input. Restore focus with real mouse/key events.
+                for retry in range(3):
+                    shot(f"vte-retry-{retry}-before")
+                    qmp.chord("ctrl", "c")
+                    focus("xfce4-terminal")
+                    native_click(qmp, 380, 260)
+                    qmp.type_text(f"touch {marker}\n")
+                    if observe(f"test -f {marker}", 8):
+                        marker_exists = True
+                        break
+            if not marker_exists:
+                shot("vte-command-failed")
+                raise RuntimeError("physical VTE keyboard did not create marker")
             shot("vte-after")
             print(f"PASS: {arch} physical Xfce VTE shell command on ext4", flush=True)
             focus("mousepad")
@@ -298,9 +334,27 @@ def native_roundtrip(proc):
         else:
             require(saved + f" && test -f {marker}",
                     "new QEMU boot did not recover original GUI effects")
+            shot("reopen-preclose")
             focus("mousepad")
-            qmp.chord("alt", "f4")
-            require("! pidof mousepad >/dev/null", "original editor did not close", 20)
+            # Mousepad itself supports Ctrl+W. Weston desktop-shell's
+            # Alt+F4 is not a reliable close request on this native seat.
+            # Real keyboard input only; observe process exit before re-open.
+            qmp.chord("ctrl", "w")
+            editor_closed = observe("! pidof mousepad >/dev/null", 5)
+            if not editor_closed:
+                for retry in range(4):
+                    shot(f"reopen-close-retry-{retry}")
+                    qmp.chord("meta_l", "tab")
+                    focus("mousepad")
+                    native_click(qmp, 340, 180)
+                    qmp.chord("ctrl", "w")
+                    if observe("! pidof mousepad >/dev/null", 5):
+                        editor_closed = True
+                        break
+            if not editor_closed:
+                shot("reopen-editor-close-failed")
+                raise RuntimeError("original editor did not close through physical GUI")
+            require("pidof thunar >/dev/null", "Thunar died during original editor close")
             focus("thunar")
             before = shot("thunar-before-open")
             qmp.chord("ctrl", "l")
