@@ -500,7 +500,8 @@ pub extern "C" fn nas_tgos_original_gpu_render_resource_create(
              * Physical backing is rounded; logical rows remain packed. */
             let image_bytes = req.width.checked_mul(req.height)
                 .and_then(|v| v.checked_mul(4));
-            let render_image = req.target == 2 && req.format == 1 &&
+            let render_image = req.target == 2 &&
+                (req.format == 1 || req.format == 2) &&
                 req.depth == 1 && req.array_size == 1 &&
                 req.last_level == 0 && req.nr_samples == 0 &&
                 image_bytes.is_some_and(|n| n > 0 &&
