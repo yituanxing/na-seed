@@ -7,6 +7,12 @@ set -eu
 mesa_mode="${TGOS_MESA_PROBE:-0}"
 weston_mode="${TGOS_WESTON_PROBE:-0}"
 desktop_apps_mode="${TGOS_WESTON_2D_APP_REPLAY:-0}"
+reopen_mode="${TGOS_WESTON_EXT4_REOPEN:-0}"
+[ "$reopen_mode" = "0" ] || [ "$reopen_mode" = "1" ] || exit 2
+[ "$reopen_mode" = "0" ] || [ "$desktop_apps_mode" = "1" ] || {
+    echo "FAIL: ext4 reboot requires original 3D application replay" >&2
+    exit 2
+}
 [ "$desktop_apps_mode" = "0" ] || [ "$desktop_apps_mode" = "1" ] || exit 2
 [ "$desktop_apps_mode" = "0" ] || [ "$weston_mode" = "1" ] || {
     echo "FAIL: original 2D app replay requires Weston GL profile" >&2
@@ -64,7 +70,10 @@ version=3.23.7
 archive="alpine-minirootfs-$version-x86_64.tar.gz"
 url="https://dl-cdn.alpinelinux.org/alpine/v$alpine_branch/releases/x86_64/$archive"
 mkdir -p "$work"
+if [ "$reopen_mode" = "0" ]; then
 make ARCH=x86_64 OUT="$out" NAS_ENABLE_VIRTIO_GPU=1 \
+    NAS_ENABLE_LWEXT4="$desktop_apps_mode" \
+    NAS_ENABLE_VIRTIO_BLK="$desktop_apps_mode" \
     NAS_ENABLE_VIRTIO_INPUT="$weston_mode" \
     NAS_EXPERIMENT_TGOS_DRM_FFI=1 NAS_EXPERIMENT_TGOS_GPU_OWNER=1 iso
 
@@ -141,6 +150,33 @@ xorriso -as mkisofs -R -r -J \
     --efi-boot boot/limine/limine-uefi-cd.bin \
     --efi-boot-part --efi-boot-image \
     -o "$work/tgos-render-alpine.iso" "$out/iso"
+if [ "$desktop_apps_mode" = "1" ]; then
+    # Reuse the real lwext4 /mnt mount and VirtIO-Blk implementation that
+    # passed original Alpine ext4 tests. The host may seed INITIAL data but
+    # must never edit the files later modified via real GUI input.
+    disk_root="$work/persistent-desktop-root"
+    sudo rm -rf -- "$disk_root"
+    mkdir -p "$disk_root/desktop/documents"
+    printf '%s\\n' 'naseed-original-alpine-virgl-ext4' > "$disk_root/desktop-persistence.marker"
+    printf 'NaSeed real 2D-to-3D application parity\\nOriginal Alpine Thunar / PCManFM / Mousepad / D-Bus\\n' \
+        > "$disk_root/desktop/documents/note.txt"
+    sudo chown -R 0:0 "$disk_root"
+    disk="$work/desktop-persistent.ext4"
+    truncate -s 256M "$disk"
+    sudo mkfs.ext4 -q -F -t ext4 -b 4096 \
+        -O '^metadata_csum,^64bit' -d "$disk_root" "$disk"
+    e2fsck -fn "$disk"
+    echo "TGOS_WESTON_EXT4_INITIAL_IMAGE_CREATED"
+fi
+else
+    # Second invocation is a NEW QEMU process using the previous image
+    # and the same ISO; never run apk/mkfs, reset guest files or change
+    # disk bytes on the host between two genuine boots.
+    test -s "$work/tgos-render-alpine.iso"
+    test -s "$work/desktop-persistent.ext4"
+    test -s "$work/serial-first.log"
+    echo "TGOS_WESTON_EXT4_SECOND_BOOT_USING_ORIGINAL_IMAGE"
+fi
 
 ovmf=""
 for path in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd; do
@@ -153,6 +189,11 @@ test -n "$ovmf"
 # captures the SAME X11 display as QEMU, not a separate blank server.
 monitor_opt=none
 desktop_snapshot_pid=""
+# Each boot must produce fresh evidence, never reuse the first screenshot
+# or stale monitor socket to satisfy an independent-boot assertion.
+rm -f "$work/weston-desktop.ppm" "$work/weston-desktop.xwd" \
+      "$work/qmp-input.log" "$work/desktop-qmp.sock" \
+      "$work/desktop-monitor.sock" "$work/weston-monitor.log"
 if [ "$weston_mode" = "1" ]; then
     test -n "${DISPLAY:-}" || {
         echo "FAIL: Weston host screenshot requires DISPLAY from outer Xvfb" >&2
@@ -166,6 +207,7 @@ if [ "$weston_mode" = "1" ]; then
         counter=0
         qmp_editor_sent=0
         qmp_folder_sent=0
+        qmp_reopen_sent=0
         while [ "$counter" -lt 8000 ]; do
             # Only actual guest process failure causes early HMP quit;
             # never treat a QEMU monitor 'quit' as a passing guest exit.
@@ -178,6 +220,17 @@ if [ "$weston_mode" = "1" ]; then
                 exit 1
             fi
             if [ "$desktop_apps_mode" = "1" ] && [ -f "$work/serial.log" ]; then
+                if [ "$reopen_mode" = "1" ]; then
+                    if [ "$qmp_reopen_sent" = "0" ] &&
+                       grep -Fq "TGOS_WESTON_EXT4_QMP_REOPEN_READY" "$work/serial.log"; then
+                        python3 tests/tgos-weston-qmp-input.py "$work/desktop-qmp.sock" reopen \
+                            >> "$work/qmp-input.log" 2>&1 || {
+                            cat "$work/qmp-input.log" >&2
+                            exit 1
+                        }
+                        qmp_reopen_sent=1
+                    fi
+                else
                 if [ "$qmp_editor_sent" = "0" ] &&
                    grep -Fq "TGOS_WESTON_2D_APPS_QMP_EDITOR_READY" "$work/serial.log"; then
                     # Preserve REAL host Xvfb/QEMU SDL pixels even on failure.
@@ -201,6 +254,7 @@ if [ "$weston_mode" = "1" ]; then
                         exit 1
                     }
                     qmp_folder_sent=1
+                fi
                 fi
             fi
             if [ -f "$work/serial.log" ] &&
@@ -235,7 +289,9 @@ else
            -s "-screen 0 1280x800x24 +extension GLX" qemu-system-x86_64
 fi
 if [ "$desktop_apps_mode" = "1" ]; then
-    set -- "$@" -qmp "unix:$work/desktop-qmp.sock,server=on,wait=off"
+    set -- "$@" -qmp "unix:$work/desktop-qmp.sock,server=on,wait=off" \
+        -drive "if=none,id=desktop,format=raw,file=$work/desktop-persistent.ext4" \
+        -device virtio-blk-pci,drive=desktop,disable-legacy=on
 fi
 rc=0
 LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
@@ -353,7 +409,28 @@ PY
         }
     done
     if [ "$desktop_apps_mode" = "1" ]; then
+        grep -Fq "[LWEXT4 GUEST] clean upstream unmount and durable flush" "$work/serial.log" || {
+            echo "FAIL: original ext4 guest shutdown was not clean" >&2
+            exit 1
+        }
+        grep -Fq "TGOS_WESTON_EXT4_PHYSICAL_DISK_PASS" "$work/serial.log" || {
+            echo "FAIL: GUI did not use the physical ext4 disk" >&2
+            exit 1
+        }
+        if [ "$reopen_mode" = "1" ]; then
+            for marker in \
+                "TGOS_WESTON_EXT4_PHYSICAL_DISK_PASS phase=reopen" \
+                "TGOS_WESTON_EXT4_REOPEN_THUNAR_PASS" \
+                "TGOS_WESTON_EXT4_GUI_REOPEN_PASS"; do
+                grep -Fq "$marker" "$work/serial.log" || {
+                    echo "FAIL: reopened Alpine ext4 desktop missing $marker" >&2
+                    exit 1
+                }
+            done
+        else
         for marker in \
+            "TGOS_WESTON_EXT4_PHYSICAL_DISK_PASS phase=edit" \
+            "TGOS_WESTON_EXT4_FIRST_BOOT_FILEOPS_PASS" \
             "TGOS_WESTON_2D_APPS_REAL_GDK_PIXBUF_PNG_PASS" \
             "TGOS_WESTON_2D_APPS_DBUS_SESSION_PASS" \
             "TGOS_WESTON_2D_APPS_GTK_THUNAR_PASS" \
@@ -369,6 +446,17 @@ PY
                 exit 1
             }
         done
+        fi
+        # Offline host oracle: never mutate the volume while it is mounted.
+        # Real GUI actions must survive journal commit and clean shutdown.
+        e2fsck -fn "$work/desktop-persistent.ext4"
+        debugfs -R 'cat /desktop/documents/note.txt' \
+            "$work/desktop-persistent.ext4" > "$work/ext4-note.txt" 2>/dev/null
+        debugfs -R 'cat /desktop/archived.txt' \
+            "$work/desktop-persistent.ext4" > "$work/ext4-archive.txt" 2>/dev/null
+        test "$(cat "$work/ext4-note.txt")" = 'naseed gui roundtrip'
+        test "$(cat "$work/ext4-archive.txt")" = 'naseed gui roundtrip'
+        echo "TGOS_WESTON_EXT4_OFFLINE_CONTENT_PASS phase=$( [ "$reopen_mode" = 1 ] && echo reopen || echo edit )"
     else
         # Unchanged strict original Weston/EGL/terminal/editor acceptance.
         for marker in \
