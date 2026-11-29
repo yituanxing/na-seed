@@ -104,7 +104,7 @@ if [ "$weston_mode" = "1" ]; then
             if [ -S "$work/desktop-monitor.sock" ] &&
                [ -f "$work/serial.log" ] &&
                grep -Fq "TGOS_WESTON_REAL_DESKTOP_APPLICATIONS_PASS" "$work/serial.log"; then
-                (printf 'screendump %s\\n' "$work/weston-desktop.ppm"; sleep 0.3) |
+                (printf 'screendump %s\n' "$work/weston-desktop.ppm"; sleep 0.3) |
                     timeout 5 socat - "UNIX-CONNECT:$work/desktop-monitor.sock" \
                     > "$work/weston-monitor.log" 2>&1 || :
                 exit 0
