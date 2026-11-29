@@ -100,8 +100,8 @@ import pathlib, struct, sys, zlib
 def chunk(kind, payload):
     return (struct.pack(">I", len(payload)) + kind + payload +
             struct.pack(">I", zlib.crc32(kind + payload) & 0xffffffff))
-scanline = b"\\x00" + b"\\xf0\\x40\\x20\\xff"
-png = (b"\\x89PNG\\r\\n\\x1a\\n" +
+scanline = bytes([0, 240, 64, 32, 255])
+png = (bytes([137, 80, 78, 71, 13, 10, 26, 10]) +
        chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0)) +
        chunk(b"IDAT", zlib.compress(scanline)) +
        chunk(b"IEND", b""))
