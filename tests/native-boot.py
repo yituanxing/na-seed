@@ -6,6 +6,7 @@ full architecture ELF and native syscall ELF. Require observed kernel boot,
 user-space syscall write, and PID1 exit on the current Git commit.
 """
 import json
+import os
 import pathlib
 import socket
 import subprocess
@@ -19,6 +20,10 @@ if len(sys.argv) not in (4, 5, 6) or sys.argv[1] not in ("riscv64", "aarch64"):
     )
 arch, image, logname = sys.argv[1:4]
 scenario = sys.argv[4] if len(sys.argv) >= 5 else "hello"
+# Default native Pixman/QMP acceptance is unchanged. The opt-in GL profile
+# uses the SAME genuine Alpine OpenRC/Weston service with real VirGL hardware.
+virgl_desktop = (scenario == "desktop" and
+                 os.environ.get("NAS_NATIVE_VIRGL_DESKTOP") == "1")
 if scenario not in ("hello", "alpine", "root", "init", "desktop", "virgl") or (
     scenario in ("root", "init", "desktop") and len(sys.argv) != 6
 ) or (scenario not in ("root", "init", "desktop") and len(sys.argv) == 6):
@@ -37,9 +42,11 @@ if not firmware.is_file():
 base = [
     f"qemu-system-{arch}", "-machine",
     "virt,acpi=off" if arch == "riscv64" else "virt", "-m",
-    "2048M" if scenario == "virgl" else "1024M",
+    "3072M" if virgl_desktop else
+    ("2048M" if scenario == "virgl" else "1024M"),
     "-smp", "1", "-display",
-    "sdl,gl=on" if scenario == "virgl" else "none", "-monitor", "none",
+    "sdl,gl=on" if scenario == "virgl" or virgl_desktop else "none",
+    "-monitor", "none",
     "-serial", "stdio", "-no-reboot", "-no-shutdown", "-nic", "none",
     # Native NaSeed VirtIO-MMIO deliberately implements modern v2 only.
     # QEMU virt defaults to legacy v1 otherwise, even for virtio-blk-device.
@@ -72,7 +79,8 @@ if scenario == "desktop":
     # QMP accesses the REAL GPU scanout, never a synthetic GUI framebuffer.
     qmp_socket = str((log.parent / f"{arch}-desktop-qmp.sock").resolve())
     base.extend([
-        "-device", "virtio-gpu-device",
+        "-device", "virtio-gpu-gl-device" if virgl_desktop else
+        "virtio-gpu-device",
         "-device", "virtio-keyboard-device",
         "-device", "virtio-mouse-device",
         "-qmp", f"unix:{qmp_socket},server=on,wait=off",
@@ -154,10 +162,56 @@ def capture_real_gpu_frame(qmp_path: str, filename: pathlib.Path):
     colors = len(set(pixels[i:i+3] for i in range(0, len(pixels), 12)))
     return width, height, visible, colors
 
+if virgl_desktop:
+    # Full GL desktop accepts only a REAL initialized GPU and two input
+    # devices. These are true kernel/device logs from this boot.
+    required += (
+        "[TGOS ORIGINAL DRM ABI PASS]",
+        "[TGOS ORIGINAL GPU 2D SCANOUT READY]",
+        "[TGOS ORIGINAL GPU 3D RESOURCE FENCE PASS]",
+        "[VIRTIO-GPU] real modern MMIO devices=1",
+        "[VIRTIO-INPUT] real modern MMIO devices=2",
+    )
+
+
+def capture_real_host_gl_frame(filename: pathlib.Path):
+    """Real XWD capture of the QEMU SDL+GL surface, not QMP's missing GL Surface."""
+    xwd = filename.with_suffix(".xwd")
+    subprocess.run(["xwd", "-root", "-silent", "-out", str(xwd)],
+                   check=True, timeout=20, capture_output=True)
+    subprocess.run(["convert", str(xwd), "-depth", "8",
+                    "-define", "ppm:format=raw", "ppm:" + str(filename)],
+                   check=True, timeout=25, capture_output=True)
+    raw = filename.read_bytes()
+    if not raw.startswith(b"P6"):
+        raise RuntimeError("real XWD conversion did not yield raw P6 PPM")
+    p = 2
+    numbers = []
+    while len(numbers) < 3:
+        while raw[p] in b" \t\r\n":
+            p += 1
+        if raw[p] == 35:
+            p = raw.index(10, p) + 1
+            continue
+        end = p
+        while raw[end] not in b" \t\r\n":
+            end += 1
+        numbers.append(int(raw[p:end]))
+        p = end
+    width, height, maximum = numbers
+    rgb = raw[p+1:]
+    if maximum != 255 or len(rgb) != width * height * 3:
+        raise RuntimeError("host SDL GL PPM had truncated/invalid pixels")
+    return width, height, rgb
+
 deadline = time.monotonic() + (300 if scenario == "desktop" else
                                  210 if scenario == "virgl" else 145)
 succeeded = False
 desktop_painted = False
+before_host = None
+if virgl_desktop:
+    before_host = capture_real_host_gl_frame(
+        log.parent / f"{arch}-desktop-gl-host-before.ppm")
 with log.open("wb") as f:
     proc = subprocess.Popen(base, stdin=subprocess.PIPE if scenario in ("init", "desktop") else None,
                             stdout=f, stderr=subprocess.STDOUT)
@@ -202,6 +256,18 @@ with log.open("wb") as f:
                         )
                     else:
                         cmd = f"echo NASEED_NATIVE_OPENRC_{arch}_OK; poweroff\n"
+                    if virgl_desktop:
+                        # Real upstream Weston must select the VirGL renderer.
+                        # Do not pass a Pixman/llvmpipe software fallback.
+                        old = ("grep -q get_toplevel "
+                               "/var/log/naseed-desktop/thunar.log; then ")
+                        new = ("grep -q get_toplevel "
+                               "/var/log/naseed-desktop/thunar.log && "
+                               "grep -qi 'GL renderer:.*virgl' "
+                               "/var/log/naseed-desktop/weston.log; then ")
+                        if old not in cmd:
+                            raise RuntimeError("desktop session GL gate missing")
+                        cmd = cmd.replace(old, new)
                     proc.stdin.write(cmd.encode())
                     proc.stdin.flush()
                     stage = 3
@@ -211,16 +277,36 @@ with log.open("wb") as f:
                 elif (scenario == "desktop" and stage == 3 and
                       "NASEED_NATIVE_DESKTOP_SESSION_READY" in text.splitlines()):
                     try:
-                        width, height, visible, colors = capture_real_gpu_frame(
-                            qmp_socket, log.parent / f"{arch}-desktop-frame.ppm")
-                        desktop_painted = (width >= 640 and height >= 480 and
-                                           visible > width * height // 8 and
-                                           colors > 80)
-                        if desktop_painted:
-                            print(f"PASS: {arch} real Weston DRM/Thunar GPU "
-                                  f"scanout {width}x{height} "
-                                  f"visible={visible}, colors={colors}", flush=True)
-                    except (OSError, ValueError, RuntimeError) as exc:
+                        if virgl_desktop:
+                            width, height, rgb = capture_real_host_gl_frame(
+                                log.parent / f"{arch}-desktop-gl-host-after.ppm")
+                            sw, sh, blank = before_host
+                            sample = range(0, min(len(rgb),len(blank))-2, 3*37)
+                            changed = sum(rgb[i:i+3] != blank[i:i+3] for i in sample)
+                            colors = len({rgb[i:i+3] for i in sample})
+                            visible = sum(max(rgb[i:i+3]) > 20 for i in
+                                          range(0,len(rgb),3*19))
+                            desktop_painted = (width == sw and height == sh and
+                                               width >= 800 and height >= 600 and
+                                               changed >= 300 and colors > 80 and
+                                               visible > 3000)
+                            if desktop_painted:
+                                print(f"PASS: {arch} original Alpine Weston "
+                                      f"VIRGL GL host SDL pixels={changed} "
+                                      f"colors={colors} lit_samples={visible}",
+                                      flush=True)
+                        else:
+                            width, height, visible, colors = capture_real_gpu_frame(
+                                qmp_socket, log.parent / f"{arch}-desktop-frame.ppm")
+                            desktop_painted = (width >= 640 and height >= 480 and
+                                               visible > width * height // 8 and
+                                               colors > 80)
+                            if desktop_painted:
+                                print(f"PASS: {arch} real Weston DRM/Thunar GPU "
+                                      f"scanout {width}x{height} "
+                                      f"visible={visible}, colors={colors}", flush=True)
+                    except (OSError, ValueError, RuntimeError,
+                            subprocess.CalledProcessError) as exc:
                         print(f"Native real GPU scanout diagnostic: {exc}", flush=True)
                     if desktop_painted:
                         proc.stdin.write(b"poweroff\n")
@@ -268,6 +354,11 @@ elif scenario == "init":
     print(f"PASS: {arch} original Alpine OpenRC PID1, real serial login, "
           "BusyBox shell and clean ext4 poweroff", flush=True)
 else:
-    print(f"PASS: {arch} genuine Alpine OpenRC -> Weston DRM/Pixman -> "
-          "original Thunar Wayland xdg_toplevel, real VirtIO-GPU scanout "
-          "and clean ext4 poweroff", flush=True)
+    if virgl_desktop:
+        print(f"PASS: {arch} genuine Alpine OpenRC -> Weston DRM/VirGL GL -> "
+              "original Thunar xdg_toplevel, REAL SDL GL scanout and clean "
+              "ext4 poweroff", flush=True)
+    else:
+        print(f"PASS: {arch} genuine Alpine OpenRC -> Weston DRM/Pixman -> "
+              "original Thunar Wayland xdg_toplevel, real VirtIO-GPU scanout "
+              "and clean ext4 poweroff", flush=True)
