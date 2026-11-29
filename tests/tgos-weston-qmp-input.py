@@ -78,6 +78,44 @@ class QMP:
             self.key(key, False)
         time.sleep(0.5)
 
+    def rel(self, axis, movement):
+        self.call("input-send-event", {"events": [{
+            "type": "rel",
+            "data": {"axis": axis, "value": movement}
+        }]})
+        time.sleep(0.045)
+
+    def click(self):
+        for pressed in (True, False):
+            self.call("input-send-event", {"events": [{
+                "type": "btn",
+                "data": {"button": "left", "down": pressed}
+            }]})
+            time.sleep(0.075)
+
+    def focus_mousepad_editor(self):
+        # In the actual original 2D QMP acceptance, the VirtIO relative
+        # pointer is calibrated via libinput. Clamp physically to (0,0),
+        # then click the REAL GTK text region of the 800x600 screenshot:
+        # Mousepad editor area x=100..700 and y=145..565.
+        # This makes keyboard focus deterministic instead of assuming the
+        # most recently mapped window is the keyboard recipient.
+        for _ in range(24):
+            self.rel("x", -50)
+            self.rel("y", -50)
+        dx, dy = round(240 * 0.89), round(180 * 0.86)
+        while dx or dy:
+            sx, sy = min(35, dx), min(35, dy)
+            if sx:
+                self.rel("x", sx)
+            if sy:
+                self.rel("y", sy)
+            dx -= sx
+            dy -= sy
+        time.sleep(0.4)
+        self.click()
+        time.sleep(0.5)
+
     def type_text(self, text):
         for char in text:
             key = {" ": "spc", "\n": "ret"}.get(char, char)
@@ -92,8 +130,9 @@ def main():
     socket_path, phase = sys.argv[1:]
     with QMP(socket_path) as qmp:
         if phase == "editor":
-            # Mousepad is the last newly mapped original GTK toplevel.
-            # A missing focus or wrong window must fail the guest file check.
+            # Physical pointer focus is necessary: the newest GTK window is
+            # not always the Wayland seat's keyboard-focused surface.
+            qmp.focus_mousepad_editor()
             qmp.chord("ctrl", "a")
             qmp.type_text("naseed gpu desktop works")
             qmp.chord("ctrl", "s")
