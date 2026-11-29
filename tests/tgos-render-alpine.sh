@@ -102,6 +102,18 @@ if [ "$weston_mode" = "1" ]; then
     (
         counter=0
         while [ "$counter" -lt 1400 ]; do
+            # A guest application failure is a failed desktop test, not a
+            # reason to burn the entire QEMU timeout. Exit only AFTER the
+            # kernel records userspace nonzero status in the real serial log.
+            # HMP quit cannot turn failure into a PASS (QEMU exits != 1).
+            if [ -S "$work/desktop-monitor.sock" ] &&
+               [ -f "$work/serial.log" ] &&
+               grep -Fq "[FAIL] M1 userspace exited nonzero" "$work/serial.log"; then
+                (printf 'quit\n'; sleep 0.2) |
+                    timeout 5 socat - "UNIX-CONNECT:$work/desktop-monitor.sock" \
+                    >> "$work/weston-monitor.log" 2>&1 || :
+                exit 1
+            fi
             if [ -S "$work/desktop-monitor.sock" ] &&
                [ -f "$work/serial.log" ] &&
                grep -Fq "TGOS_WESTON_REAL_DESKTOP_APPLICATIONS_PASS" "$work/serial.log"; then
