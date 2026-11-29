@@ -275,6 +275,14 @@ static uint64_t io_slot_write(unsigned slot, uint64_t address, uint64_t length) 
     if(length>NAS_MAX_RW_COUNT)length=NAS_MAX_RW_COUNT;
     const struct nas_file_ops *ops=nas_open_files[slot].ops;
     if(!ops || !ops->write)return (uint64_t)-EBADF;
+    /* A zero-length datagram is an actual queued message on Linux, unlike
+     * an empty regular-file/stream write. The provider explicitly opts in;
+     * its own queue admission and File-owned blocking/retry policy apply.
+     * No userspace bytes are dereferenced for a zero-length record. */
+    if(!length && ops->write_empty_record) {
+        uint64_t result=ops->write(slot,NULL,0);
+        return (int64_t)result<0 ? result : result==0 ? 0 : (uint64_t)-EIO;
+    }
     /* The provider authorizes the ORIGINAL logical request before any
      * usercopy/chunking. For pipes, <= PIPE_BUF must fit as one unit. */
     uint64_t budget=ops->write_plan ? ops->write_plan(slot,length) : length;
