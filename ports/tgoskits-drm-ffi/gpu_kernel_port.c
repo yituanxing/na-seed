@@ -280,6 +280,27 @@ int nas_tgos_original_gpu_pci_identity(struct nas_tgos_gpu_pci_identity *out) {
     return 0;
 }
 
+/* Only a claimed REAL MMIO GPU can own a native Linux platform device.
+ * No invented PCI config, bus slot or device IDs: resource identity comes
+ * directly from the platform enumerator's already registered bus device. */
+int nas_tgos_original_gpu_mmio_identity(struct nas_tgos_gpu_mmio_identity *out) {
+    if(!out)return -EINVAL;
+    *out=(struct nas_tgos_gpu_mmio_identity){0};
+    if(!gpu_claimed || !gpu_owner ||
+       gpu_owner->bus!=NAS_BUS_VIRTIO_MMIO ||
+       gpu_owner->resource.kind!=NAS_BUS_RESOURCE_VIRTIO_MMIO)
+        return -ENODEV;
+    const struct nas_bus_resource *r=&gpu_owner->resource;
+    if(!r->view.mmio.registers || !r->view.mmio.physical_base ||
+       !r->view.mmio.mapped_bytes)return -ENODEV;
+    *out=(struct nas_tgos_gpu_mmio_identity){
+        .physical_base=r->view.mmio.physical_base,
+        .mapped_bytes=r->view.mmio.mapped_bytes,
+        .vendor_id=gpu_owner->vendor_id,
+        .device_id=gpu_owner->device_id
+    };
+    return 0;
+}
 
 static bool match(const struct nas_bus_device *dev) {
     return dev && dev->device_id==TGOS_GPU_ID && dev->virtio;

@@ -6,6 +6,12 @@ set -eu
 [ "$#" -eq 1 ] || { echo "usage: native-desktop.sh <riscv64|aarch64>" >&2; exit 2; }
 arch=$1
 case "$arch" in riscv64|aarch64) ;; *) exit 2 ;; esac
+virgl_mode=${NAS_NATIVE_VIRGL_DESKTOP:-0}
+case "$virgl_mode" in 0|1) ;; *) exit 2 ;; esac
+gl_packages=
+if [ "$virgl_mode" = 1 ]; then
+    gl_packages="mesa-dri-gallium mesa-egl mesa-gbm mesa-gles ristretto xfce4-terminal pcmanfm"
+fi
 base="build/native-boot/$arch"
 root="$base/desktop-root"
 test -s "$base/openrc-root/sbin/init" || test -L "$base/openrc-root/sbin/init"
@@ -20,15 +26,16 @@ docker run --rm -v "$PWD/$root:/target" alpine:3.23 sh -ec "
         add weston weston-backend-drm weston-shell-desktop weston-terminal \\
             libseat seatd eudev thunar mousepad dbus \\
             shared-mime-info xkeyboard-config adwaita-icon-theme font-dejavu \\
-            python3 libdrm-tests
+            python3 libdrm-tests $gl_packages
 "
 # Reuse the exact desktop supervisor/service from the x86-64 integration
 # suite. Do not fork an ad-hoc native ISA launcher or substitute fake apps.
-sudo python3 - "$root" <<'PY'
+sudo python3 - "$root" "$virgl_mode" <<'PY'
 from pathlib import Path
 import sys
 source = Path("tests/alpine-root.sh").read_text()
 root = Path(sys.argv[1])
+virgl_mode = sys.argv[2] == "1"
 entries = [
     ("DESKTOP_SESSION", "usr/local/sbin/naseed-desktop-session"),
     ("DESKTOP_SERVICE", "etc/init.d/naseed-desktop"),
@@ -40,7 +47,31 @@ for marker, relative in entries:
     end = source.index("\n" + marker + "\n", start)
     dest = root / relative
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(source[start:end] + "\n")
+    content = source[start:end] + "\n"
+    if virgl_mode and marker == "DESKTOP_SESSION":
+        # Change ONLY the service command, never signed Alpine binaries.
+        assert "--renderer=pixman" in content
+        content = content.replace("--renderer=pixman", "--renderer=gl")
+        # Observe genuine udev + Linux DRM topology BEFORE Weston (no fake
+        # files, no rootfs mutation, no manually generated device IDs).
+        check = (
+            "echo NASEED_GPU_SYSFS_DIAG_BEGIN; "
+            "ls -la /dev/dri /sys/class/drm /sys/dev/char/226:0 "
+            "/sys/devices/platform 2>&1; "
+            "readlink /sys/class/drm/card0 2>&1; "
+            "readlink /sys/dev/char/226:0/device/subsystem 2>&1; "
+            "cat /sys/dev/char/226:0/device/uevent 2>&1; "
+            "udevadm info --query=all --name=/dev/dri/card0 2>&1; "
+            "python3 -c 'import os; f=os.open(\"/dev/dri/card0\",os.O_RDWR);"
+            " print(\"NASEED_DRM_REAL_OPEN_PASS\",f);os.close(f)' 2>&1; "
+            "echo NASEED_GPU_SYSFS_DIAG_END"
+        )
+        content = content.replace(
+            "weston --backend=drm", "(" + check +
+            ") > /var/log/naseed-desktop/gpu-sysfs-diag.log 2>&1\n"
+            "weston --backend=drm", 1)
+
+    dest.write_text(content)
     dest.chmod(0o755)
 PY
 sudo mkdir -p "$root/etc/runlevels/default" "$root/root/desktop/documents"
@@ -69,6 +100,17 @@ mcopy -i "$base/desktop-efi.img" "$base/alpine.cpio" ::/boot/alpine.cpio
 printf 'timeout: 0\n/NaSeed\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: naseed.realtime=%s naseed.argv=/sbin/init\n    module_path: boot():/boot/alpine.cpio\n    dtb_path: boot():/boot/qemu-virt.dtb\n' "$(date -u +%s)" > "$base/desktop-limine.conf"
 mcopy -o -i "$base/desktop-efi.img" "$base/desktop-limine.conf" \
     "::/boot/limine/limine.conf"
+if [ "$virgl_mode" = 1 ]; then
+    # Same REAL Alpine/OpenRC/Weston/Thunar; only compositor renderer and
+    # QEMU GPU switch to VirGL. Host XWD is required (QMP lacks GL Surface).
+    NAS_NATIVE_VIRGL_DESKTOP=1 LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
+      xvfb-run -a -s "-screen 0 1280x800x24 +extension GLX" \
+      python3 tests/native-boot.py "$arch" "$base/desktop-efi.img" \
+      "$base/desktop-virgl-serial.log" desktop "$disk"
+    e2fsck -fn "$disk"
+    echo "PASS: $arch original Alpine OpenRC -> Weston VirGL GL -> Thunar, real SDL pixels and durable ext4"
+    exit 0
+fi
 python3 tests/native-boot.py "$arch" "$base/desktop-efi.img" \
     "$base/desktop-serial.log" desktop "$disk"
 e2fsck -fn "$disk"
