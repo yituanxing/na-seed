@@ -30,6 +30,8 @@ bool nas_task_kernel_stack_ok(const struct nas_task *task) {
         *(const uint64_t *)(const void *)task_kernel_stacks[slot] == NAS_KSTACK_SENTINEL;
 }
 static uint64_t next_pid = 2;
+static bool task_capacity_reported;
+
 void nas_task_set_commandline(struct nas_task *task,
                               const char *const *argv,unsigned argc) {
     if(!task)return;
@@ -74,6 +76,7 @@ void nas_task_boot_init(void) {
         task->kernel_stack_top = stack_top(n);
     }
     next_pid = 2;
+    task_capacity_reported = false;
     nas_mm_system_init();
     nas_resources_system_init();
     nas_fd_system_init();
@@ -187,7 +190,25 @@ struct nas_task *nas_task_fork_slot(void) {
         child->vfork_parent_pid = 0;
         child->vfork_shared_vm = false;
         child->pending_signals = 0; /* pending signals are NOT inherited by fork */
+        task_capacity_reported = false;
         return child;
+    }
+    /* This diagnostic distinguishes a genuinely full process registry from
+     * unrelated resource exhaustion during a VTE fork/clone. */
+    if (!task_capacity_reported) {
+        unsigned occupied=0,zombies=0;
+        for(unsigned i=0;i<NAS_TASK_LIMIT;i++) {
+            if(task_table[i].state!=NAS_TASK_FREE)occupied++;
+            if(task_table[i].state==NAS_TASK_ZOMBIE)zombies++;
+        }
+        nas_print("[TASK CAP] fork slots=");
+        nas_dec(NAS_TASK_LIMIT);
+        nas_print(" occupied=");
+        nas_dec(occupied);
+        nas_print(" zombies=");
+        nas_dec(zombies);
+        nas_print("\n");
+        task_capacity_reported=true;
     }
     return NULL;
 }
