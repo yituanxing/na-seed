@@ -1592,7 +1592,7 @@ static uint64_t sys_record_sendto(uint64_t fd,uint64_t user_data,
                                   uint64_t addr,uint64_t addr_len) {
     if(!record_fd(fd))return (uint64_t)-EBADF;
     if(flags&~(0x40ULL|0x4000ULL))return (uint64_t)-EOPNOTSUPP;
-    if(!length || length>UNIX_RECORD_MAX)return (uint64_t)-EMSGSIZE;
+    if(length>UNIX_RECORD_MAX)return (uint64_t)-EMSGSIZE;
     unsigned slot=TASK.fds->entries[fd].slot;
     if(!addr) {
         if(addr_len)return (uint64_t)-EINVAL;
@@ -1602,7 +1602,7 @@ static uint64_t sys_record_sendto(uint64_t fd,uint64_t user_data,
     int rc=unix_address(addr,addr_len,name);
     if(rc<0)return (uint64_t)(int64_t)rc;
     uint8_t packet[UNIX_RECORD_MAX];
-    if(!nas_user_read_bytes(user_data,packet,(size_t)length))
+    if(length && !nas_user_read_bytes(user_data,packet,(size_t)length))
         return (uint64_t)-EFAULT;
     if(rc>0)return (uint64_t)nas_unix_record_sendto(slot,NULL,
                         (const uint8_t *)name,(unsigned)rc,packet,(unsigned)length);
@@ -1656,12 +1656,13 @@ static uint64_t sys_record_sendmsg(uint64_t fd,uint64_t address,uint64_t flags) 
     struct nas_fs_io_vectors vectors={0};
     int rc=nas_fs_io_vectors_import_datagram(slot,msg.iov,msg.iovlen,true,&vectors);
     if(rc)return (uint64_t)(int64_t)rc;
-    if(!vectors.total || vectors.total>UNIX_RECORD_MAX) {
+    if(vectors.total>UNIX_RECORD_MAX) {
         nas_fs_io_vectors_release(&vectors);
         return (uint64_t)-EMSGSIZE;
     }
     uint8_t data[UNIX_RECORD_MAX];
-    bool copied=nas_fs_io_vectors_copyin(&vectors,data,vectors.total);
+    bool copied=!vectors.total ||
+        nas_fs_io_vectors_copyin(&vectors,data,vectors.total);
     unsigned count=(unsigned)vectors.total;
     nas_fs_io_vectors_release(&vectors);
     if(!copied)return (uint64_t)-EFAULT;
