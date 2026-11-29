@@ -193,7 +193,17 @@ static int getattr(const struct nas_fs_node *node,struct nas_fs_node *out) {
     if(dir_number(node)!=DEV_DIR_COUNT)return 0;
     if((node->mode&0170000U)==0060000U)return 0;
     struct devfs_link *ln=link_inode(node);
-    if(ln) {link_fill(ln,out);return 0;}
+    if(ln) {
+        /* getattr must refresh metadata only. Reinitializing the whole
+         * inode via link_fill() would clear the VFS-owned mount,
+         * mount_id and filesystem identity and trigger ESTALE on lstat. */
+        out->mode=0120777U;
+        out->size=strlen(ln->target);
+        out->uid=ln->uid;
+        out->gid=ln->gid;
+        out->nlink=ln->linked?1U:0U;
+        return 0;
+    }
     const struct nas_chrdev_node *device=node->inode;
     /* Preserve mount/incarnation, but read mutable metadata from owner. */
     out->mode=(uint32_t)device->info.mode;
