@@ -24,6 +24,11 @@ struct virtqueue {
  uint16_t pending_head;
  bool pending,poisoned;
 };
+/* U-Boot and Linux virtgpu each define an unrelated virtqueue_get_buf
+ * ABI. Keep the PINNED upstream U-Boot blk/net source unmodified; remap
+ * only its compatibility header and all of its users to a private symbol.
+ * The original Linux VirtGPU virtqueue_get_buf remains independent. */
+#define virtqueue_get_buf nas_uboot_virtqueue_get_buf
 int virtqueue_add(struct virtqueue *,struct virtio_sg **,unsigned,unsigned);
 void virtqueue_kick(struct virtqueue *);
 void *virtqueue_get_buf(struct virtqueue *,unsigned *);
