@@ -1693,6 +1693,41 @@ static uint64_t sys_record_recvmsg(uint64_t fd,uint64_t address,uint64_t flags) 
         return (uint64_t)-EFAULT;
     return (flags&0x20ULL)?actual:(uint64_t)got;
 }
+static uint64_t sys_record_recvfrom(uint64_t fd,uint64_t user_data,
+                                    uint64_t requested,uint64_t flags,
+                                    uint64_t user_name,uint64_t user_namelen) {
+    if(!record_fd(fd))return (uint64_t)-EBADF;
+    if(flags&~(0x2ULL|0x20ULL|0x40ULL))return (uint64_t)-EOPNOTSUPP;
+    if((user_name && !user_namelen) ||
+       (!user_name && user_namelen))return (uint64_t)-EFAULT;
+    uint32_t capacity=0;
+    if(user_namelen && !nas_user_read_bytes(user_namelen,
+                      (uint8_t *)&capacity,sizeof(capacity)))
+        return (uint64_t)-EFAULT;
+    unsigned amount=requested>UNIX_RECORD_MAX ?
+                    UNIX_RECORD_MAX:(unsigned)requested;
+    if((amount && !nas_user_prepare_write(user_data,amount)) ||
+       (user_namelen && !nas_user_prepare_write(user_namelen,4)) ||
+       (user_name && capacity && !nas_user_prepare_write(
+          user_name,capacity>112U?112U:capacity)))return (uint64_t)-EFAULT;
+    uint8_t data[UNIX_RECORD_MAX],source[112]={0};
+    unsigned name_length=0,original=0;
+    int64_t got=nas_unix_record_recvfrom(TASK.fds->entries[fd].slot,
+                       data,amount,(flags&0x2ULL)!=0,
+                       source,&name_length,&original,NULL);
+    if(got<0)return (uint64_t)got;
+    if(got && !nas_user_write_bytes(user_data,data,(unsigned)got))
+        return (uint64_t)-EFAULT;
+    if(user_name) {
+        uint32_t name_size=name_length?name_length+2U:0U;
+        uint32_t n=capacity<name_size?capacity:name_size;
+        if((n && !nas_user_write_bytes(user_name,source,n)) ||
+           !nas_user_write_bytes(user_namelen,
+                                 (const uint8_t *)&name_size,4))
+            return (uint64_t)-EFAULT;
+    }
+    return flags&0x20ULL?(uint64_t)original:(uint64_t)got;
+}
 static uint64_t sys_ipv4_sendmsg(uint64_t fd,uint64_t address,uint64_t flags) {
     if(lwip_fd(fd)) {
         unsigned slot=TASK.fds->entries[fd].slot;
@@ -2001,6 +2036,43 @@ struct nas_fs_result nas_fs_socket_syscall(enum nas_syscall_op op,
         case NAS_SC_accept:case NAS_SC_accept4:
         case NAS_SC_sendto:case NAS_SC_recvfrom:
         case NAS_SC_sendmsg:case NAS_SC_recvmsg:
+        case NAS_SC_shutdown:
+            SOCKET_RESULT((uint64_t)-EOPNOTSUPP);
+        default:break;
+        }
+    }
+    if(op!=NAS_SC_socket && record_fd(args[1])) {
+        switch(op) {
+        case NAS_SC_bind:
+            SOCKET_RESULT(sys_unix_bind(args[1],args[2],args[3]));
+        case NAS_SC_listen:
+            SOCKET_RESULT(sys_unix_listen(args[1],args[2]));
+        case NAS_SC_connect:
+            SOCKET_RESULT(sys_unix_connect(args[1],args[2],args[3]));
+        case NAS_SC_accept:
+            SOCKET_RESULT(sys_socket_accept_fd(args[1],args[2],args[3],0));
+        case NAS_SC_accept4:
+            SOCKET_RESULT(sys_socket_accept_fd(args[1],args[2],args[3],args[4]));
+        case NAS_SC_getsockname:
+            SOCKET_RESULT(sys_unix_name(args[1],args[2],args[3],false));
+        case NAS_SC_getpeername:
+            SOCKET_RESULT(sys_unix_name(args[1],args[2],args[3],true));
+        case NAS_SC_setsockopt:
+            SOCKET_RESULT(sys_unix_setsockopt(args[1],args[2],args[3],
+                                             args[4],args[5]));
+        case NAS_SC_getsockopt:
+            SOCKET_RESULT(sys_unix_getsockopt(args[1],args[2],args[3],
+                                             args[4],args[5]));
+        case NAS_SC_sendto:
+            SOCKET_RESULT(sys_record_sendto(args[1],args[2],args[3],
+                                             args[4],args[5],args[6]));
+        case NAS_SC_recvfrom:
+            SOCKET_RESULT(sys_record_recvfrom(args[1],args[2],args[3],
+                                               args[4],args[5],args[6]));
+        case NAS_SC_sendmsg:
+            SOCKET_RESULT(sys_record_sendmsg(args[1],args[2],args[3]));
+        case NAS_SC_recvmsg:
+            SOCKET_RESULT(sys_record_recvmsg(args[1],args[2],args[3]));
         case NAS_SC_shutdown:
             SOCKET_RESULT((uint64_t)-EOPNOTSUPP);
         default:break;
