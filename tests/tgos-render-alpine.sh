@@ -103,6 +103,10 @@ if [ "$desktop_apps_mode" = "1" ]; then
         update-desktop-database /usr/share/applications
         fc-cache --system-only
     '
+    test -f "$root/usr/share/applications/org.xfce.mousepad.desktop" || {
+        echo "FAIL: original Alpine MIME Mousepad handler missing" >&2
+        exit 1
+    }
     test -s "$root/usr/share/mime/mime.cache" || {
         echo "FAIL: 2D app replay missing original Alpine MIME database" >&2
         exit 1
@@ -190,8 +194,8 @@ if [ "$weston_mode" = "1" ]; then
                     qmp_editor_sent=1
                 fi
                 if [ "$qmp_editor_sent" = "1" ] && [ "$qmp_folder_sent" = "0" ] &&
-                   grep -Fq "TGOS_WESTON_2D_APPS_QMP_FOLDER_READY" "$work/serial.log"; then
-                    python3 tests/tgos-weston-qmp-input.py "$work/desktop-qmp.sock" folder \
+                   grep -Fq "TGOS_WESTON_2D_APPS_QMP_FILEOPS_READY" "$work/serial.log"; then
+                    python3 tests/tgos-weston-qmp-input.py "$work/desktop-qmp.sock" fileops \
                         >> "$work/qmp-input.log" 2>&1 || {
                         cat "$work/qmp-input.log" >&2
                         exit 1
@@ -358,7 +362,8 @@ PY
             "TGOS_WESTON_2D_APPS_REAL_DESKTOP_PASS" \
             "TGOS_WESTON_2D_APPS_ALL_ORIGINAL_APPS_STABLE_PASS" \
             "TGOS_WESTON_2D_APPS_QMP_EDITOR_SAVED_PASS" \
-            "TGOS_WESTON_2D_APPS_QMP_FOLDER_CREATED_PASS"; do
+            "TGOS_WESTON_2D_APPS_QMP_FILEOPS_PASS" \
+            "TGOS_WESTON_2D_APPS_ORIGINAL_THUNAR_MOUSEPAD_GUI_PASS"; do
             grep -Fq "$marker" "$work/serial.log" || {
                 echo "FAIL: original 2D application under 3D VirGL missing $marker" >&2
                 exit 1
