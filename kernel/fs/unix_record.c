@@ -290,7 +290,7 @@ static uint64_t record_write(unsigned slot,const uint8_t *buf,uint64_t length) {
     return (uint64_t)queue_send(slot,connected_peer(s),buf,(unsigned)length);
 }
 int64_t nas_unix_record_recvfrom(unsigned slot,uint8_t *data,unsigned cap,
-                                  bool peek,uint8_t source[110],
+                                  bool peek,uint8_t source[112],
                                   unsigned *source_len,unsigned *original_len,
                                   uint32_t credentials[3]) {
     struct record_socket *s=at(slot);
