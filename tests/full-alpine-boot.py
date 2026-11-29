@@ -80,6 +80,15 @@ with log.open("w") as output:
             "test -x /usr/bin/startxfce4 && apk info -e alpine-base openrc xfce4", "ROOTFS")
         # A failed system daemon must not conceal independent distro
         # capability results. The final verdict still fails closed.
+        # Real unmodified Alpine eudev must enumerate physical VirtIO input
+        # before Weston's input backend starts. Do not fake ID_INPUT or
+        # --continue-without-input to suppress missing device state.
+        udev_ok = run(
+            "rc-status -a; test -L /etc/runlevels/sysinit/udev && "
+            "test -L /etc/runlevels/sysinit/udev-trigger && "
+            "rc-service udev status && "
+            "udevadm info --query=property --name=/dev/input/event0 | grep -q ID_INPUT",
+            "UDEV_REAL_DEVICE", required=False)
         seatd_ok = run("rc-status -a; rc-service seatd status", "SEATD", required=False)
         system_dbus_ok = run("rc-service dbus status", "SYSTEM_DBUS", required=False)
         if not system_dbus_ok:
@@ -158,7 +167,7 @@ with log.open("w") as output:
 serial = log.read_text(errors="replace")
 assert "[M191 ROOT] original Alpine PID1 from mounted ext4: /sbin/init" in serial
 assert "[FAIL]" not in serial
-if not (seatd_ok and system_dbus_ok):
+if not (udev_ok and seatd_ok and system_dbus_ok):
     raise RuntimeError(f"{arch}/{phase}: original system services failed "
-                       f"seatd={seatd_ok} dbus={system_dbus_ok} (see guest diagnostics)")
+                       f"udev={udev_ok} seatd={seatd_ok} dbus={system_dbus_ok} (see guest diagnostics)")
 print(f"PASS: {arch}/{phase} full installed Alpine rootfs and clean shutdown", flush=True)
