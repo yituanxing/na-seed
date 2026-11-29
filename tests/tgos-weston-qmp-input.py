@@ -62,6 +62,33 @@ class QMP:
                     raise RuntimeError(str(reply["error"]))
                 return reply.get("return")
 
+    def relative(self, axis, value):
+        self.call("input-send-event", {"events": [{
+            "type": "rel", "data": {"axis": axis, "value": value},
+        }]})
+        time.sleep(0.09)
+
+    def focus_editor(self):
+        # Match the existing 2D hardware-input workflow: move the *real*
+        # VirtIO mouse to a known corner, then into Mousepad's text area.
+        # The accepted QEMU screenshot shows this area around guest (240,180).
+        for _ in range(24):
+            self.relative("x", -50)
+            self.relative("y", -50)
+        for axis, distance in (("x", 214), ("y", 155)):
+            while distance:
+                delta = min(35, distance)
+                self.relative(axis, delta)
+                distance -= delta
+        time.sleep(0.45)
+        for down in (True, False):
+            self.call("input-send-event", {"events": [{
+                "type": "btn", "data": {"button": "left", "down": down},
+            }]})
+            time.sleep(0.13)
+        time.sleep(0.55)
+        print("TGOS_WESTON_2D_APPS_HOST_QMP_MOUSE_FOCUS_SENT", flush=True)
+
     def key(self, name, down):
         self.call("input-send-event", {"events": [{
             "type": "key", "data": {
@@ -92,8 +119,9 @@ def main():
     socket_path, phase = sys.argv[1:]
     with QMP(socket_path) as qmp:
         if phase == "editor":
-            # Mousepad is the last newly mapped original GTK toplevel.
-            # A missing focus or wrong window must fail the guest file check.
+            # Focus the real GTK text area with QEMU VirtIO mouse hardware,
+            # then drive the keyboard. Mere top-level mapping is not focus.
+            qmp.focus_editor()
             qmp.chord("ctrl", "a")
             qmp.type_text("naseed gpu desktop works")
             qmp.chord("ctrl", "s")

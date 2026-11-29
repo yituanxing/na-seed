@@ -139,7 +139,7 @@ def run_replay(env, weston, app_window, require, show_file):
     expected_text = "naseed gpu desktop works"
     print("TGOS_WESTON_2D_APPS_QMP_EDITOR_READY", flush=True)
     editor_saved = False
-    for _ in range(180):
+    for _ in range(100):
         if note.read_text() == expected_text:
             editor_saved = True
             break
@@ -147,6 +147,9 @@ def run_replay(env, weston, app_window, require, show_file):
         require(applications[-1][1].poll() is None,
                 "Mousepad died before QMP keyboard save")
         time.sleep(0.5)
+    if not editor_saved:
+        print("TGOS_WESTON_2D_APPS_QMP_EDITOR_ACTUAL_FILE: "
+              + repr(note.read_text()[:180]), flush=True)
     require(editor_saved,
             "QMP keyboard did not modify and save the original Mousepad document")
     print("TGOS_WESTON_2D_APPS_QMP_EDITOR_SAVED_PASS", flush=True)
