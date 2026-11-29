@@ -237,15 +237,14 @@ def run_replay(env, weston, app_window, require, show_file):
             os.close(slave)
         os.close(master)
 
-    # Extend beyond the three original file applications. Use UNMODIFIED
-    # signed Alpine v3.23 GTK image viewer and VTE terminal packages.
-    # Ristretto opens the real decoded PNG created by the original GdkPixbuf
-    # acceptance, not a fake bitmap or a test-only Wayland app.
+    # Do not launch Ristretto before the interactive terminal: its genuine
+    # thumbnail-service warning is a modal GTK toplevel and can occlude VTE.
+    # The original Xfce CLI accepts '--execute' followed by the exact child
+    # argv; this differs from the prior '--command=/bin/sh' code path. Both
+    # variants must still create an unmodified Alpine /bin/sh via VTE/PTY.
     for title, argv, label in (
-        ("original Alpine Ristretto PNG image viewer",
-         ["ristretto", str(decoded_png)], "REAL_RISTRETTO_PNG"),
         ("original Alpine Xfce VTE interactive terminal",
-         ["xfce4-terminal", "--disable-server", "--command=/bin/sh"],
+         ["xfce4-terminal", "--disable-server", "--execute", "/bin/sh", "-i"],
          "REAL_XFCE4_TERMINAL"),
     ):
         require(shutil.which(argv[0]) is not None,
@@ -257,6 +256,26 @@ def run_replay(env, weston, app_window, require, show_file):
         require(proc.poll() is None and weston.poll() is None,
                 f"real Alpine {argv[0]} failed after drawing")
         print("TGOS_WESTON_MORE_APPS_" + label + "_PASS", flush=True)
+
+    # A drawn terminal window is not proof VTE actually launched a PTY
+    # child. First REQUIRE a real /bin/sh process, then physical QMP input.
+    shell_pids = []
+    deadline = time.monotonic() + 45
+    while time.monotonic() < deadline:
+        ps = subprocess.run(["pidof", "sh"], text=True,
+                            capture_output=True, timeout=8)
+        if ps.returncode == 0:
+            shell_pids = [int(pid) for pid in ps.stdout.split()
+                          if pid.isdigit()]
+            if shell_pids:
+                break
+        require(applications[-1][1].poll() is None and weston.poll() is None,
+                "Xfce VTE/Weston terminated before spawning real /bin/sh")
+        time.sleep(0.5)
+    require(shell_pids,
+            "Xfce VTE --execute did not spawn original Alpine /bin/sh PTY")
+    print("TGOS_WESTON_MORE_APPS_REAL_VTE_PTY_CHILD_READY pids=" +
+          repr(shell_pids), flush=True)
 
     # A terminal window alone is not enough. Inject the actual host QMP
     # VirtIO keyboard into the upstream VTE + PTY + /bin/sh; only the
@@ -283,6 +302,18 @@ def run_replay(env, weston, app_window, require, show_file):
     require(note.read_text().strip() == expected,
             "physical terminal input corrupted the previously saved GTK note")
     print("TGOS_WESTON_MORE_APPS_REAL_XFCE4_VTE_SHELL_INPUT_PASS", flush=True)
+
+    # Finally prove five ORIGINAL Alpine GTK desktop apps coexist on the
+    # same live GPU. Ristretto's real modal thumbnail warning is deliberately
+    # left intact, never patched or bypassed to make terminal typing pass.
+    label = "REAL_RISTRETTO_PNG"
+    proc = app_window(
+        "original Alpine Ristretto PNG image viewer",
+        ["ristretto", str(decoded_png)], label,
+        required_pixels=500, wait_seconds=75.0)
+    applications.append(("original Alpine Ristretto PNG image viewer", proc,
+                         Path("/run/tgos-" + label + ".log")))
+    print("TGOS_WESTON_MORE_APPS_REAL_RISTRETTO_PNG_PASS", flush=True)
 
     time.sleep(4)
     for title, proc, logfile in applications:

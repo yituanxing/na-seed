@@ -1,7 +1,7 @@
 name: NaSeed full original 2D applications replay on Weston VirGL 3D
 on:
   push:
-    branches: [experiment/tgoskits-weston-gl-20261129, experiment/virgl-gtk-physical-input-20261129, experiment/virgl-reuse-proven-2d-gui-20261129, experiment/virgl-alpine-more-apps-20261129]
+    branches: [experiment/tgoskits-weston-gl-20261129, experiment/virgl-gtk-physical-input-20261129, experiment/virgl-reuse-proven-2d-gui-20261129, experiment/virgl-alpine-more-apps-20261129, experiment/virgl-vte-execute-20261129]
     paths:
       - "tests/tgos-weston-2d-apps.py"
       - "tests/tgos-weston-qmp-input.py"
