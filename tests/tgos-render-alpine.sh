@@ -296,6 +296,10 @@ assert changed>=300, f"QEMU SDL did not alter host X11 output: {changed}"
 print(f"TGOS_WESTON_HOST_QEMU_SCREENSHOT_PASS width=1280 height=800 "
       f"sampled_colors={len(colors)} changed_host_pixels={changed}")
 PY
+    # All profiles must first prove real Weston GL, actual VirGL renderer,
+    # Wayland client, real input and KMS changes. The large GTK 2D replay
+    # extends this already-proven baseline without relaunching the native
+    # EGL/terminal/editor windows that can occlude the new GTK windows.
     for marker in \
         "TGOS_WESTON_SAME_GPU_NODES_READY" \
         "TGOS_WESTON_WAYLAND_SOCKET_PASS" \
@@ -305,26 +309,36 @@ PY
         "TGOS_WESTON_REAL_CLIENT_PASS" \
         "TGOS_WESTON_KMS_STAGING_PIXELS_PASS" \
         "TGOS_WESTON_GL_DESKTOP_BRINGUP_PASS" \
-        "TGOS_WESTON_NATIVE_EGL_APP_PASS" \
-        "TGOS_WESTON_REAL_TERMINAL_PASS" \
-        "TGOS_WESTON_REAL_WAYLAND_EDITOR_PASS" \
         "TGOS_WESTON_REAL_DESKTOP_APPLICATIONS_PASS" \
         "TGOS_WESTON_REAL_DESKTOP_STABLE_PASS" \
         "[PASS] cmdline userspace exit 0"; do
         grep -Fq "$marker" "$work/serial.log" || {
-            echo "FAIL: real Weston GL acceptance missing $marker" >&2
+            echo "FAIL: true Weston GL compositor acceptance missing $marker" >&2
             exit 1
         }
     done
     if [ "$desktop_apps_mode" = "1" ]; then
         for marker in \
+            "TGOS_WESTON_2D_APPS_REAL_GDK_PIXBUF_PNG_PASS" \
+            "TGOS_WESTON_2D_APPS_DBUS_SESSION_PASS" \
             "TGOS_WESTON_2D_APPS_GTK_THUNAR_PASS" \
             "TGOS_WESTON_2D_APPS_GTK_PCMANFM_PASS" \
             "TGOS_WESTON_2D_APPS_GTK_MOUSEPAD_PASS" \
-            "TGOS_WESTON_2D_APPS_DBUS_SESSION_PASS" \
-            "TGOS_WESTON_2D_APPS_REAL_DESKTOP_PASS"; do
+            "TGOS_WESTON_2D_APPS_REAL_DESKTOP_PASS" \
+            "TGOS_WESTON_2D_APPS_ALL_ORIGINAL_APPS_STABLE_PASS"; do
             grep -Fq "$marker" "$work/serial.log" || {
-                echo "FAIL: 2D original app not accepted through VirGL: $marker" >&2
+                echo "FAIL: original 2D application under 3D VirGL missing $marker" >&2
+                exit 1
+            }
+        done
+    else
+        # Unchanged strict original Weston/EGL/terminal/editor acceptance.
+        for marker in \
+            "TGOS_WESTON_NATIVE_EGL_APP_PASS" \
+            "TGOS_WESTON_REAL_TERMINAL_PASS" \
+            "TGOS_WESTON_REAL_WAYLAND_EDITOR_PASS"; do
+            grep -Fq "$marker" "$work/serial.log" || {
+                echo "FAIL: original Weston application baseline missing $marker" >&2
                 exit 1
             }
         done
