@@ -25,4 +25,9 @@ int64_t nas_netlink_kobject_sendto(unsigned slot,const uint8_t *bytes,
 int64_t nas_netlink_kobject_recvmsg(unsigned slot,uint8_t *destination,
     unsigned capacity,unsigned flags,uint8_t source[12],
     uint32_t *source_length,uint32_t *msg_flags);
+/* Linux sysfs-triggered KOBJ_ADD/KOBJ_CHANGE/KOBJ_REMOVE on a genuine
+ * currently registered input device. No synthetic boot device can enter
+ * this publisher: the live input core identity is checked by the owner. */
+int nas_netlink_kobject_emit_input(unsigned index,bool event_node,
+                                  const char *action);
 #endif
