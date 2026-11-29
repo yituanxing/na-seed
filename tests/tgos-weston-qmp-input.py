@@ -221,9 +221,37 @@ def main():
             # The documents directory has exactly one file, note.txt.
             # Original 2D Xorg acceptance similarly selects the sole file
             # with an ordinary Home/Enter keyboard sequence.
+            # On genuine ext4, the original Thunar/MIME/Mousepad startup
+            # takes real disk IO and can outlast the former fixed 2s delay.
+            # Sending Ctrl+A into a still-mapping window lost all GUI edits.
+            # Wait for a visible *different* and *stable* original editor
+            # before injecting physical QMP keyboard input.
+            folder_frame = host_region_pixels(290, 770, 215, 460)
             qmp.chord("home")
             qmp.chord("ret")
-            time.sleep(2.0)
+            stable = 0
+            last = None
+            ready = False
+            for attempt in range(90):
+                time.sleep(0.5)
+                current = host_region_pixels(290, 770, 215, 460)
+                changed = changed_pixels(folder_frame, current)
+                drift = changed_pixels(last, current) if last else 999999
+                if changed > 10000 and drift < 2000:
+                    stable += 1
+                    if stable >= 3:
+                        ready = True
+                        break
+                else:
+                    stable = 0
+                last = current
+            if not ready:
+                raise RuntimeError(
+                    "original Thunar MIME handler did not map a stable "
+                    "Mousepad GUI before QMP editing")
+            print("TGOS_WESTON_2D_GUI_NOTE_EDITOR_VISIBLE_STABLE_PASS "
+                  f"frames={attempt+1} delta={changed} drift={drift}",
+                  flush=True)
             print("TGOS_WESTON_2D_GUI_NOTE_GUI_OPEN_SENT", flush=True)
             if phase == "reopen":
                 # The second boot only OPENS the persisted document through
