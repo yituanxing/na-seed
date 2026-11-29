@@ -382,6 +382,7 @@ static void record_release(unsigned slot) {
 }
 static const struct nas_file_ops ops={
     .read_plan=record_read_plan,.read=record_read,
+    .read_finalize_zero=true, /* read(fd, n>0) consumes one empty datagram. */
     .write_plan=record_write_plan,.write=record_write,
     .write_empty_record=true,
     .atomic_write_limit=RECORD_BYTES,
