@@ -30,6 +30,7 @@ sudo rm -rf "$root"
 mkdir -p "$root"
 sudo tar --numeric-owner -xf "$work/installed-root.tar" -C "$root"
 sudo rm -f "$root/root/install-profile.sh"
+printf 'naseed-alpine\n' | sudo tee "$root/etc/hostname" >/dev/null
 sudo cat "$root/root/installed-package-manifest.txt" > "$work/packages.txt"
 sudo cat "$root/etc/apk/world" > "$work/apk-world.txt"
 test "$(wc -l < "$work/packages.txt")" -gt 100
