@@ -47,4 +47,25 @@ with tempfile.TemporaryDirectory(prefix="naseed-unix-",dir="/tmp") as directory:
     finally:
         sender.close()
         receiver.close()
+# Original eudevd uses internal Unix IPC socketpair(), not just bound
+# listener sockets. Verify the same kernel ABI with real Python sockets.
+for kind in (socket.SOCK_STREAM,socket.SOCK_DGRAM,socket.SOCK_SEQPACKET):
+    left,right=socket.socketpair(socket.AF_UNIX,kind)
+    try:
+        assert left.getsockopt(socket.SOL_SOCKET,socket.SO_TYPE)==kind
+        left.sendall(b"one")
+        left.sendall(b"two")
+        if kind==socket.SOCK_STREAM:
+            received=b""
+            while len(received)<6:
+                chunk=right.recv(6-len(received))
+                assert chunk, "stream socketpair premature EOF"
+                received+=chunk
+            assert received==b"onetwo"
+        else:
+            assert right.recv(64)==b"one", "socketpair record one"
+            assert right.recv(64)==b"two", "socketpair record two"
+    finally:
+        left.close()
+        right.close()
 print("NASEED_REAL_AF_UNIX_STREAM_SEQPACKET_DGRAM_PASS",flush=True)
