@@ -41,9 +41,20 @@ else
 fi
 out="$work/kernel"
 root="$work/rootfs"
-version=3.23.7
+# Run the real Weston/GTK desktop on Alpine 3.22's normal PNG-capable
+# GdkPixbuf 2.42.12 and Weston 14, rather than Alpine 3.23's GdkPixbuf 2.44
+# that delegates PNG decoding to sandboxed Glycin processes. This keeps
+# the GPU/Mesa/KMS kernel acceptance independent of new sandbox/namespace
+# kernel features. All other GPU profiles retain their pinned Alpine 3.23.
+if [ "$weston_mode" = "1" ]; then
+    alpine_branch=3.22
+    version=3.22.2
+else
+    alpine_branch=3.23
+    version=3.23.7
+fi
 archive="alpine-minirootfs-$version-x86_64.tar.gz"
-url="https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/x86_64/$archive"
+url="https://dl-cdn.alpinelinux.org/alpine/v$alpine_branch/releases/x86_64/$archive"
 mkdir -p "$work"
 make ARCH=x86_64 OUT="$out" NAS_ENABLE_VIRTIO_GPU=1 \
     NAS_ENABLE_VIRTIO_INPUT="$weston_mode" \
@@ -57,11 +68,14 @@ sudo mkdir -p "$root"
 sudo tar --numeric-owner -xzf "$work/$archive" -C "$root"
 # Genuine signed Alpine Python and libdrm. The test file is only a workload;
 # these shared libraries and the libc are not modified.
-docker run --rm -v "$root:/target" -e "MESA_EXTRA_PACKAGES=$extra_packages" alpine:3.23 sh -ec '
+docker run --rm -v "$root:/target" \
+    -e "MESA_EXTRA_PACKAGES=$extra_packages" \
+    -e "ALPINE_PACKAGE_BRANCH=$alpine_branch" \
+    "alpine:$alpine_branch" sh -ec '
     cp -a /target/etc/apk/keys/. /etc/apk/keys/
     apk --arch x86_64 --root /target --keys-dir /etc/apk/keys --initdb --no-scripts \
-      -X https://dl-cdn.alpinelinux.org/alpine/v3.23/main \
-      -X https://dl-cdn.alpinelinux.org/alpine/v3.23/community \
+      -X "https://dl-cdn.alpinelinux.org/alpine/v$ALPINE_PACKAGE_BRANCH/main" \
+      -X "https://dl-cdn.alpinelinux.org/alpine/v$ALPINE_PACKAGE_BRANCH/community" \
       add python3 libdrm $MESA_EXTRA_PACKAGES
 '
 # APK --no-scripts intentionally skips post-install triggers. GTK's genuine
@@ -74,6 +88,12 @@ if [ "$weston_mode" = "1" ]; then
     pixbuf_cache="$root/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"
     test -s "$pixbuf_cache" || {
         echo "FAIL: original Alpine GDK-Pixbuf loader cache was not generated" >&2
+        exit 1
+    }
+    # Require a real PNG decoder. A nonempty loaders.cache could contain
+    # only BMP/WebP/XPM entries while GTK's embedded PNG icons still crash.
+    grep -Fq '"png"' "$pixbuf_cache" || {
+        echo "FAIL: original Alpine GDK-Pixbuf PNG loader missing" >&2
         exit 1
     }
     test -s "$root/usr/share/glib-2.0/schemas/gschemas.compiled" || {
