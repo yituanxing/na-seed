@@ -1,9 +1,10 @@
 name: Native VirGL physical GUI and independent cold reboot
 on:
-  push:
-    branches: [experiment/virgl-native-cold-reboot-20261129]
+  pull_request:
+    branches: [experiment/virgl-3isa-fiveapps-20261129]
     paths:
       - "tests/native-boot.py"
+      - "tests/tgos-weston-qmp-input.py"
       - "kernel/fd.h"
       - "kernel/fd.c"
       - "kernel/fs/procfs.c"
@@ -52,7 +53,7 @@ jobs:
           sh -n tests/native-desktop.sh
           sh -n tests/native-root.sh
           sh -n tests/native-openrc.sh
-          python3 -m py_compile tests/native-boot.py
+          python3 -m py_compile tests/native-boot.py tests/tgos-weston-qmp-input.py
       - name: Boot standard native kernel and verify original Alpine binaries
         run: |
           make ARCH=${{ matrix.arch }} kernel
