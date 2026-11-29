@@ -50,6 +50,10 @@ struct nas_file_ops {
     uint64_t (*peek)(unsigned slot,uint8_t *kernel_dst,uint64_t count,
                      uint64_t offset);
     uint64_t (*write)(unsigned slot,const uint8_t *kernel_src,uint64_t count);
+    /* Linux permits write(fd, buf, 0) to SEND one empty AF_UNIX
+     * SOCK_DGRAM/SEQPACKET record, including worker completion messages.
+     * Ordinary files and byte-stream pipes retain no-op zero-write. */
+    bool write_empty_record;
     /* Optional explicit-offset I/O for seekable character devices.  Like
      * VFS read_at/write_at, these callbacks neither consult nor mutate the
      * shared open-file position (including across dup/fork).  User pointers

@@ -7,6 +7,7 @@
 #include "file_ops.h"
 #include "../errno.h"
 #include "../fd.h"
+#include "../task.h"
 #include "../drivers/input/core.h"
 
 #define KOBJECT_PROTOCOL 15U
@@ -17,20 +18,24 @@
 #define KOBJECT_SNDBUF_MAX 262144U
 #define KOBJECT_RCVBUF_MIN 4096U
 #define KOBJECT_QUEUE_LIMIT 8U
-#define KOBJECT_EVENT_BYTES 384U
+#define KOBJECT_EVENT_BYTES 2048U
+#define KOBJECT_KERNEL_EVENT_BYTES 384U
 #define POLL_IN 1U
 #define KOBJECT_RCVBUF_MAX 262144U
 #define POLL_OUT 4U
 #define POLL_ERR 8U
 
 struct kobject_record {
-    uint16_t length;
+    uint16_t length,group;
+    uint32_t port_id,pid,uid,gid;
     uint8_t data[KOBJECT_EVENT_BYTES];
 };
 struct kobject_socket {
     struct nas_nl_endpoint ep;
     uint32_t groups;
     bool passcred,overrun;
+    unsigned queued_bytes;
+    uint32_t last_sender[3],last_group;
     struct kobject_record queue[KOBJECT_QUEUE_LIMIT];
 };
 static const struct nas_file_ops ops;
@@ -114,6 +119,29 @@ int nas_netlink_kobject_get_passcred(unsigned slot,bool *value) {
     return 0;
 }
 
+/* Ordinary libudev multicast uses group=2 and actual caller identity,
+ * never Linux's trusted kernel group=1. Both groups share one bounded FIFO
+ * per subscribed socket; no application may inject a kernel-origin event. */
+static bool queue_event(struct kobject_socket *s,const uint8_t *bytes,
+                        unsigned length,unsigned group,uint32_t port_id,
+                        uint32_t pid,uint32_t uid,uint32_t gid) {
+    if(!s || length>KOBJECT_EVENT_BYTES ||
+       s->ep.count>=KOBJECT_QUEUE_LIMIT ||
+       (uint64_t)s->queued_bytes+length>s->ep.receive_quota) {
+        if(s)s->overrun=true;
+        return false;
+    }
+    struct kobject_record *m=&s->queue[
+        (s->ep.head+s->ep.count)%KOBJECT_QUEUE_LIMIT];
+    m->length=(uint16_t)length;
+    m->group=(uint16_t)group;
+    m->port_id=port_id;
+    m->pid=pid;m->uid=uid;m->gid=gid;
+    memcpy(m->data,bytes,length);
+    s->queued_bytes+=length;
+    s->ep.count++;
+    return true;
+}
 /* A sysfs "uevent" write can re-announce only a device that is still
  * registered with the real input core. This is the same operation invoked
  * by stock udevadm trigger. Merely opening a monitor emits nothing.
@@ -126,7 +154,7 @@ int nas_netlink_kobject_get_passcred(unsigned slot,bool *value) {
     defined(NAS_ENABLE_H13_QEMU_USB_MOUSE_USERLAND) || \
     defined(NAS_ENABLE_H14_QEMU_DUAL_HID_USERLAND)
 struct event_builder {
-    uint8_t data[KOBJECT_EVENT_BYTES];
+    uint8_t data[KOBJECT_KERNEL_EVENT_BYTES];
     unsigned length;
     bool error;
 };
@@ -190,15 +218,8 @@ int nas_netlink_kobject_emit_input(unsigned index,bool event_node,
     for(unsigned slot=0;slot<NAS_OPEN_FILE_LIMIT;slot++) {
         struct kobject_socket *s=live(slot);
         if(!s || !(s->groups&KOBJECT_KERNEL_GROUP))continue;
-        if(!nas_nl_room(&s->ep,1U,KOBJECT_QUEUE_LIMIT,KOBJECT_EVENT_BYTES)) {
-            s->overrun=true;
-            continue;
-        }
-        struct kobject_record *record=&s->queue[
-            (s->ep.head+s->ep.count)%KOBJECT_QUEUE_LIMIT];
-        memcpy(record->data,b.data,b.length);
-        record->length=(uint16_t)b.length;
-        s->ep.count++;
+        (void)queue_event(s,b.data,b.length,KOBJECT_KERNEL_GROUP,
+                          0,0,0,0);
     }
     return 0;
 }
@@ -211,18 +232,89 @@ int nas_netlink_kobject_emit_input(unsigned index,bool event_node,
 #endif
 int64_t nas_netlink_kobject_sendto(unsigned slot,const uint8_t *bytes,
     unsigned length,const uint8_t *destination,unsigned destination_length) {
-    (void)bytes;(void)length;(void)destination;(void)destination_length;
-    return live(slot)?-EOPNOTSUPP:-EBADF;
+    struct kobject_socket *sending=live(slot);
+    if(!sending)return -EBADF;
+    if(!bytes || !length)return -EINVAL;
+    if(length>KOBJECT_EVENT_BYTES)return -EMSGSIZE;
+    uint32_t target_pid=0,groups=0;
+    int rc=nas_nl_parse_address(destination,destination_length,
+                                &target_pid,&groups);
+    if(rc)return rc;
+    /* Real eudev 3.2.14 dispatches queued device events by unicast
+     * from the manager's bound NETLINK_KOBJECT port to its bound worker
+     * monitor port (nl_groups=0), then multicasts processed events to
+     * libudev listeners (nl_pid=0,nl_groups=2). No user may inject the
+     * kernel-origin group=1. Compare the immutable bound File port,
+     * NOT the caller's tgid, when routing to a worker. */
+    const bool unicast=target_pid!=0U && groups==0U;
+    const bool multicast=target_pid==0U && groups==KOBJECT_UDEV_GROUP;
+    if(!unicast && !multicast)return -EOPNOTSUPP;
+    if(!nas_current_task || nas_current_task->credentials.euid!=0U)
+        return -EPERM;
+    /* Linux autobinds an unbound AF_NETLINK sender; a second socket in
+     * the same process gets a unique port distinct from its Task PID.
+     * The sender's sockaddr_nl port and SCM_CREDENTIALS PID are separate
+     * authenticated identities and MUST NOT be conflated. */
+    if(!sending->ep.bound) {
+        rc=nas_nl_bind_port(&sending->ep.bound,&sending->ep.port_id,
+                            sending->ep.owner_pid,0,&next_port,
+                            KOBJECT_PROTOCOL,port_used);
+        if(rc)return rc;
+    }
+    const uint32_t source_port=sending->ep.port_id;
+    const uint32_t task_pid=(uint32_t)nas_current_task->tgid;
+    const uint32_t uid=nas_current_task->credentials.euid;
+    const uint32_t gid=nas_current_task->credentials.egid;
+    if(unicast) {
+        for(unsigned i=0;i<NAS_OPEN_FILE_LIMIT;i++) {
+            struct kobject_socket *dst=live(i);
+            if(!dst || !dst->ep.bound ||
+               dst->ep.port_id!=target_pid)continue;
+            return queue_event(dst,bytes,length,0U,source_port,
+                               task_pid,uid,gid) ? (int64_t)length:-EAGAIN;
+        }
+        return -ECONNREFUSED;
+    }
+    for(unsigned i=0;i<NAS_OPEN_FILE_LIMIT;i++) {
+        struct kobject_socket *dst=live(i);
+        if(dst && (dst->groups&KOBJECT_UDEV_GROUP))
+            (void)queue_event(dst,bytes,length,KOBJECT_UDEV_GROUP,
+                              source_port,task_pid,uid,gid);
+    }
+    return (int64_t)length;
 }
 int64_t nas_netlink_kobject_recvmsg(unsigned slot,uint8_t *destination,
     unsigned capacity,unsigned flags,uint8_t source[12],
     uint32_t *source_length,uint32_t *msg_flags) {
     struct kobject_socket *s=live(slot);
     if(!s)return -EBADF;
-    struct kobject_record *record=&s->queue[s->ep.head];
-    return nas_nl_receive_checked(&s->ep,KOBJECT_QUEUE_LIMIT,
-          destination,capacity,record->data,record->length,flags,
-          source,KOBJECT_KERNEL_GROUP,source_length,msg_flags,&s->overrun);
+    const struct kobject_record *record=&s->queue[s->ep.head];
+    const unsigned payload_len=record->length;
+    const uint32_t group=record->group,source_port=record->port_id;
+    const uint32_t pid=record->pid,uid=record->uid,gid=record->gid;
+    int64_t got=nas_nl_receive_checked(&s->ep,KOBJECT_QUEUE_LIMIT,
+          destination,capacity,record->data,payload_len,flags,
+          source,group,source_length,msg_flags,&s->overrun);
+    if(got>=0) {
+        if(source)nas_nl_wr32(source+4,source_port);
+        s->last_sender[0]=pid;
+        s->last_sender[1]=uid;
+        s->last_sender[2]=gid;
+        s->last_group=group;
+        if(!(flags&2U))s->queued_bytes-=payload_len;
+    }
+    return got;
+}
+/* Called immediately after an actual Netlink recvmsg, on NaSeed's
+ * currently single-CPU Task/FD ownership path. No caller chooses creds. */
+int nas_netlink_kobject_last_sender(unsigned slot,uint32_t sender[3],
+                                   uint32_t *group) {
+    struct kobject_socket *s=live(slot);
+    if(!s)return -EBADF;
+    if(!sender || !group)return -EINVAL;
+    memcpy(sender,s->last_sender,sizeof(s->last_sender));
+    *group=s->last_group;
+    return 0;
 }
 static uint64_t read_plan(unsigned slot,uint64_t requested) {
     struct kobject_socket *s=live(slot);
@@ -238,7 +330,8 @@ static uint64_t read_bytes(unsigned slot,uint8_t *dst,uint64_t count) {
 static uint16_t poll_description(unsigned slot,uint16_t events) {
     struct kobject_socket *s=live(slot);
     return s?nas_nl_poll(&s->ep,events,
-             nas_nl_room(&s->ep,1U,KOBJECT_QUEUE_LIMIT,KOBJECT_EVENT_BYTES),
+             s->ep.count<KOBJECT_QUEUE_LIMIT &&
+             s->queued_bytes<s->ep.receive_quota,
              s->overrun):POLL_ERR;
 }
 static void release(unsigned slot) {

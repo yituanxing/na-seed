@@ -1188,7 +1188,25 @@ static uint64_t netlink_rx_execute(const struct nas_netlink_rx_snapshot *p) {
             uint32_t origin_pid=UINT32_MAX,origin_group=0;
             memcpy(&origin_pid,source+4,4);
             memcpy(&origin_group,source+8,4);
-            if(subscribed && !origin_pid && origin_group==1U) {
+            uint32_t real_sender[3]={0},record_group=0;
+            cred_rc=nas_netlink_kobject_last_sender(p->slot,
+                                                     real_sender,&record_group);
+            if(cred_rc)return (uint64_t)(int64_t)cred_rc;
+            /* Group 1: a kernel event, authenticated pid=0 uid=0 gid=0.
+             * Group 2: genuine root udev sender from the kernel-owned
+             * record's captured process credentials. These classes
+             * never borrow credentials from untrusted message contents. */
+            bool origin_valid=(record_group==1U && !origin_pid &&
+                               !real_sender[0] && !real_sender[1] &&
+                               !real_sender[2]) ||
+                              ((record_group==0U || record_group==2U) &&
+                               origin_pid!=0U && real_sender[0]!=0U &&
+                               real_sender[1]==0U);
+            /* For userspace netlink, origin_pid is a bound socket PORT,
+             * not the thread group ID. eudevd's worker checks the exact
+             * trusted manager port, while SCM_CREDENTIALS contains the
+             * separately captured actual sender Task PID/UID/GID. */
+            if(subscribed && origin_valid && origin_group==record_group) {
                 if(p->msg.control && p->msg.controllen>=32U) {
                     uint8_t cmsg[32]={0};
                     const uint64_t cmsg_len=28ULL;
@@ -1196,7 +1214,7 @@ static uint64_t netlink_rx_execute(const struct nas_netlink_rx_snapshot *p) {
                     memcpy(cmsg,&cmsg_len,8);
                     memcpy(cmsg+8,&level,4);
                     memcpy(cmsg+12,&kind,4);
-                    /* Last twelve bytes are the actual kernel identity. */
+                    memcpy(cmsg+16,real_sender,sizeof(real_sender));
                     if(!nas_user_write_bytes(p->msg.control,cmsg,sizeof(cmsg)))
                         return (uint64_t)-EFAULT;
                     msg.controllen=sizeof(cmsg);
@@ -1574,7 +1592,7 @@ static uint64_t sys_record_sendto(uint64_t fd,uint64_t user_data,
                                   uint64_t addr,uint64_t addr_len) {
     if(!record_fd(fd))return (uint64_t)-EBADF;
     if(flags&~(0x40ULL|0x4000ULL))return (uint64_t)-EOPNOTSUPP;
-    if(!length || length>UNIX_RECORD_MAX)return (uint64_t)-EMSGSIZE;
+    if(length>UNIX_RECORD_MAX)return (uint64_t)-EMSGSIZE;
     unsigned slot=TASK.fds->entries[fd].slot;
     if(!addr) {
         if(addr_len)return (uint64_t)-EINVAL;
@@ -1584,7 +1602,7 @@ static uint64_t sys_record_sendto(uint64_t fd,uint64_t user_data,
     int rc=unix_address(addr,addr_len,name);
     if(rc<0)return (uint64_t)(int64_t)rc;
     uint8_t packet[UNIX_RECORD_MAX];
-    if(!nas_user_read_bytes(user_data,packet,(size_t)length))
+    if(length && !nas_user_read_bytes(user_data,packet,(size_t)length))
         return (uint64_t)-EFAULT;
     if(rc>0)return (uint64_t)nas_unix_record_sendto(slot,NULL,
                         (const uint8_t *)name,(unsigned)rc,packet,(unsigned)length);
@@ -1638,12 +1656,13 @@ static uint64_t sys_record_sendmsg(uint64_t fd,uint64_t address,uint64_t flags) 
     struct nas_fs_io_vectors vectors={0};
     int rc=nas_fs_io_vectors_import_datagram(slot,msg.iov,msg.iovlen,true,&vectors);
     if(rc)return (uint64_t)(int64_t)rc;
-    if(!vectors.total || vectors.total>UNIX_RECORD_MAX) {
+    if(vectors.total>UNIX_RECORD_MAX) {
         nas_fs_io_vectors_release(&vectors);
         return (uint64_t)-EMSGSIZE;
     }
     uint8_t data[UNIX_RECORD_MAX];
-    bool copied=nas_fs_io_vectors_copyin(&vectors,data,vectors.total);
+    bool copied=!vectors.total ||
+        nas_fs_io_vectors_copyin(&vectors,data,vectors.total);
     unsigned count=(unsigned)vectors.total;
     nas_fs_io_vectors_release(&vectors);
     if(!copied)return (uint64_t)-EFAULT;
