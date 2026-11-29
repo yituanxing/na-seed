@@ -72,6 +72,7 @@ bool nas_proc_lookup(const char *path,struct nas_proc_node *out) {
     if(!strcmp(path,"/proc/loadavg")) {out->kind=NAS_PROC_LOADAVG;return true;}
     if(!strcmp(path,"/proc/vmstat")) {out->kind=NAS_PROC_VMSTAT;return true;}
     if(!strcmp(path,"/proc/mounts")) {out->kind=NAS_PROC_MOUNTS;return true;}
+    if(!strcmp(path,"/proc/filesystems")) {out->kind=NAS_PROC_FILESYSTEMS;return true;}
     if(!strcmp(path,"/proc/locks")) {out->kind=NAS_PROC_LOCKS;return true;}
     if(!strcmp(path,"/proc/slabinfo")) {out->kind=NAS_PROC_SLABINFO;return true;}
     if(!strcmp(path,"/proc/sysvipc")) {out->kind=NAS_PROC_SYSVIPC_DIR;return true;}
@@ -168,6 +169,7 @@ bool nas_proc_node_from_ino(uint64_t ino,struct nas_proc_node *out) {
         case NAS_PROC_ROOT:case NAS_PROC_MEMINFO:case NAS_PROC_UPTIME:
         case NAS_PROC_VERSION:case NAS_PROC_CPUINFO:case NAS_PROC_STAT:
         case NAS_PROC_LOADAVG:case NAS_PROC_VMSTAT:case NAS_PROC_MOUNTS:
+        case NAS_PROC_FILESYSTEMS:
         case NAS_PROC_SYS_DIR:case NAS_PROC_SYS_KERNEL_DIR:
         case NAS_PROC_SYS_HOSTNAME:case NAS_PROC_LOCKS:case NAS_PROC_SLABINFO:
         case NAS_PROC_SYSVIPC_DIR:case NAS_PROC_SYSVIPC_SHM:
@@ -326,7 +328,7 @@ uint64_t nas_proc_ino(struct nas_proc_node node) {
 bool nas_proc_child(struct nas_proc_node directory,unsigned index,
                     char name[32],struct nas_proc_node *node) {
     static const char *const root[]={"self","meminfo","uptime","version","cpuinfo","stat","loadavg","vmstat",
-                                    "mounts","sys","locks","slabinfo","sysvipc","net"};
+                                    "mounts","filesystems","sys","locks","slabinfo","sysvipc","net"};
     static const char *const process[]={"stat","status","comm","cmdline","statm","task","fd","fdinfo","maps","mounts","cwd"};
     if(!name || !node)return false;
     if(directory.kind==NAS_PROC_ROOT) {
@@ -874,6 +876,15 @@ int64_t nas_proc_read(struct nas_proc_node node,uint64_t offset,
 #endif
         break;
     }
+    case NAS_PROC_FILESYSTEMS:
+        /* Filesystem types are real registered providers. Only advertise
+         * ext4 in kernel builds that link its external-root implementation. */
+        word(&w,"nodev\tproc\nnodev\tsysfs\nnodev\ttmpfs\n");
+        word(&w,"nodev\tdevfs\nnodev\tdevtmpfs\n");
+#ifdef NAS_ENABLE_LWEXT4
+        word(&w,"\text4\n");
+#endif
+        break;
     case NAS_PROC_MEMINFO:
         word(&w,"MemTotal:       ");decimal(&w,nas_managed_frames()*4U);word(&w," kB\n");
         word(&w,"MemFree:        ");decimal(&w,nas_free_frames()*4U);word(&w," kB\n");
