@@ -7,6 +7,7 @@
 #include "file_ops.h"
 #include "../errno.h"
 #include "../fd.h"
+#include "../drivers/input/core.h"
 
 #define KOBJECT_PROTOCOL 15U
 #define KOBJECT_KERNEL_GROUP 1U
@@ -14,15 +15,23 @@
 #define KOBJECT_SUPPORTED_GROUPS (KOBJECT_KERNEL_GROUP|KOBJECT_UDEV_GROUP)
 #define KOBJECT_SNDBUF_MIN 2048U
 #define KOBJECT_SNDBUF_MAX 262144U
-#define KOBJECT_RCVBUF_MIN 2048U
+#define KOBJECT_RCVBUF_MIN 4096U
+#define KOBJECT_QUEUE_LIMIT 8U
+#define KOBJECT_EVENT_BYTES 384U
+#define POLL_IN 1U
 #define KOBJECT_RCVBUF_MAX 262144U
 #define POLL_OUT 4U
 #define POLL_ERR 8U
 
+struct kobject_record {
+    uint16_t length;
+    uint8_t data[KOBJECT_EVENT_BYTES];
+};
 struct kobject_socket {
     struct nas_nl_endpoint ep;
     uint32_t groups;
-    bool passcred;
+    bool passcred,overrun;
+    struct kobject_record queue[KOBJECT_QUEUE_LIMIT];
 };
 static const struct nas_file_ops ops;
 static uint32_t next_port=UINT32_C(0x70000000);
@@ -104,6 +113,102 @@ int nas_netlink_kobject_get_passcred(unsigned slot,bool *value) {
     *value=s->passcred;
     return 0;
 }
+
+/* A sysfs "uevent" write can re-announce only a device that is still
+ * registered with the real input core. This is the same operation invoked
+ * by stock udevadm trigger. Merely opening a monitor emits nothing.
+ *
+ * Each datagram is the Linux NUL-delimited uevent environment format, not a
+ * netlink nlmsghdr. Packet size, queue storage, multicast membership and
+ * overrun are bounded independently for each real subscriber. */
+#if defined(NAS_ENABLE_VIRTIO_INPUT) || \
+    defined(NAS_ENABLE_H12_QEMU_USB_HID_USERLAND) || \
+    defined(NAS_ENABLE_H13_QEMU_USB_MOUSE_USERLAND) || \
+    defined(NAS_ENABLE_H14_QEMU_DUAL_HID_USERLAND)
+struct event_builder {
+    uint8_t data[KOBJECT_EVENT_BYTES];
+    unsigned length;
+    bool error;
+};
+static void append_piece(struct event_builder *b,const char *piece) {
+    if(b->error)return;
+    while(*piece) {
+        if(b->length>=sizeof(b->data)){b->error=true;return;}
+        b->data[b->length++]=(uint8_t)*piece++;
+    }
+}
+static void append_integer(struct event_builder *b,uint64_t value) {
+    char digits[24];unsigned count=0;
+    do {digits[count++]=(char)('0'+value%10U);value/=10U;}
+        while(value && count<sizeof(digits));
+    while(count) {
+        char digit[2]={digits[--count],0};
+        append_piece(b,digit);
+    }
+}
+static void append_nul(struct event_builder *b) {
+    if(b->length>=sizeof(b->data)){b->error=true;return;}
+    b->data[b->length++]=0;
+}
+static void event_device_path(struct event_builder *b,unsigned index,
+                              bool event_node) {
+    append_piece(b,"/devices/virtual/input/input");
+    append_integer(b,index);
+    if(event_node) {
+        append_piece(b,"/event");
+        append_integer(b,index);
+    }
+}
+int nas_netlink_kobject_emit_input(unsigned index,bool event_node,
+                                  const char *action) {
+    const struct nas_input_device *device=nas_input_device_at(index);
+    if(!device || !device->registered || device->index!=index)return -ENODEV;
+    if(!action || (strcmp(action,"add") && strcmp(action,"change") &&
+                   strcmp(action,"remove")))return -EINVAL;
+    struct event_builder b={0};
+    append_piece(&b,action);
+    append_piece(&b,"@");
+    event_device_path(&b,index,event_node);
+    append_nul(&b);
+    append_piece(&b,"ACTION=");append_piece(&b,action);append_nul(&b);
+    append_piece(&b,"DEVPATH=");
+    event_device_path(&b,index,event_node);
+    append_nul(&b);
+    append_piece(&b,"SUBSYSTEM=input");append_nul(&b);
+    if(event_node) {
+        append_piece(&b,"DEVNAME=input/event");
+        append_integer(&b,index);
+        append_nul(&b);
+        append_piece(&b,"MAJOR=13");append_nul(&b);
+        append_piece(&b,"MINOR=");append_integer(&b,index+64U);
+        append_nul(&b);
+    }
+    static uint64_t sequence;
+    append_piece(&b,"SEQNUM=");append_integer(&b,++sequence);
+    append_nul(&b);
+    if(b.error)return -EOVERFLOW;
+    for(unsigned slot=0;slot<NAS_OPEN_FILE_LIMIT;slot++) {
+        struct kobject_socket *s=live(slot);
+        if(!s || !(s->groups&KOBJECT_KERNEL_GROUP))continue;
+        if(!nas_nl_room(&s->ep,1U,KOBJECT_QUEUE_LIMIT,KOBJECT_EVENT_BYTES)) {
+            s->overrun=true;
+            continue;
+        }
+        struct kobject_record *record=&s->queue[
+            (s->ep.head+s->ep.count)%KOBJECT_QUEUE_LIMIT];
+        memcpy(record->data,b.data,b.length);
+        record->length=(uint16_t)b.length;
+        s->ep.count++;
+    }
+    return 0;
+}
+#else
+int nas_netlink_kobject_emit_input(unsigned index,bool event_node,
+                                  const char *action) {
+    (void)index;(void)event_node;(void)action;
+    return -EOPNOTSUPP; /* Input core is absent from this kernel build. */
+}
+#endif
 int64_t nas_netlink_kobject_sendto(unsigned slot,const uint8_t *bytes,
     unsigned length,const uint8_t *destination,unsigned destination_length) {
     (void)bytes;(void)length;(void)destination;(void)destination_length;
@@ -112,21 +217,29 @@ int64_t nas_netlink_kobject_sendto(unsigned slot,const uint8_t *bytes,
 int64_t nas_netlink_kobject_recvmsg(unsigned slot,uint8_t *destination,
     unsigned capacity,unsigned flags,uint8_t source[12],
     uint32_t *source_length,uint32_t *msg_flags) {
-    (void)source;(void)source_length;(void)msg_flags;
-    if(!live(slot))return -EBADF;
-    int rc=nas_nl_recv_check(capacity,destination,flags);
-    return rc?rc:-EAGAIN;
+    struct kobject_socket *s=live(slot);
+    if(!s)return -EBADF;
+    struct kobject_record *record=&s->queue[s->ep.head];
+    return nas_nl_receive_checked(&s->ep,KOBJECT_QUEUE_LIMIT,
+          destination,capacity,record->data,record->length,flags,
+          source,KOBJECT_KERNEL_GROUP,source_length,msg_flags,&s->overrun);
 }
 static uint64_t read_plan(unsigned slot,uint64_t requested) {
-    if(!live(slot))return (uint64_t)-EBADF;
-    return requested?(uint64_t)-EAGAIN:0;
+    struct kobject_socket *s=live(slot);
+    if(!s)return (uint64_t)-EBADF;
+    if(requested && s->overrun)return (uint64_t)-ENOBUFS;
+    return nas_nl_read_plan(&s->ep,requested,
+                            s->queue[s->ep.head].length);
 }
 static uint64_t read_bytes(unsigned slot,uint8_t *dst,uint64_t count) {
     return (uint64_t)nas_netlink_kobject_recvmsg(slot,dst,(unsigned)count,
                                                   0,NULL,NULL,NULL);
 }
 static uint16_t poll_description(unsigned slot,uint16_t events) {
-    return live(slot)?(uint16_t)(events&POLL_OUT):POLL_ERR;
+    struct kobject_socket *s=live(slot);
+    return s?nas_nl_poll(&s->ep,events,
+             nas_nl_room(&s->ep,1U,KOBJECT_QUEUE_LIMIT,KOBJECT_EVENT_BYTES),
+             s->overrun):POLL_ERR;
 }
 static void release(unsigned slot) {
     nas_nl_socket_release(slot,&ops);

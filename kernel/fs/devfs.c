@@ -12,6 +12,37 @@ enum { DEV_ROOT_INO=1, DEV_INPUT_INO=2, DEV_PTS_INO=3,
        DEV_DRI_INO=4, DEV_DIR_COUNT=4 };
 static const char directory_tags[DEV_DIR_COUNT];
 
+/* Writable devtmpfs symlinks are actual VFS inodes, independently owned by
+ * the filesystem. The hardware device nodes still come from the chrdev/
+ * block registries. A monotonically increasing inode guards recycled slots;
+ * an unlinked inode is not recycled until its last VFS pin is gone. */
+#define DEV_LINK_LIMIT 64U
+#define DEV_LINK_INO_BASE (UINT64_C(1)<<54)
+struct devfs_link {
+    bool used,linked;
+    uint32_t refs,uid,gid;
+    unsigned parent;
+    uint64_t ino;
+    char name[256],target[256];
+};
+static struct devfs_link links[DEV_LINK_LIMIT];
+static uint64_t next_link_ino=DEV_LINK_INO_BASE;
+static struct devfs_link *link_inode(const struct nas_fs_node *node) {
+    if(!node || (node->mode&0170000U)!=0120000U)return NULL;
+    for(unsigned i=0;i<DEV_LINK_LIMIT;i++)
+        if(node->inode==&links[i] && links[i].used &&
+           node->ino==links[i].ino)return &links[i];
+    return NULL;
+}
+static void link_fill(const struct devfs_link *link,
+                      struct nas_fs_node *out) {
+    *out=(struct nas_fs_node){
+        .inode=link,.ino=link->ino,.mode=0120777U,.size=strlen(link->target),
+        .uid=link->uid,.gid=link->gid,.nlink=link->linked?1U:0U,
+        .is_symlink=true
+    };
+}
+
 static bool is_dir(const struct nas_fs_node *node,unsigned index) {
     return node && node->inode==&directory_tags[index] && node->is_dir &&
            node->ino==index+1U;
@@ -94,6 +125,11 @@ static int lookup_child(const struct nas_fs_node *parent,const char *name,
             return 0;
         }
     }
+    for(unsigned i=0;i<DEV_LINK_LIMIT;i++) {
+        const struct devfs_link *ln=&links[i];
+        if(ln->used && ln->linked && ln->parent==dir &&
+           !strcmp(ln->name,name)) {link_fill(ln,out);return 0;}
+    }
     if(dir==0U)for(unsigned i=0;;i++) {
         const struct nas_block_device *dev=nas_block_at(i);
         if(!dev)break;
@@ -104,6 +140,8 @@ static int lookup_child(const struct nas_fs_node *parent,const char *name,
 static int validate_inode(const struct nas_fs_node *node) {
     if(!node)return -EINVAL;
     if(dir_number(node)!=DEV_DIR_COUNT)return 0;
+    if((node->mode&0170000U)==0120000U)
+        return link_inode(node)?0:-ESTALE;
     if((node->mode&0170000U)==0060000U)
         return block_inode_known(node)?0:-ESTALE;
     const struct nas_chrdev_node *device=node->inode;
@@ -115,6 +153,13 @@ static int validate_inode(const struct nas_fs_node *node) {
 }
 static int first_inode_pin(const struct nas_fs_node *node) {
     if(dir_number(node)!=DEV_DIR_COUNT)return 0;
+    if((node->mode&0170000U)==0120000U) {
+        struct devfs_link *ln=link_inode(node);
+        if(!ln)return -ESTALE;
+        if(ln->refs==UINT32_MAX)return -EMFILE;
+        ln->refs++;
+        return 0;
+    }
     if((node->mode&0170000U)==0060000U) {
         if(!block_inode_known(node))return -ESTALE;
         struct nas_block_device *dev=(struct nas_block_device *)node->inode;
@@ -128,6 +173,12 @@ static int first_inode_pin(const struct nas_fs_node *node) {
     return nas_chrdev_node_pin((struct nas_chrdev_node *)(uintptr_t)node->inode);
 }
 static void last_inode_unpin(const struct nas_fs_node *node) {
+    struct devfs_link *ln=link_inode(node);
+    if(ln) {
+        if(ln->refs)ln->refs--;
+        if(!ln->refs && !ln->linked)ln->used=false;
+        return;
+    }
     if(dir_number(node)==DEV_DIR_COUNT && (node->mode&0170000U)==0060000U)
         nas_block_put((struct nas_block_device *)(uintptr_t)node->inode);
     else if(dir_number(node)==DEV_DIR_COUNT)
@@ -139,6 +190,8 @@ static int getattr(const struct nas_fs_node *node,struct nas_fs_node *out) {
     *out=*node;
     if(dir_number(node)!=DEV_DIR_COUNT)return 0;
     if((node->mode&0170000U)==0060000U)return 0;
+    struct devfs_link *ln=link_inode(node);
+    if(ln) {link_fill(ln,out);return 0;}
     const struct nas_chrdev_node *device=node->inode;
     /* Preserve mount/incarnation, but read mutable metadata from owner. */
     out->mode=(uint32_t)device->info.mode;
@@ -214,6 +267,12 @@ static int entry_at(unsigned directory,uint64_t cursor,
         return dirent(out,block->name,
                       DEV_BLOCK_INO_BASE+block->incarnation,6U);
     }
+    for(unsigned i=0;i<DEV_LINK_LIMIT;i++) {
+        const struct devfs_link *ln=&links[i];
+        if(!ln->used || !ln->linked || ln->parent!=directory)continue;
+        if(cursor--)continue;
+        return dirent(out,ln->name,ln->ino,10U);
+    }
     return 0;
 }
 static int read_dir(const struct nas_fs_node *node,uint64_t cursor,
@@ -228,6 +287,52 @@ static int read_dir(const struct nas_fs_node *node,uint64_t cursor,
         if(!rc)break;
     }
     return (int)count;
+}
+
+static int devlink_readlink(const struct nas_fs_node *node,char target[256]) {
+    struct devfs_link *ln=link_inode(node);
+    if(!ln)return -EINVAL;
+    size_t n=strlen(ln->target);
+    memcpy(target,ln->target,n+1U);
+    return (int)n;
+}
+static int devlink_symlink(const struct nas_fs_node *parent,
+                           const char *name,const char *target) {
+    unsigned dir=dir_number(parent);
+    if(dir==DEV_DIR_COUNT)return -ENOTDIR;
+    if(!name || !target || !name[0] || strchr(name,'/') ||
+       strlen(name)>255U || strlen(target)>255U)return -EINVAL;
+    struct nas_fs_node existing={0};
+    if(!lookup_child(parent,name,&existing))return -EEXIST;
+    for(unsigned i=0;i<DEV_LINK_LIMIT;i++) {
+        struct devfs_link *ln=&links[i];
+        if(ln->used)continue;
+        memset(ln,0,sizeof(*ln));
+        ln->used=ln->linked=true;
+        ln->parent=dir;
+        ln->ino=++next_link_ino;
+        memcpy(ln->name,name,strlen(name)+1U);
+        memcpy(ln->target,target,strlen(target)+1U);
+        return 0;
+    }
+    return -ENOSPC;
+}
+static int devlink_unlink(const struct nas_fs_node *parent,
+                          const char *name,uint64_t flags) {
+    unsigned dir=dir_number(parent);
+    if(dir==DEV_DIR_COUNT)return -ENOTDIR;
+    if(flags)return -ENOTDIR;
+    if(!name)return -EINVAL;
+    for(unsigned i=0;i<DEV_LINK_LIMIT;i++) {
+        struct devfs_link *ln=&links[i];
+        if(!ln->used || !ln->linked || ln->parent!=dir ||
+           strcmp(ln->name,name))continue;
+        ln->linked=false;
+        if(!ln->refs)ln->used=false;
+        return 0;
+    }
+    /* Live kernel-owned device nodes cannot be unregistered by unlink(2). */
+    return -EPERM;
 }
 static int statfs(const struct nas_fs_node *node,struct nas_vfs_statfs *out) {
     (void)node;
@@ -265,5 +370,7 @@ const struct nas_vfs_type nas_devtmpfs_type={
     .getattr=getattr,.validate_inode=validate_inode,
     .first_inode_pin=first_inode_pin,.last_inode_unpin=last_inode_unpin,
     .chmod=device_chmod,.chown=device_chown,
+    .readlink=devlink_readlink,.symlink=devlink_symlink,
+    .unlink=devlink_unlink,.unlink_open_safe=true,
     .statfs=devtmpfs_statfs,.read_only=false
 };
