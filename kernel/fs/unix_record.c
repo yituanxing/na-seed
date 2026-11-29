@@ -69,6 +69,31 @@ int nas_unix_record_open(unsigned slot,unsigned socket_type) {
     nas_open_files[slot].private.provider=s;
     return 0;
 }
+/* socketpair(AF_UNIX,SOCK_DGRAM/SEQPACKET) creates two genuine
+ * connected record endpoints. File table owns both allocations, including
+ * rollback on a partial failure; no stream/pipe backend is installed. */
+int nas_unix_record_pair_ready(unsigned first,unsigned second,
+                                unsigned socket_type) {
+    if(first==second || (socket_type!=2U && socket_type!=5U))
+        return -EINVAL;
+    int rc=nas_unix_record_open(first,socket_type);
+    if(rc)return rc;
+    rc=nas_unix_record_open(second,socket_type);
+    if(rc)return rc;
+    struct record_socket *a=at(first),*b=at(second);
+    if(!a || !b)return -EBADF;
+    uint32_t pid=(uint32_t)nas_current_task->tgid;
+    uint32_t uid=nas_current_task->credentials.euid;
+    uint32_t gid=nas_current_task->credentials.egid;
+    a->state=b->state=R_CONNECTED;
+    a->peer_slot=second;
+    a->peer_identity=b->identity;
+    a->peer_pid=pid;a->peer_uid=uid;a->peer_gid=gid;
+    b->peer_slot=first;
+    b->peer_identity=a->identity;
+    b->peer_pid=pid;b->peer_uid=uid;b->peer_gid=gid;
+    return 0;
+}
 static unsigned find_abstract(const uint8_t *name,unsigned len) {
     for(unsigned i=0;i<NAS_OPEN_FILE_LIMIT;i++) {
         struct record_socket *s=at(i);
