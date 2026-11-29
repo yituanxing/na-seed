@@ -1,7 +1,9 @@
 name: Original Alpine userspace netlink multicast three ISAs
 on:
   pull_request:
-    branches: [experiment/alpine-devtmpfs-char-links-20261129]
+    branches:
+      - experiment/alpine-devtmpfs-char-links-20261129
+      - experiment/alpine-udev-multicast-20261129
     paths:
       - 'tests/full-alpine-*'
       - 'kernel/**'
