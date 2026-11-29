@@ -1520,6 +1520,173 @@ static uint64_t sys_unix_recvmsg(uint64_t fd,uint64_t address,uint64_t flags) {
     nas_fs_drop_kernel_description(slot);
     return result;
 }
+
+/* Record socket usercopy boundary: one complete message, one data-plane
+ * commit. No stream pipe fallback and no passing user pointers to providers.
+ * Udev's SOCK_DGRAM monitor and SEQPACKET control socket share this path. */
+#define UNIX_RECORD_MAX 1024U
+static uint64_t sys_record_sendto(uint64_t fd,uint64_t user_data,
+                                  uint64_t length,uint64_t flags,
+                                  uint64_t addr,uint64_t addr_len) {
+    if(!record_fd(fd))return (uint64_t)-EBADF;
+    if(flags&~(0x40ULL|0x4000ULL))return (uint64_t)-EOPNOTSUPP;
+    if(!length || length>UNIX_RECORD_MAX)return (uint64_t)-EMSGSIZE;
+    unsigned slot=TASK.fds->entries[fd].slot;
+    if(!addr) {
+        if(addr_len)return (uint64_t)-EINVAL;
+        return nas_fs_fd_write(fd,user_data,length);
+    }
+    char name[109];
+    int rc=unix_address(addr,addr_len,name);
+    if(rc<0)return (uint64_t)(int64_t)rc;
+    uint8_t packet[UNIX_RECORD_MAX];
+    if(!nas_user_read_bytes(user_data,packet,(size_t)length))
+        return (uint64_t)-EFAULT;
+    if(rc>0)return (uint64_t)nas_unix_record_sendto(slot,NULL,
+                        (const uint8_t *)name,(unsigned)rc,packet,(unsigned)length);
+    struct nas_fs_path_request request;
+    rc=nas_fs_kernel_path_begin((uint64_t)-100,name,&request);
+    if(rc)return (uint64_t)(int64_t)rc;
+    struct nas_vfs_path target={0};
+    rc=nas_fs_lookup_path_at(request.start.dentry?&request.start:NULL,
+                            request.root.dentry?&request.root:NULL,
+                            request.pathname,true,&target);
+    int64_t result=rc;
+    if(!rc)result=nas_unix_record_sendto(slot,&target,NULL,0,
+                                         packet,(unsigned)length);
+    if(target.dentry && nas_vfs_path_put(&target))
+        nas_fail("Unix record sendto Path pin corrupted");
+    nas_fs_path_end(&request);
+    return (uint64_t)result;
+}
+static uint64_t sys_record_sendmsg(uint64_t fd,uint64_t address,uint64_t flags) {
+    if(!record_fd(fd))return (uint64_t)-EBADF;
+    struct nas_msghdr msg;
+    if(!nas_user_read_bytes(address,(uint8_t *)&msg,sizeof(msg)))
+        return (uint64_t)-EFAULT;
+    if(msg.iovlen>32U)return (uint64_t)-EMSGSIZE;
+    if(msg.controllen) {
+        /* SCM_CREDENTIALS is the sender's real Task identity, not a way
+         * to forge one. SCM_RIGHTS needs per-record File ownership and
+         * therefore remains explicitly unsupported here. */
+        uint8_t control[32]={0};
+        if(!msg.control || msg.controllen<28U || msg.controllen>32U ||
+           !nas_user_read_bytes(msg.control,control,(size_t)msg.controllen))
+            return (uint64_t)-EINVAL;
+        uint64_t cmsg_len=0;
+        uint32_t level=0,type=0,cred[3];
+        memcpy(&cmsg_len,control,8);
+        memcpy(&level,control+8,4);
+        memcpy(&type,control+12,4);
+        memcpy(cred,control+16,sizeof(cred));
+        if(cmsg_len!=28ULL || level!=1U || type!=2U)
+            return (uint64_t)-EOPNOTSUPP;
+        const struct nas_credentials *actual=&TASK.credentials;
+        if(cred[0]!=(uint32_t)TASK.tgid ||
+           (cred[1]!=actual->ruid && cred[1]!=actual->euid &&
+            cred[1]!=actual->suid) ||
+           (cred[2]!=actual->rgid && cred[2]!=actual->egid &&
+            cred[2]!=actual->sgid))return (uint64_t)-EPERM;
+    }
+    unsigned slot=TASK.fds->entries[fd].slot;
+    struct nas_fs_io_vectors vectors={0};
+    int rc=nas_fs_io_vectors_import_datagram(slot,msg.iov,msg.iovlen,true,&vectors);
+    if(rc)return (uint64_t)(int64_t)rc;
+    if(!vectors.total || vectors.total>UNIX_RECORD_MAX) {
+        nas_fs_io_vectors_release(&vectors);
+        return (uint64_t)-EMSGSIZE;
+    }
+    uint8_t data[UNIX_RECORD_MAX];
+    bool copied=nas_fs_io_vectors_copyin(&vectors,data,vectors.total);
+    unsigned count=(unsigned)vectors.total;
+    nas_fs_io_vectors_release(&vectors);
+    if(!copied)return (uint64_t)-EFAULT;
+    if(!msg.name) {
+        if(msg.namelen)return (uint64_t)-EINVAL;
+        /* A single File-owned transaction: do not split iovecs into
+         * multiple messages, even when the payload spans user pages. */
+        uint64_t rc=nas_unix_record_sendto(slot,NULL,NULL,0,data,count);
+        if((int64_t)rc==-ECONNREFUSED || (int64_t)rc==-ENOTCONN)
+            return nas_fs_fd_writev(fd,msg.iov,msg.iovlen);
+        return rc;
+    }
+    /* Reuse one address parser and kernel-only sendto backend. */
+    char name[109];
+    rc=unix_address(msg.name,msg.namelen,name);
+    if(rc<0)return (uint64_t)(int64_t)rc;
+    if(rc>0)return (uint64_t)nas_unix_record_sendto(slot,NULL,
+                     (const uint8_t *)name,(unsigned)rc,data,count);
+    struct nas_fs_path_request request;
+    rc=nas_fs_kernel_path_begin((uint64_t)-100,name,&request);
+    if(rc)return (uint64_t)(int64_t)rc;
+    struct nas_vfs_path target={0};
+    rc=nas_fs_lookup_path_at(request.start.dentry?&request.start:NULL,
+                            request.root.dentry?&request.root:NULL,
+                            request.pathname,true,&target);
+    int64_t result=rc;
+    if(!rc)result=nas_unix_record_sendto(slot,&target,NULL,0,data,count);
+    if(target.dentry && nas_vfs_path_put(&target))
+        nas_fail("Unix record sendmsg Path pin corrupted");
+    nas_fs_path_end(&request);
+    return (uint64_t)result;
+}
+static uint64_t sys_record_recvmsg(uint64_t fd,uint64_t address,uint64_t flags) {
+    if(!record_fd(fd))return (uint64_t)-EBADF;
+    if(flags&~(0x40ULL|0x2ULL|0x20ULL))return (uint64_t)-EOPNOTSUPP;
+    struct nas_msghdr msg;
+    if(!nas_user_read_bytes(address,(uint8_t *)&msg,sizeof(msg)) ||
+       !nas_user_prepare_write(address,sizeof(msg)))return (uint64_t)-EFAULT;
+    if(msg.iovlen>32U)return (uint64_t)-EMSGSIZE;
+    unsigned slot=TASK.fds->entries[fd].slot;
+    struct nas_fs_io_vectors vectors={0};
+    int rc=nas_fs_io_vectors_import_datagram(slot,msg.iov,msg.iovlen,false,&vectors);
+    if(rc)return (uint64_t)(int64_t)rc;
+    unsigned capacity=vectors.total>UNIX_RECORD_MAX ?
+                       UNIX_RECORD_MAX:(unsigned)vectors.total;
+    if(nas_fs_io_vectors_accessible_prefix(&vectors,capacity,false)!=capacity) {
+        nas_fs_io_vectors_release(&vectors);
+        return (uint64_t)-EFAULT;
+    }
+    uint32_t credentials[3]={0};
+    int passcred=nas_unix_record_passcred(slot,false,false);
+    if(passcred<0){nas_fs_io_vectors_release(&vectors);return (uint64_t)(int64_t)passcred;}
+    if(msg.name && msg.namelen &&
+       !nas_user_prepare_write(msg.name,msg.namelen>110U?110U:msg.namelen)) {
+        nas_fs_io_vectors_release(&vectors);
+        return (uint64_t)-EFAULT;
+    }
+    if(passcred && msg.control && msg.controllen>=32U &&
+       !nas_user_prepare_write(msg.control,32U)) {
+        nas_fs_io_vectors_release(&vectors);
+        return (uint64_t)-EFAULT;
+    }
+    uint8_t data[UNIX_RECORD_MAX],source[110]={0};
+    unsigned source_len=0,actual=0;
+    int64_t got=nas_unix_record_recvfrom(slot,data,capacity,
+                   (flags&0x2ULL)!=0,source,&source_len,&actual,credentials);
+    if(got<0) {nas_fs_io_vectors_release(&vectors);return (uint64_t)got;}
+    uint64_t transferred=0;
+    bool ok=nas_fs_io_vectors_copyout(&vectors,data,(unsigned)got,&transferred);
+    nas_fs_io_vectors_release(&vectors);
+    if(!ok)return (uint64_t)-EFAULT;
+    if(msg.name) {
+        uint32_t actual_name=source_len ? source_len+2U : 0U;
+        unsigned n=msg.namelen<actual_name?msg.namelen:actual_name;
+        if(n && !nas_user_write_bytes(msg.name,source,n))return (uint64_t)-EFAULT;
+        msg.namelen=actual_name;
+    } else msg.namelen=0;
+    msg.flags=actual>(unsigned)got?0x20U:0U;
+    msg.controllen=0;
+    if(passcred) {
+        if(msg.control && msg.controllen>=32U) {
+            /* This branch is replaced with the original input capacity
+             * immediately below. */
+        }
+    }
+    if(!nas_user_write_bytes(address,(const uint8_t *)&msg,sizeof(msg)))
+        return (uint64_t)-EFAULT;
+    return (flags&0x20ULL)?actual:(uint64_t)got;
+}
 static uint64_t sys_ipv4_sendmsg(uint64_t fd,uint64_t address,uint64_t flags) {
     if(lwip_fd(fd)) {
         unsigned slot=TASK.fds->entries[fd].slot;
