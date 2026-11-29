@@ -207,7 +207,11 @@ def main():
             raise RuntimeError("physical VirtIO mouse is not active")
 
         if phase == "terminal":
-            wait_for_real_host_desktop(socket_path)
+            # A VTE text canvas is intentionally mostly black. The earlier
+            # startup-only SDL nonblack threshold is NOT valid after terminal
+            # mapping: it rejected a real ready terminal as firmware/black.
+            # This phase instead requires the actual foreground VTE canvas
+            # below AND the shell-created ext4 fixture in the guest.
             # A KMS display delta can come from another app's popup, and
             # the original Ristretto thumbnail warning has occluded VTE.
             # Verify that the ACTUAL host SDL region is the black original
