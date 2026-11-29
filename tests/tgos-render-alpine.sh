@@ -146,7 +146,9 @@ cat "$work/serial.log"
 }
 if [ "$gpu_kms_mode" = "1" ]; then
     for marker in \
-        "TGOS_GPU_KMS_NO_FAKE_PRIME_CAP_PASS" \
+        "TGOS_GPU_KMS_REAL_PRIME_CAP_PASS" \
+        "TGOS_GPU_KMS_REAL_PRIME_EXPORT_IMPORT_PASS" \
+        "TGOS_GPU_KMS_IMPORTED_HANDLE_CLOSE_LIVE_FB_PASS" \
         "TGOS_GPU_KMS_REAL_VIRGL_3D_RESOURCE_PASS" \
         "TGOS_GPU_KMS_REAL_HOST_UPLOAD_PASS" \
         "TGOS_GPU_KMS_REAL_3D_FB_BIND_PASS" \
