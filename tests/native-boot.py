@@ -15,11 +15,11 @@ import time
 if len(sys.argv) not in (4, 5, 6) or sys.argv[1] not in ("riscv64", "aarch64"):
     raise SystemExit(
         "usage: native-boot.py <riscv64|aarch64> <esp.img> "
-        "<serial.log> [hello|alpine|root|init|desktop [root.ext4]]"
+        "<serial.log> [hello|alpine|root|init|desktop [root.ext4]|virgl]"
     )
 arch, image, logname = sys.argv[1:4]
 scenario = sys.argv[4] if len(sys.argv) >= 5 else "hello"
-if scenario not in ("hello", "alpine", "root", "init", "desktop") or (
+if scenario not in ("hello", "alpine", "root", "init", "desktop", "virgl") or (
     scenario in ("root", "init", "desktop") and len(sys.argv) != 6
 ) or (scenario not in ("root", "init", "desktop") and len(sys.argv) == 6):
     raise SystemExit(f"invalid native boot arguments/scenario: {sys.argv[1:]}")
@@ -36,8 +36,10 @@ if not firmware.is_file():
     raise SystemExit(f"FATAL: missing real UEFI firmware {firmware}")
 base = [
     f"qemu-system-{arch}", "-machine",
-    "virt,acpi=off" if arch == "riscv64" else "virt", "-m", "1024M",
-    "-smp", "1", "-display", "none", "-monitor", "none",
+    "virt,acpi=off" if arch == "riscv64" else "virt", "-m",
+    "2048M" if scenario == "virgl" else "1024M",
+    "-smp", "1", "-display",
+    "sdl,gl=on" if scenario == "virgl" else "none", "-monitor", "none",
     "-serial", "stdio", "-no-reboot", "-no-shutdown", "-nic", "none",
     # Native NaSeed VirtIO-MMIO deliberately implements modern v2 only.
     # QEMU virt defaults to legacy v1 otherwise, even for virtio-blk-device.
@@ -56,6 +58,15 @@ if scenario in ("root", "init", "desktop"):
     base.extend([
         "-drive", f"if=none,id=root,format=raw,file={root_disk}",
         "-device", "virtio-blk-device,drive=root",
+    ])
+if scenario == "virgl":
+    # These are QEMU's REAL modern MMIO devices, not legacy PCI aliases.
+    # Upstream TGOSKits owns the one GPU exclusively, via shared NaSeed
+    # VirtIO transport/DMA. SDL GL requires the CI host's real Xvfb/Mesa.
+    base.extend([
+        "-device", "virtio-gpu-gl-device",
+        "-device", "virtio-keyboard-device",
+        "-device", "virtio-mouse-device",
     ])
 if scenario == "desktop":
     # QMP accesses the REAL GPU scanout, never a synthetic GUI framebuffer.
@@ -82,10 +93,20 @@ required = (
 )
 if scenario == "hello":
     required += ("\nhello\n", "[EXIT] user status=0", "[PASS] userspace exit 0")
-elif scenario == "alpine":
+elif scenario in ("alpine", "virgl"):
     required += ("[M5] CPIO executable selected:",
                  f"\nNASEED_ALPINE_{arch}_OK\n", "[EXIT] user status=0",
                  "[PASS] cmdline userspace exit 0")
+    if scenario == "virgl":
+        # These messages come from the actual pinned upstream Rust driver,
+        # not from a synthetic guest probe. No fake 3D advertising.
+        required += (
+            "[TGOS ORIGINAL DRM ABI PASS]",
+            "[TGOS ORIGINAL GPU 2D SCANOUT READY]",
+            "[TGOS ORIGINAL GPU 3D RESOURCE FENCE PASS]",
+            "[VIRTIO-GPU] real modern MMIO devices=1",
+            "[VIRTIO-INPUT] real modern MMIO devices=2",
+        )
 elif scenario == "root":
     required += ("[ROOTFS] physical ext4 root registered at /",
                  "[M191 ROOT] original Alpine PID1 from mounted ext4: /bin/busybox",
@@ -133,7 +154,8 @@ def capture_real_gpu_frame(qmp_path: str, filename: pathlib.Path):
     colors = len(set(pixels[i:i+3] for i in range(0, len(pixels), 12)))
     return width, height, visible, colors
 
-deadline = time.monotonic() + (300 if scenario == "desktop" else 145)
+deadline = time.monotonic() + (300 if scenario == "desktop" else
+                                 210 if scenario == "virgl" else 145)
 succeeded = False
 desktop_painted = False
 with log.open("wb") as f:
@@ -230,10 +252,14 @@ if not succeeded:
 if scenario == "hello":
     print(f"PASS: {arch} QEMU UEFI/Limine full kernel boot, real native "
           "ELF write(2)/exit(2), PID1 exit", flush=True)
-elif scenario == "alpine":
+elif scenario in ("alpine", "virgl"):
     print(f"PASS: {arch} official Alpine 3.23 musl/BusyBox ELF from "
           "verified upstream minirootfs, native syscalls and clean exit",
           flush=True)
+    if scenario == "virgl":
+        print(f"PASS: {arch} original TGOSKits GPU via REAL VirtIO-MMIO, "
+              "VirGL capset/resource/fence and two real VirtIO input devices",
+              flush=True)
 elif scenario == "root":
     print(f"PASS: {arch} official Alpine BusyBox from real writable "
           "VirtIO-MMIO ext4 root, native syscalls, clean lwext4 unmount",

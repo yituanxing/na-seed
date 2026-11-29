@@ -44,8 +44,21 @@ case "$port" in
         ;;
 esac
 if [ "${NAS_ENABLE_VIRTIO_GPU:-0}" = 1 ]; then
-    # The same upstream Linux v6.14 GPU UAPI is compiled on RV64/AArch64.
-    flags="$flags -I ports/linux-virtgpu/include -I third_party/linux-virtgpu/include/uapi"
+    # The same upstream Linux v6.14 GPU UAPI and class/DRM drivers are
+    # compiled on RV64/AArch64 with their native MMIO transport.
+    flags="$flags -I ports/linux-virtgpu/include -I third_party/linux-virtgpu/include/uapi -I third_party/unikraft/include -I ports/unikraft/include"
+fi
+if [ "${NAS_EXPERIMENT_TGOS_DRM_FFI:-0}" = 1 ]; then
+    [ "${NAS_ENABLE_VIRTIO_GPU:-0}" = 1 ] || {
+        echo '[TGOS] Rust DRM requires real VirtIO GPU' >&2; exit 2;
+    }
+    flags="$flags -DNAS_EXPERIMENT_TGOS_DRM_FFI=1"
+fi
+if [ "${NAS_EXPERIMENT_TGOS_GPU_OWNER:-0}" = 1 ]; then
+    [ "${NAS_EXPERIMENT_TGOS_DRM_FFI:-0}" = 1 ] || {
+        echo '[TGOS] original GPU owner requires real DRM FFI' >&2; exit 2;
+    }
+    flags="$flags -DNAS_EXPERIMENT_TGOS_GPU_OWNER=1"
 fi
 if [ "${NAS_ENABLE_M179_FS_IRQ:-0}" = 1 ]; then
     [ "${NAS_ENABLE_VIRTIO_BLK_ASYNC:-0}" = 1 ] && [ "${NAS_ENABLE_LWEXT4:-0}" = 1 ] ||
@@ -106,6 +119,12 @@ if [ "${NAS_ENABLE_VIRTIO_GPU:-0}" = 1 ]; then
     # implementations as x86-64. Merely linking the 2D GPU class driver
     # does not make /dev/dri/card0 or Weston usable.
     arch="$arch kernel/drivers/display/virtio_gpu.c kernel/fs/drm_chrdev.c kernel/fs/drm_gem.c kernel/fs/drm_kms.c ports/linux-virtgpu/virtqueue_bridge.c ports/linux-virtgpu/virtqueue_api_port.c ports/linux-virtgpu/vq_pair_port.c ports/linux-virtgpu/gem_dma_port.c ports/linux-virtgpu/vbuf_dma_port.c"
+    if [ "${NAS_EXPERIMENT_TGOS_DRM_FFI:-0}" = 1 ]; then
+        arch="$arch ports/tgoskits-drm-ffi/na_kernel_bridge.c"
+        if [ "${NAS_EXPERIMENT_TGOS_GPU_OWNER:-0}" = 1 ]; then
+            arch="$arch ports/tgoskits-drm-ffi/gpu_kernel_port.c"
+        fi
+    fi
 fi
 if [ "${NAS_ENABLE_VIRTIO_BLK_ASYNC:-0}" = 1 ]; then
     arch="$arch kernel/block/request.c ports/uboot/async_blk.c"
@@ -146,12 +165,29 @@ if [ "${NAS_ENABLE_RAMFS:-0}" = 1 ]; then
     sh scripts/build-ramfs-guest.sh "$port" "$out"
     obj="$obj $out/ramfs_guest.o"
 fi
+# The upstream Rust GPU owns the exact same MMIO transport and DMA provider
+# used on x86-64 PCI. A failed archive build or missing symbol is fatal.
+tgos_archive=
+tgos_gc=
+tgos_linker="kernel/arch/$port/linker.ld"
+if [ "${NAS_EXPERIMENT_TGOS_DRM_FFI:-0}" = 1 ]; then
+    sh scripts/build-tgoskits-drm-ffi.sh "$port"
+    case "$port" in
+        riscv64) rust_triple=riscv64imac-unknown-none-elf ;;
+        aarch64) rust_triple=aarch64-unknown-none ;;
+    esac
+    tgos_archive="build/tgos-rust-target/$rust_triple/release/libnaseed_tgoskits_drm_ffi.a"
+    test -s "$tgos_archive"
+    tgos_gc=--gc-sections
+    tgos_linker="ports/tgoskits-drm-ffi/kernel-$port-ffi.ld"
+fi
 case "$port" in
     riscv64)
         clang $flags -c kernel/arch/riscv64/trap.S -o "$out/trap.o"
         clang $flags -c kernel/arch/riscv64/kernel_switch.S -o "$out/kernel_switch.o"
         ld.lld -m elf64lriscv -nostdlib -static --no-relax -z max-page-size=0x1000 \
-          -T kernel/arch/riscv64/linker.ld $obj "$out/trap.o" "$out/kernel_switch.o" -o "$out/kernel.elf"
+          $tgos_gc -T "$tgos_linker" $obj "$out/trap.o" "$out/kernel_switch.o" \
+          $tgos_archive -o "$out/kernel.elf"
         clang --target=riscv64-unknown-elf -march=rv64gc -mabi=lp64 -mno-relax \
           -c user/riscv64/hello.S -o "$out/hello.o"
         ld.lld -m elf64lriscv -nostdlib -static --no-relax -z max-page-size=0x1000 \
@@ -169,7 +205,8 @@ case "$port" in
         clang --target=aarch64-none-elf -march=armv8-a -g -c \
           kernel/arch/aarch64/kernel_switch.S -o "$out/kernel_switch.o"
         ld.lld -m aarch64elf -nostdlib -static -e nas_arm64_bootstrap \
-          -z max-page-size=0x1000 -T kernel/arch/aarch64/linker.ld $obj "$out/trap.o" "$out/kernel_switch.o" -o "$out/kernel.elf"
+          -z max-page-size=0x1000 $tgos_gc -T "$tgos_linker" \
+          $obj "$out/trap.o" "$out/kernel_switch.o" $tgos_archive -o "$out/kernel.elf"
         clang --target=aarch64-none-elf -march=armv8-a \
           -c user/aarch64/hello.S -o "$out/hello.o"
         ld.lld -m aarch64elf -nostdlib -static -z max-page-size=0x1000 \

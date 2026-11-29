@@ -9,7 +9,16 @@ pin=0e7907141d5580d1d9a4524b765e86fe17d334d8
 repo=https://github.com/rcore-os/tgoskits.git
 src=build/tgos-upstream
 target=build/tgos-rust-target
-archive="$target/x86_64-unknown-none/release/libnaseed_tgoskits_drm_ffi.a"
+port=${1:-x86_64}
+case "$port" in
+    x86_64) triple=x86_64-unknown-none; model=kernel ;;
+    # NaSeed RV64 C uses -mabi=lp64 (soft-float); Rust RV64GC defaults
+    # to LP64D and cannot link to the kernel. RV64IMAC uses matching LP64.
+    riscv64) triple=riscv64imac-unknown-none-elf; model=medium ;;
+    aarch64) triple=aarch64-unknown-none; model=large ;;
+    *) echo "unsupported TGOS Rust ABI architecture: $port" >&2; exit 2 ;;
+esac
+archive="$target/$triple/release/libnaseed_tgoskits_drm_ffi.a"
 
 if [ ! -d "$src/.git" ]; then
     mkdir -p "$src"
@@ -33,15 +42,18 @@ echo 'ORIGINAL UPSTREAM kdrm-core/drm-kapi are not edited or copied into NaSeed.
 # This requires rustup nightly-2026-11-13 with the original upstream target.
 # Do not silently switch Rust toolchains or rewrite source on failure.
 export CARGO_TARGET_DIR="$root/$target"
-export RUSTFLAGS="-C panic=abort -C relocation-model=static -C code-model=kernel"
+# The pinned Rust crates are architecture-neutral. x86's kernel model is
+# specific to its ABI; native RV64/AArch64 use the static code models that
+# can address the verified high-half linker layout without fake relocations.
+export RUSTFLAGS="-C panic=abort -C relocation-model=static -C code-model=$model"
 if [ "${NAS_EXPERIMENT_TGOS_GPU_OWNER:-0}" = 1 ]; then
     cargo +nightly-2026-11-13 build \
         --manifest-path ports/tgoskits-drm-ffi/Cargo.toml \
-        --release --target x86_64-unknown-none --features gpu-owner
+        --release --target "$triple" --features gpu-owner
 else
     cargo +nightly-2026-11-13 build \
         --manifest-path ports/tgoskits-drm-ffi/Cargo.toml \
-        --release --target x86_64-unknown-none
+        --release --target "$triple"
 fi
 test -s "$archive"
 # Validate the ORIGINAL DRM export and the NaSeed wrapper export are both
