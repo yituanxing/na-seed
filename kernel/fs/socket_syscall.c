@@ -479,7 +479,9 @@ static uint64_t sys_unix_accept_slot(unsigned listener_slot,uint64_t address,
     unsigned nextfd=nas_fd_first_unused(nas_current_task,0);
     if(nextfd==NAS_FD_LIMIT)return (uint64_t)-EMFILE;
     unsigned slot;
-    int rc=nas_unix_socket_accept(listener_slot,&slot);
+    int rc=nas_unix_record_is_slot(listener_slot) ?
+        nas_unix_record_accept(listener_slot,&slot) :
+        nas_unix_socket_accept(listener_slot,&slot);
     if(rc)return (uint64_t)(int64_t)rc;
     if(!nas_fd_attach_owned(nas_current_task,nextfd,slot,FD_SOCKET,
                             (flags&0x80000ULL)!=0))
@@ -650,26 +652,28 @@ uint64_t nas_fs_socket_accept_description(unsigned listener_slot,
         return (uint64_t)-EBADF;
     if(nas_lwip_socket_is_slot(listener_slot))
         return sys_lwip_accept_slot(listener_slot,address,length_ptr,flags);
-    if(nas_unix_socket_listening(listener_slot))
+    if(nas_unix_socket_listening(listener_slot) ||
+       nas_unix_record_listening(listener_slot))
         return sys_unix_accept_slot(listener_slot,address,length_ptr,flags);
     return (uint64_t)-EINVAL;
 }
 static uint64_t sys_socket_accept_fd(uint64_t fd,uint64_t address,
                                      uint64_t length_ptr,uint64_t flags) {
-    if(!unix_fd(fd) && !lwip_fd(fd))return (uint64_t)-EBADF;
+    if(!unix_fd(fd) && !record_fd(fd) && !lwip_fd(fd))return (uint64_t)-EBADF;
     return nas_fs_socket_accept_description(TASK.fds->entries[fd].slot,
                                              address,length_ptr,flags);
 }
 static uint64_t sys_unix_name(uint64_t fd,uint64_t address,
                               uint64_t length_ptr,bool peer) {
-    if(!unix_fd(fd))return (uint64_t)-EBADF;
+    if(!unix_fd(fd) && !record_fd(fd))return (uint64_t)-EBADF;
     if(!address || !length_ptr)return (uint64_t)-EFAULT;
     uint32_t size;
     if(!nas_user_read_bytes(length_ptr,(uint8_t *)&size,4))
         return (uint64_t)-EFAULT;
     uint8_t output[110]={1,0};
-    uint32_t actual=2+nas_unix_socket_name(
-        TASK.fds->entries[fd].slot,peer,output+2);
+    uint32_t actual=2+(record_fd(fd) ?
+        nas_unix_record_name(TASK.fds->entries[fd].slot,peer,output+2) :
+        nas_unix_socket_name(TASK.fds->entries[fd].slot,peer,output+2));
     if(size>actual)size=actual;
     if(!nas_user_prepare_write(length_ptr,4) ||
        (size && !nas_user_prepare_write(address,size)))
