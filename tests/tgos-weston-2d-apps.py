@@ -213,6 +213,30 @@ def run_replay(env, weston, app_window, require, show_file):
         require(weston.poll() is None,
                 f"Weston VirGL died while launching {title}")
 
+    # Differentiate basic genuine PTY+BusyBox shell process creation from
+    # Xfce VTE-specific spawn behavior. This runs original /bin/sh through
+    # the real NaSeed /dev/ptmx and /dev/pts implementation, never a fake
+    # terminal or direct host-side edit of the GUI verification document.
+    master, slave = os.openpty()
+    try:
+        pty_shell = subprocess.Popen(
+            ["/bin/sh", "-c", "printf naseed-pty-shell-ok"],
+            stdin=slave, stdout=slave, stderr=slave, env=env)
+        os.close(slave)
+        slave = -1
+        readable, _, _ = select.select([master], [], [], 15.0)
+        require(bool(readable), "real Alpine /bin/sh emitted no PTY output")
+        received = os.read(master, 512)
+        require(b"naseed-pty-shell-ok" in received,
+                "real Alpine /bin/sh PTY result incorrect: " + repr(received))
+        require(pty_shell.wait(timeout=15) == 0,
+                "original /bin/sh subprocess did not exit through PTY")
+        print("TGOS_WESTON_MORE_APPS_POSIX_PTY_SHELL_PASS", flush=True)
+    finally:
+        if slave >= 0:
+            os.close(slave)
+        os.close(master)
+
     # Extend beyond the three original file applications. Use UNMODIFIED
     # signed Alpine v3.23 GTK image viewer and VTE terminal packages.
     # Ristretto opens the real decoded PNG created by the original GdkPixbuf

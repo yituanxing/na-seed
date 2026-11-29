@@ -208,9 +208,31 @@ def main():
             raise RuntimeError("physical VirtIO mouse is not active")
 
         if phase == "terminal":
-            # Real VT/PTY typing into unmodified Alpine xfce4-terminal.
-            # This shell command cannot be executed by the host or by guest
-            # serial commands: it MUST travel over the VirtIO keyboard.
+            # A KMS display delta can come from another app's popup, and
+            # the original Ristretto thumbnail warning has occluded VTE.
+            # Verify that the ACTUAL host SDL region is the black original
+            # Xfce VTE text canvas before sending physical keyboard events.
+            qmp.move_to(380, 260)
+            qmp.click()
+            deadline = time.monotonic() + 75
+            samples = dark = 0
+            while time.monotonic() < deadline:
+                pixels = host_region_pixels(310, 735, 335, 690)
+                sample = range(0, len(pixels), 4 * 17)
+                samples = len(sample)
+                dark = sum(max(pixels[i:i+3]) <= 28 for i in sample)
+                if dark >= samples * 0.90:
+                    break
+                time.sleep(0.6)
+            if dark < samples * 0.90:
+                raise RuntimeError(
+                    "original Xfce terminal VTE was not foreground on REAL "
+                    f"QEMU SDL: dark_pixels={dark}/{samples}")
+            print("TGOS_WESTON_MORE_APPS_REAL_VTE_FOREGROUND_PASS "
+                  f"dark_pixels={dark}/{samples}", flush=True)
+            # A first mouse click can dismiss the Ristretto modal window
+            # while only now mapping VTE. Refocus its REAL text area AFTER
+            # verifying black VTE pixels, then type through physical VirtIO.
             qmp.move_to(380, 260)
             qmp.click()
             time.sleep(0.8)
