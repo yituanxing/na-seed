@@ -112,7 +112,7 @@ if [ "$weston_mode" = "1" ]; then
     }
     monitor_opt="unix:$work/desktop-monitor.sock,server,nowait"
     xwd -root -silent -display "$DISPLAY" -out "$work/desktop-before.xwd"
-    convert "$work/desktop-before.xwd" -depth 8 -compress none \
+    convert "$work/desktop-before.xwd" -depth 8 -define ppm:format=raw \
         "ppm:$work/desktop-before.ppm"
     (
         counter=0
@@ -134,7 +134,7 @@ if [ "$weston_mode" = "1" ]; then
                 # or a generated/placeholder screenshot.
                 xwd -root -silent -display "$DISPLAY" \
                     -out "$work/weston-desktop.xwd" || exit 1
-                convert "$work/weston-desktop.xwd" -depth 8 -compress none \
+                convert "$work/weston-desktop.xwd" -depth 8 -define ppm:format=raw \
                     "ppm:$work/weston-desktop.ppm" || exit 1
                 echo "HOST_XVFB_GENUINE_SDL_SCREEN_CAPTURED" \
                     > "$work/weston-monitor.log"
