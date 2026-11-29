@@ -86,8 +86,11 @@ try:
         cred=[struct.unpack("3i",data[:12]) for level,typ,data in anc
               if level==socket.SOL_SOCKET and typ==socket.SCM_CREDENTIALS]
         assert cred==[(os.getpid(),os.getuid(),os.getgid())], cred
+    # Python's socket timeout wrapper can call poll() before recvmsg()
+    # even when MSG_DONTWAIT is set; make the socket itself nonblocking.
+    zero_receiver.setblocking(False)
     try:
-        zero_receiver.recvmsg(64,64,socket.MSG_DONTWAIT)
+        zero_receiver.recvmsg(64,64)
     except BlockingIOError:
         pass
     else:
