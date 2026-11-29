@@ -1199,8 +1199,13 @@ static uint64_t netlink_rx_execute(const struct nas_netlink_rx_snapshot *p) {
             bool origin_valid=(record_group==1U && !origin_pid &&
                                !real_sender[0] && !real_sender[1] &&
                                !real_sender[2]) ||
-                              (record_group==2U && origin_pid!=0U &&
-                               real_sender[0]==origin_pid);
+                              ((record_group==0U || record_group==2U) &&
+                               origin_pid!=0U && real_sender[0]!=0U &&
+                               real_sender[1]==0U);
+            /* For userspace netlink, origin_pid is a bound socket PORT,
+             * not the thread group ID. eudevd's worker checks the exact
+             * trusted manager port, while SCM_CREDENTIALS contains the
+             * separately captured actual sender Task PID/UID/GID. */
             if(subscribed && origin_valid && origin_group==record_group) {
                 if(p->msg.control && p->msg.controllen>=32U) {
                     uint8_t cmsg[32]={0};
