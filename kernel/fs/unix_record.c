@@ -4,12 +4,14 @@
  * No address is considered valid after its owning File has been recycled. */
 #include "unix_record.h"
 #include "file_ops.h"
+#include "syscall.h"
 #include "lookup.h"
 #include "../fd.h"
 #include "../task.h"
 #include "../mm/heap.h"
 #include "../lib/string.h"
 #include "../errno.h"
+#include "../panic.h"
 #define RECORD_BYTES 1024U
 #define RECORD_QUEUE 8U
 #define RECORD_ACCEPT 16U
@@ -19,6 +21,7 @@
 enum {R_NEW=0,R_BOUND,R_LISTEN,R_CONNECTED};
 struct record_message {
     uint16_t length,source_length;
+    uint32_t credentials[3];
     uint8_t source[109],data[RECORD_BYTES];
 };
 struct record_socket {
@@ -29,7 +32,7 @@ struct record_socket {
     struct record_message *messages[RECORD_QUEUE];
     uint8_t name[109],peer_name[109];
     unsigned name_len,peer_name_len,planned,done;
-    bool abstract,reuseaddr;
+    bool abstract,reuseaddr,passcred;
     struct nas_vfs_path bound;
 };
 static const struct nas_file_ops ops;
@@ -178,6 +181,12 @@ int nas_unix_record_accept(unsigned slot,unsigned *new_slot) {
     s->accept_count--;
     return 0;
 }
+int nas_unix_record_passcred(unsigned slot,bool set,bool value) {
+    struct record_socket *s=at(slot);
+    if(!s)return -EBADF;
+    if(set)s->passcred=value;
+    return s->passcred?1:0;
+}
 int nas_unix_record_reuseaddr(unsigned slot,bool set,bool value) {
     struct record_socket *s=at(slot);
     if(!s)return -EBADF;
@@ -215,6 +224,9 @@ static int64_t queue_send(unsigned slot,struct record_socket *dst,
     struct record_message *m=nas_heap_calloc(1,sizeof(*m));
     if(!m)return -ENOMEM;
     m->length=(uint16_t)length;
+    m->credentials[0]=(uint32_t)nas_current_task->tgid;
+    m->credentials[1]=nas_current_task->credentials.ruid;
+    m->credentials[2]=nas_current_task->credentials.rgid;
     m->source_length=(uint16_t)sender->name_len;
     memcpy(m->data,bytes,length);
     if(m->source_length)memcpy(m->source,sender->name,m->source_length);
@@ -279,12 +291,14 @@ static uint64_t record_write(unsigned slot,const uint8_t *buf,uint64_t length) {
 }
 int64_t nas_unix_record_recvfrom(unsigned slot,uint8_t *data,unsigned cap,
                                   bool peek,uint8_t source[110],
-                                  unsigned *source_len,unsigned *original_len) {
+                                  unsigned *source_len,unsigned *original_len,
+                                  uint32_t credentials[3]) {
     struct record_socket *s=at(slot);
     if(!s)return -EBADF;
     if(!s->count)return -EAGAIN;
     const struct record_message *m=s->messages[s->head];
     if(original_len)*original_len=m->length;
+    if(credentials)memcpy(credentials,m->credentials,sizeof(m->credentials));
     if(source_len)*source_len=m->source_length;
     if(source) {
         source[0]=1U;source[1]=0;
@@ -322,7 +336,7 @@ static void record_release(unsigned slot) {
         nas_fs_drop_kernel_description(s->accept[index]);
     }
     if(s->bound.dentry && nas_vfs_path_put(&s->bound))
-        return; /* Mount lease is corrupted; do not reuse its storage. */
+        nas_fail("record socket final bound Path pin corrupted");
     (void)nas_heap_free(s);
 }
 static const struct nas_file_ops ops={
