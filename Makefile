@@ -196,7 +196,7 @@ ifeq ($(NAS_ENABLE_VIRTIO_GPU),1)
 CFLAGS += -DNAS_ENABLE_VIRTIO_GPU=1 -I ports/linux-virtgpu/include -I third_party/linux-virtgpu/include/uapi
 endif
 # EXPERIMENT ONLY: original TGOSKits DRM Rust archive is linked into the
-# actual NaSeed x86-64 kernel and called at DRM device registration.
+# real NaSeed kernel on the selected ISA (native RV/ARM use the native builder).
 # Never combine this ABI probe with a second driver owner or 3D advertising.
 TGOS_FFI_ARCHIVE :=
 ifeq ($(NAS_EXPERIMENT_TGOS_DRM_FFI),1)
@@ -204,7 +204,14 @@ ifneq ($(NAS_ENABLE_VIRTIO_GPU),1)
 $(error TGOS original-DRM FFI link test requires NAS_ENABLE_VIRTIO_GPU=1)
 endif
 CFLAGS += -DNAS_EXPERIMENT_TGOS_DRM_FFI=1
-TGOS_FFI_ARCHIVE := build/tgos-rust-target/x86_64-unknown-none/release/libnaseed_tgoskits_drm_ffi.a
+TGOS_RUST_TARGET := x86_64-unknown-none
+ifeq ($(ARCH),riscv64)
+TGOS_RUST_TARGET := riscv64gc-unknown-none-elf
+endif
+ifeq ($(ARCH),aarch64)
+TGOS_RUST_TARGET := aarch64-unknown-none
+endif
+TGOS_FFI_ARCHIVE := build/tgos-rust-target/$(TGOS_RUST_TARGET)/release/libnaseed_tgoskits_drm_ffi.a
 endif
 # A SEPARATE real-device experiment: original TGOSKits Rust virtio-gpu owns
 # the single QEMU GPU transport; the original NaSeed 2D owner is not bound.
@@ -262,10 +269,11 @@ CFLAGS += -DNAS_ENABLE_LWIP=1 -I ports/lwip/include -I third_party/lwip/src/incl
 # Nothing changes on the normal VirtIO GPU/2D builds.
 NAS_KERNEL_LINKER := kernel/arch/$(ARCH)/linker.ld
 ifeq ($(NAS_EXPERIMENT_TGOS_DRM_FFI),1)
-ifneq ($(ARCH),x86_64)
-$(error TGOS original Rust DRM FFI experiment is x86_64-only until independently validated)
-endif
+ifeq ($(ARCH),x86_64)
 NAS_KERNEL_LINKER := ports/tgoskits-drm-ffi/kernel-x86_64-ffi.ld
+endif
+# Native RISC-V/AArch64 builds select their own GOT-preserving linker script
+# in build-native-full.sh, not the x86-64 high-half ELF layout.
 endif
 LDFLAGS := -m elf_x86_64 -nostdlib -static -z max-page-size=0x1000 \
  -z noexecstack -T $(NAS_KERNEL_LINKER)
@@ -880,7 +888,7 @@ $(KERNEL): $(OUT)/driver_bus.o $(OUT)/driver_irq.o $(OUT)/driver_chrdev.o $(OUT)
 # are not skipped and a missing upstream symbol fails the *real* kernel link.
 ifeq ($(NAS_EXPERIMENT_TGOS_DRM_FFI),1)
 $(TGOS_FFI_ARCHIVE): scripts/build-tgoskits-drm-ffi.sh ports/tgoskits-drm-ffi/src/lib.rs ports/tgoskits-drm-ffi/Cargo.toml ports/tgoskits-drm-ffi/src/gpu.rs
-	sh scripts/build-tgoskits-drm-ffi.sh
+	sh scripts/build-tgoskits-drm-ffi.sh "$(ARCH)"
 $(KERNEL): $(TGOS_FFI_ARCHIVE)
 endif
 
