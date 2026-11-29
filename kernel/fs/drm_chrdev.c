@@ -534,6 +534,10 @@ static uint64_t render_gem_close(unsigned slot,uint64_t arg) {
     if(!nas_user_read_bytes(arg,(uint8_t *)&req,sizeof(req)))
         return (uint64_t)-EFAULT;
     if(req.pad)return (uint64_t)-EINVAL;
+    /* This File's KMS framebuffer retains the resource until RMFB (or
+     * final File close). Never unref the upstream host BO mid-scanout. */
+    if(nas_drm_kms_gpu_bo_pinned(slot,req.handle))
+        return (uint64_t)-EBUSY;
     return (uint64_t)(int64_t)
         nas_tgos_original_gpu_render_resource_close((uint32_t)slot,
                                                      req.handle);
@@ -659,15 +663,18 @@ void nas_drm_chrdev_release(unsigned slot) {
     }
 #endif
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
-    /* Retire original host DMA/fences before dropping KMS/GEM frames.
-     * Render-node teardown already follows this order. */
+    /* First retire all KMS framebuffer pins, including pending GPU copy
+     * references, BEFORE upstream RESOURCE_UNREF can retire host DMA. */
+    nas_drm_kms_release(slot);
     int rc=nas_tgos_original_gpu_render_close((uint32_t)slot);
     if(rc) {
         nas_print("[TGOS PRIMARY GPU CONTEXT RETIRE FAIL] code=");
         nas_dec((uint64_t)(-(int64_t)rc));nas_print("\n");
     }
 #endif
+#if !defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
     nas_drm_kms_release(slot);
+#endif
     nas_drm_gem_file_release(slot);
 }
 uint64_t nas_drm_chrdev_ioctl(uint64_t fd,uint64_t request,uint64_t user_arg) {
