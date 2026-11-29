@@ -24,6 +24,8 @@ ENV.update({
     "LIBGL_ALWAYS_SOFTWARE": "0",
     "MESA_LOADER_DRIVER_OVERRIDE": "virtio_gpu",
     "EGL_PLATFORM": "gbm",
+    "GDK_BACKEND": "wayland",
+    "GTK_USE_PORTAL": "0",
     "NO_AT_BRIDGE": "1",
 })
 ENV.pop("DISPLAY", None)
