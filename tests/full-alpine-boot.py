@@ -92,10 +92,17 @@ with log.open("w") as output:
             "udevadm info --query=property --name=/dev/input/event0 | grep -q ID_INPUT",
             "UDEV_REAL_DEVICE", required=False)
         if not udev_ok:
+            # Capture the exact upstream OpenRC error, original daemon error
+            # and actual sysfs device state instead of attributing all failures
+            # to absent devtmpfs or to a simulated event property.
             run("cat /proc/filesystems; cat /proc/mounts; ls -l /dev/input; "
-                "cat /proc/net/uevent 2>/dev/null; "
+                "ls -l /sys/class/input/; "
                 "udevadm info --query=property --name=/dev/input/event0 2>&1; "
-                "rc-status -a; true", "UDEV_FAILURE_DIAG", 40, required=False)
+                "rc-service udev start 2>&1; "
+                "rc-status -a; "
+                "command -v udevd; "
+                "timeout 8 udevd --debug --resolve-names=never 2>&1; "
+                "true", "UDEV_FAILURE_DIAG", 90, required=False)
         seatd_ok = run("rc-status -a; rc-service seatd status", "SEATD", required=False)
         system_dbus_ok = run("rc-service dbus status", "SYSTEM_DBUS", required=False)
         if not system_dbus_ok:
