@@ -14,6 +14,10 @@
 #include "../lib/string.h"
 #include "../errno.h"
 #include "../fd.h"
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+#include "syscall.h"
+#include "file_ops.h"
+#endif
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
@@ -34,6 +38,25 @@ struct gem_object {
     bool handle_live,tgos_image;
 };
 static struct gem_object objects[GEM_MAX_OBJECTS];
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+#define GEM_IMPORT_MAX 64U
+struct gem_import {
+    struct gem_object *source;
+    uint32_t handle;
+    unsigned slot;
+    bool live;
+};
+/* Imports own both physical GEM and the ORIGINAL GPU OpenFile until their
+ * last handle disappears. The source File must remain alive while any
+ * QEMU resource references its fence/DMA backing. */
+static struct gem_import imports[GEM_IMPORT_MAX];
+static struct gem_import *find_import(unsigned slot,uint32_t handle) {
+    for(unsigned i=0;i<GEM_IMPORT_MAX;i++)
+        if(imports[i].live && imports[i].slot==slot &&
+           imports[i].handle==handle)return &imports[i];
+    return NULL;
+}
+#endif
 /* In the opt-in TGOS GPU owner, original VirGL's per-file BO slots
  * occupy handles 1..16. Reserve that range before allocating dumb GEM
  * objects on card0 so Mesa GBM and KMS can share one file without two
@@ -54,6 +77,23 @@ static struct gem_object *find_handle(unsigned slot,uint32_t handle) {
     }
     return NULL;
 }
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+static struct gem_object *find_any(unsigned slot,uint32_t handle) {
+    struct gem_object *o=find_handle(slot,handle);
+    if(o)return o;
+    struct gem_import *entry=find_import(slot,handle);
+    return entry?entry->source:NULL;
+}
+static void import_drop(struct gem_import *entry) {
+    if(!entry || !entry->live)__builtin_trap();
+    struct gem_object *o=entry->source;
+    unsigned source_slot=o->owner_slot;
+    *entry=(struct gem_import){0};
+    /* The pin belongs to the imported GEM handle, not its numeric value. */
+    o->vm.put(o);
+    nas_fs_drop_kernel_description(source_slot);
+}
+#endif
 static void object_put(struct gem_object *o) {
     if(!o || !o->refs)__builtin_trap();
     if(--o->refs)return;
@@ -174,12 +214,102 @@ int nas_drm_gem_tgos_image_info(unsigned slot,uint32_t handle,
                                 uint32_t *width,uint32_t *height) {
     if(!width || !height)return -EINVAL;
     *width=0;*height=0;
-    struct gem_object *o=find_handle(slot,handle);
+    struct gem_object *o=
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+        find_any(slot,handle);
+#else
+        find_handle(slot,handle);
+#endif
     if(!o || !o->tgos_image)return -ENOENT;
     *width=o->image_width;
     *height=o->image_height;
     return 0;
 }
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+int nas_drm_gem_tgos_image_source(unsigned slot,uint32_t handle,
+                                  uint32_t *source_slot,uint32_t *source_handle) {
+    if(!source_slot || !source_handle)return -EINVAL;
+    *source_slot=0;*source_handle=0;
+    struct gem_object *o=find_any(slot,handle);
+    if(!o || !o->tgos_image)return -ENOENT;
+    *source_slot=(uint32_t)o->owner_slot;
+    *source_handle=o->handle;
+    return 0;
+}
+static bool is_dmabuf_slot(unsigned slot) {
+    return slot<NAS_OPEN_FILE_LIMIT &&
+        nas_open_files[slot].ops==nas_fs_ops_for_kind(FD_GPU_DMABUF);
+}
+/* Only the actual original 3D resource has a valid DRI texture and
+ * VMA-backed backing. Do not advertise PRIME on CPU dumb GEM buffers. */
+int nas_drm_gem_dmabuf_export(unsigned source_slot,uint32_t handle,
+                              unsigned dmabuf_slot) {
+    if(!is_dmabuf_slot(dmabuf_slot))return -EBADF;
+    struct gem_object *o=find_handle(source_slot,handle);
+    if(!o || !o->tgos_image || !handle || handle>16U)return -EINVAL;
+    if(nas_open_files[dmabuf_slot].private.provider)return -EBUSY;
+    if(!nas_fd_hold_description(source_slot))return -EBUSY;
+    if(!o->vm.get(o)) {
+        nas_fs_drop_kernel_description(source_slot);
+        return -EBUSY;
+    }
+    nas_open_files[dmabuf_slot].private.provider=o;
+    return 0;
+}
+void nas_drm_gem_dmabuf_release(unsigned dmabuf_slot) {
+    if(dmabuf_slot>=NAS_OPEN_FILE_LIMIT)return;
+    struct gem_object *o=nas_open_files[dmabuf_slot].private.provider;
+    nas_open_files[dmabuf_slot].private.provider=NULL;
+    if(!o)return;
+    unsigned owner=o->owner_slot;
+    o->vm.put(o);
+    nas_fs_drop_kernel_description(owner);
+}
+int nas_drm_gem_dmabuf_import(unsigned dmabuf_slot,unsigned target_slot,
+                              uint32_t *out_handle) {
+    if(!out_handle || target_slot>=NAS_OPEN_FILE_LIMIT ||
+       !is_dmabuf_slot(dmabuf_slot))return -EINVAL;
+    *out_handle=0;
+    struct gem_object *o=nas_open_files[dmabuf_slot].private.provider;
+    if(!o || !o->refs || !o->tgos_image)return -ENOENT;
+    if(o->owner_slot==target_slot) {
+        if(!o->handle_live)return -ENOENT;
+        *out_handle=o->handle;
+        return 0;
+    }
+    for(unsigned i=0;i<GEM_IMPORT_MAX;i++) {
+        struct gem_import *e=&imports[i];
+        if(e->live && e->slot==target_slot && e->source==o) {
+            *out_handle=e->handle;return 0;
+        }
+    }
+    struct gem_import *entry=NULL;
+    for(unsigned i=0;i<GEM_IMPORT_MAX;i++)
+        if(!imports[i].live) {entry=&imports[i];break;}
+    if(!entry || next_handle==UINT32_MAX)return -ENOSPC;
+    if(!nas_fd_hold_description(o->owner_slot))return -EBUSY;
+    if(!o->vm.get(o)) {
+        nas_fs_drop_kernel_description(o->owner_slot);
+        return -EBUSY;
+    }
+    *entry=(struct gem_import){
+        .source=o,.slot=target_slot,.handle=next_handle++,.live=true
+    };
+    *out_handle=entry->handle;
+    return 0;
+}
+bool nas_drm_gem_tgos_external_pins(unsigned slot,uint32_t handle) {
+    struct gem_object *o=find_handle(slot,handle);
+    if(!o)return false;
+    for(unsigned i=0;i<GEM_IMPORT_MAX;i++)
+        if(imports[i].live && imports[i].source==o)return true;
+    for(unsigned i=0;i<NAS_OPEN_FILE_LIMIT;i++)
+        if(is_dmabuf_slot(i) &&
+           nas_open_files[i].private.provider==o)return true;
+    return false;
+}
+#endif
+
 int nas_drm_gem_tgos_backing_count(unsigned slot,uint32_t handle,
                                    uint32_t *out_count) {
     if(!out_count)return -EINVAL;
@@ -206,6 +336,10 @@ int nas_drm_gem_map_offset(unsigned slot,uint32_t handle,uint64_t *out) {
 }
 int nas_drm_gem_destroy(unsigned slot,uint32_t handle) {
     if(slot>=NAS_OPEN_FILE_LIMIT)return -EINVAL;
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+    struct gem_import *entry=find_import(slot,handle);
+    if(entry) {import_drop(entry);return 0;}
+#endif
     struct gem_object *o=find_handle(slot,handle);
     if(!o)return -EINVAL;
     o->handle_live=false;
@@ -232,7 +366,12 @@ int nas_drm_gem_pin_fb(unsigned slot,uint32_t handle,
                        uint32_t *pitch) {
     if(!out || !bytes || !pitch)return -EINVAL;
     *out=NULL;*bytes=0;*pitch=0;
-    struct gem_object *o=find_handle(slot,handle);
+    struct gem_object *o=
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+        find_any(slot,handle);
+#else
+        find_handle(slot,handle);
+#endif
     if(!o)return -ENOENT;
     if(!vm_get(o))return -EBUSY;
     *out=&o->vm;
@@ -262,6 +401,11 @@ int nas_drm_gem_copy_from(struct nas_vm_device *owner,uint64_t offset,
 }
 void nas_drm_gem_file_release(unsigned slot) {
     if(slot>=NAS_OPEN_FILE_LIMIT)return;
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+    for(unsigned i=0;i<GEM_IMPORT_MAX;i++)
+        if(imports[i].live && imports[i].slot==slot)
+            import_drop(&imports[i]);
+#endif
     for(unsigned i=0;i<GEM_MAX_OBJECTS;i++) {
         struct gem_object *o=&objects[i];
         if(o->handle_live && o->owner_slot==slot) {
