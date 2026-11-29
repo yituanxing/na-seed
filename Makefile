@@ -206,7 +206,7 @@ endif
 CFLAGS += -DNAS_EXPERIMENT_TGOS_DRM_FFI=1
 TGOS_RUST_TARGET := x86_64-unknown-none
 ifeq ($(ARCH),riscv64)
-TGOS_RUST_TARGET := riscv64gc-unknown-none-elf
+TGOS_RUST_TARGET := riscv64imac-unknown-none-elf
 endif
 ifeq ($(ARCH),aarch64)
 TGOS_RUST_TARGET := aarch64-unknown-none

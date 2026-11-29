@@ -27,7 +27,7 @@ jobs:
       matrix:
         include:
           - arch: riscv64
-            rust_target: riscv64gc-unknown-none-elf
+            rust_target: riscv64imac-unknown-none-elf
           - arch: aarch64
             rust_target: aarch64-unknown-none
     steps:
