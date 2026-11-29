@@ -47,12 +47,16 @@ extern bool nas_lwext4_async_runtime_passed(void);
 extern bool nas_lwext4_async_runtime_armed(void);
 extern void nas_lwext4_async_runtime_step(void);
 #endif
-#if defined(NAS_ENABLE_M179_FS_IRQ) || defined(NAS_ENABLE_EXTERNAL_EXT4_BOOT_ROOT)
+#if defined(NAS_ENABLE_M179_FS_IRQ) || defined(NAS_ENABLE_EXTERNAL_EXT4_BOOT_ROOT) || \
+    defined(NAS_ENABLE_LWEXT4)
 void nas_init_process_deferred_exit_service(void);
 static bool pid1_exit_waiting;
 #endif
-#ifdef NAS_ENABLE_EXTERNAL_EXT4_BOOT_ROOT
+#if defined(NAS_ENABLE_EXTERNAL_EXT4_BOOT_ROOT) || \
+    (defined(NAS_ENABLE_LWEXT4) && !defined(NAS_ENABLE_M179_FS_IRQ))
 static bool pid1_shutdown_quiesced;
+#endif
+#ifdef NAS_ENABLE_EXTERNAL_EXT4_BOOT_ROOT
 static uint64_t pid1_shutdown_signals;
 static uint32_t pid1_power_command;
 #ifdef NAS_ENABLE_H10_QEMU_E1000_USERLAND
@@ -122,7 +126,8 @@ static void deferred_lwext4_worker(void *context) {
     nas_lwext4_async_runtime_step();
 }
 #endif
-#if defined(NAS_ENABLE_M179_FS_IRQ) || defined(NAS_ENABLE_EXTERNAL_EXT4_BOOT_ROOT)
+#if defined(NAS_ENABLE_M179_FS_IRQ) || defined(NAS_ENABLE_EXTERNAL_EXT4_BOOT_ROOT) || \
+    defined(NAS_ENABLE_LWEXT4)
 static void deferred_pid1_exit(void *context) {
     (void)context;
     nas_init_process_deferred_exit_service();
@@ -221,7 +226,8 @@ static void init_deferred_services(void) {
                                     deferred_h15_ftdi_serial,NULL);
     if(rc)nas_fail("deferred FT232BM USB-serial RX registration failed");
 #endif
-#if defined(NAS_ENABLE_M179_FS_IRQ) || defined(NAS_ENABLE_EXTERNAL_EXT4_BOOT_ROOT)
+#if defined(NAS_ENABLE_M179_FS_IRQ) || defined(NAS_ENABLE_EXTERNAL_EXT4_BOOT_ROOT) || \
+    defined(NAS_ENABLE_LWEXT4)
     /* PID1 success requires the real filesystem worker's durable shutdown. */
     rc=nas_sched_register_deferred(NAS_SCHED_AFTER_WORKERS,
                                    deferred_pid1_exit,NULL);
@@ -447,7 +453,8 @@ void nas_init_process_terminated(uint32_t code,uint32_t signal) {
     if(signal)nas_fail("init terminated by default fatal signal");
     nas_print("[EXIT] user status=");nas_dec(code);nas_print("\n");
     if(code)nas_fail("userspace exited nonzero");
-#ifdef NAS_ENABLE_EXTERNAL_EXT4_BOOT_ROOT
+#if defined(NAS_ENABLE_EXTERNAL_EXT4_BOOT_ROOT) || \
+    (defined(NAS_ENABLE_LWEXT4) && !defined(NAS_ENABLE_M179_FS_IRQ))
     /* A detached watchdog, daemon or worker may outlive a successful PID1.
      * Do not unmount its /dev or ext4 beneath real live OpenFiles. The
      * final scheduler boundary has its own stack and can quiesce all user
@@ -487,8 +494,11 @@ void nas_init_process_terminated(uint32_t code,uint32_t signal) {
 #endif
 }
 
-#if defined(NAS_ENABLE_M179_FS_IRQ) || defined(NAS_ENABLE_EXTERNAL_EXT4_BOOT_ROOT)
+#if defined(NAS_ENABLE_M179_FS_IRQ) || defined(NAS_ENABLE_EXTERNAL_EXT4_BOOT_ROOT) || \
+    defined(NAS_ENABLE_LWEXT4)
 void nas_init_process_deferred_exit_service(void) {
+#if defined(NAS_ENABLE_EXTERNAL_EXT4_BOOT_ROOT) || \
+    (defined(NAS_ENABLE_LWEXT4) && !defined(NAS_ENABLE_M179_FS_IRQ))
 #ifdef NAS_ENABLE_EXTERNAL_EXT4_BOOT_ROOT
     if(pid1_power_command && !pid1_exit_waiting) {
         /* The real BusyBox shutdown parent never calls exit(2). Its legal
@@ -501,6 +511,7 @@ void nas_init_process_deferred_exit_service(void) {
                 nas_fail("original Alpine scheduler PID1 exit failed");
         }
     }
+#endif
     if(!pid1_exit_waiting)return;
     if(!pid1_shutdown_quiesced) {
         /* Bound to one Task-table scan and the normal SIGKILL exit_group
@@ -508,7 +519,11 @@ void nas_init_process_deferred_exit_service(void) {
         if(nas_signal_shutdown_users())
             nas_fail("PID1 deferred user Task quiescence failed");
         pid1_shutdown_quiesced=true;
+#ifdef NAS_ENABLE_EXTERNAL_EXT4_BOOT_ROOT
         nas_print("[M191 PID1 QUIESCED] no live non-init user Tasks\n");
+#else
+        nas_print("[LWEXT4 PID1 QUIESCED] no live non-init user Tasks\n");
+#endif
 #if defined(NAS_ENABLE_M179_FS_IRQ) && defined(NAS_ENABLE_M180_FS_USER_IRQ)
         /* M180 must not start durable teardown while orphaned user FDs
          * still pin pseudo mounts. Queue it only after quiescence. */

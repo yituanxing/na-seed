@@ -261,7 +261,7 @@ def run():
     # duplicate windows can occlude GTK's first mapped file manager.
     if Path("/root/tgos_weston_2d_apps.py").is_file():
         from tgos_weston_2d_apps import run_replay
-        run_replay(ENV, weston, app_window, require, show_file)
+        run_replay(ENV, weston, app_window, require, show_file, snapshot_fb)
         print("TGOS_WESTON_REAL_DESKTOP_APPLICATIONS_PASS", flush=True)
         time.sleep(6)
         require(weston.poll() is None,
