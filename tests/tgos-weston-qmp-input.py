@@ -81,12 +81,17 @@ class QMP:
                 self.relative(axis, delta)
                 distance -= delta
         time.sleep(0.45)
-        for down in (True, False):
-            self.call("input-send-event", {"events": [{
-                "type": "btn", "data": {"button": "left", "down": down},
-            }]})
-            time.sleep(0.13)
-        time.sleep(0.55)
+        # A Wayland compositor is not required to focus a new window merely
+        # because it mapped. The already-verified native DRM regression
+        # similarly uses bounded, repeated physical clicks for this reason.
+        for attempt in range(3):
+            for down in (True, False):
+                self.call("input-send-event", {"events": [{
+                    "type": "btn", "data": {"button": "left", "down": down},
+                }]})
+                time.sleep(0.13)
+            time.sleep(0.85)
+            print(f"TGOS_WESTON_2D_APPS_HOST_QMP_FOCUS_CLICK_{attempt+1}", flush=True)
         print("TGOS_WESTON_2D_APPS_HOST_QMP_MOUSE_FOCUS_SENT", flush=True)
 
     def key(self, name, down):
@@ -118,6 +123,13 @@ def main():
         raise SystemExit("usage: tgos-weston-qmp-input.py QMP_SOCKET editor|folder")
     socket_path, phase = sys.argv[1:]
     with QMP(socket_path) as qmp:
+        try:
+            mice = qmp.call("query-mice")
+            print("TGOS_WESTON_2D_APPS_HOST_QMP_MICE: " + repr(mice),
+                  flush=True)
+        except RuntimeError as error:
+            print("TGOS_WESTON_2D_APPS_HOST_QMP_MICE_UNAVAILABLE: "
+                  + str(error), flush=True)
         if phase == "editor":
             # Focus the real GTK text area with QEMU VirtIO mouse hardware,
             # then drive the keyboard. Mere top-level mapping is not focus.
