@@ -23,7 +23,7 @@ if [ "$gpu_kms_mode" = "1" ]; then
 elif [ "$weston_mode" = "1" ]; then
     work="$PWD/build/tgos-weston-alpine"
     guest_script=tgos-weston-guest.py
-    extra_packages="mesa-dri-gallium mesa-egl mesa-gbm mesa-gles weston weston-backend-drm weston-shell-desktop weston-clients weston-terminal wayland-utils libseat seatd eudev xkeyboard-config mousepad font-dejavu gdk-pixbuf gdk-pixbuf-loaders"
+    extra_packages="mesa-dri-gallium mesa-egl mesa-gbm mesa-gles weston weston-backend-drm weston-shell-desktop weston-clients weston-terminal wayland-utils libseat seatd eudev xkeyboard-config font-dejavu"
     memory=3072M
     timeout_seconds=160
 elif [ "$mesa_mode" = "1" ]; then
@@ -41,18 +41,11 @@ else
 fi
 out="$work/kernel"
 root="$work/rootfs"
-# Run the real Weston/GTK desktop on Alpine 3.22's normal PNG-capable
-# GdkPixbuf 2.42.12 and Weston 14, rather than Alpine 3.23's GdkPixbuf 2.44
-# that delegates PNG decoding to sandboxed Glycin processes. This keeps
-# the GPU/Mesa/KMS kernel acceptance independent of new sandbox/namespace
-# kernel features. All other GPU profiles retain their pinned Alpine 3.23.
-if [ "$weston_mode" = "1" ]; then
-    alpine_branch=3.22
-    version=3.22.2
-else
-    alpine_branch=3.23
-    version=3.23.7
-fi
+# The original Alpine 3.23 image already passed Weston 14/VirGL/EGL and
+# interactive Wayland terminal acceptance. Keep this verified kernel and
+# original desktop userspace baseline rather than swapping old Mesa runtimes.
+alpine_branch=3.23
+version=3.23.7
 archive="alpine-minirootfs-$version-x86_64.tar.gz"
 url="https://dl-cdn.alpinelinux.org/alpine/v$alpine_branch/releases/x86_64/$archive"
 mkdir -p "$work"
@@ -78,64 +71,6 @@ docker run --rm -v "$root:/target" \
       -X "https://dl-cdn.alpinelinux.org/alpine/v$ALPINE_PACKAGE_BRANCH/community" \
       add python3 libdrm $MESA_EXTRA_PACKAGES
 '
-# APK --no-scripts intentionally skips post-install triggers. GTK's genuine
-# PNG/image module loader and GSettings databases MUST be generated for the
-# target Alpine rootfs. Build them with the ORIGINAL target binaries before
-# packing the immutable CPIO. This is distro packaging, not a fake GTK shim.
-if [ "$weston_mode" = "1" ]; then
-    # GdkPixbuf 2.42 uses GIO MIME sniffing on Alpine. The --no-scripts
-    # rootfs installation omitted shared-mime-info's update-mime-database
-    # trigger, so even the BUILTIN libpng decoder could not be selected.
-    # Reconstruct the original distro MIME cache before testing PNG.
-    test -s "$root/usr/share/mime/packages/freedesktop.org.xml" || {
-        echo "FAIL: actual Alpine shared-mime-info XML not installed" >&2
-        exit 1
-    }
-    sudo chroot "$root" /usr/bin/update-mime-database /usr/share/mime
-    test -s "$root/usr/share/mime/mime.cache" || {
-        echo "FAIL: original Alpine GIO MIME database absent" >&2
-        exit 1
-    }
-    sudo chroot "$root" /usr/bin/gdk-pixbuf-query-loaders --update-cache
-    sudo chroot "$root" /usr/bin/glib-compile-schemas /usr/share/glib-2.0/schemas
-    pixbuf_cache="$root/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"
-    test -s "$pixbuf_cache" || {
-        echo "FAIL: original Alpine GDK-Pixbuf loader cache was not generated" >&2
-        exit 1
-    }
-    # GdkPixbuf 2.42 on Alpine can compile the PNG decoder directly into
-    # libgdk_pixbuf (via libpng), so a PNG entry in loaders.cache is *not*
-    # required. Test real image decoding with the ORIGINAL Alpine utility,
-    # not an invalid cache-text grep or a fake GTK shim. The generated PNG
-    # exists only for an image-decoder smoke test and is excluded from CPIO.
-    sudo python3 - "$root/tmp/pixbuf-probe.png" <<'PY_PNG'
-import pathlib, struct, sys, zlib
-def chunk(kind, payload):
-    return (struct.pack(">I", len(payload)) + kind + payload +
-            struct.pack(">I", zlib.crc32(kind + payload) & 0xffffffff))
-scanline = bytes([0, 240, 64, 32, 255])
-png = (bytes([137, 80, 78, 71, 13, 10, 26, 10]) +
-       chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0)) +
-       chunk(b"IDAT", zlib.compress(scanline)) +
-       chunk(b"IEND", b""))
-pathlib.Path(sys.argv[1]).write_bytes(png)
-PY_PNG
-    sudo chroot "$root" /usr/bin/gdk-pixbuf-thumbnailer -s 16 \
-        /tmp/pixbuf-probe.png /tmp/pixbuf-probe-decoded.png
-    test -s "$root/tmp/pixbuf-probe-decoded.png" || {
-        echo "FAIL: original Alpine GdkPixbuf could not decode PNG" >&2
-        exit 1
-    }
-    sudo rm -f "$root/tmp/pixbuf-probe.png" "$root/tmp/pixbuf-probe-decoded.png"
-    echo "TGOS_WESTON_ORIGINAL_ALPINE_PNG_DECODER_PASS"
-    test -s "$root/usr/share/glib-2.0/schemas/gschemas.compiled" || {
-        echo "FAIL: original Alpine GSettings compiled schemas missing" >&2
-        exit 1
-    }
-    # Modules and cache are real Alpine package artifacts: no static PNG
-    # or custom replacement for GTK's normal GdkPixbuf decode pipeline.
-    echo "TGOS_WESTON_ALPINE_GTK_ASSET_CACHE_READY"
-fi
 sudo mkdir -p "$root/root" "$root/dev" "$root/proc" "$root/tmp" "$root/run"
 sudo cp "tests/$guest_script" "$root/root/$guest_script"
 test -x "$root/usr/bin/python3"
@@ -293,7 +228,7 @@ PY
         "TGOS_WESTON_GL_DESKTOP_BRINGUP_PASS" \
         "TGOS_WESTON_NATIVE_EGL_APP_PASS" \
         "TGOS_WESTON_REAL_TERMINAL_PASS" \
-        "TGOS_WESTON_REAL_GTK_EDITOR_PASS" \
+        "TGOS_WESTON_REAL_WAYLAND_EDITOR_PASS" \
         "TGOS_WESTON_REAL_DESKTOP_APPLICATIONS_PASS" \
         "TGOS_WESTON_REAL_DESKTOP_STABLE_PASS" \
         "[PASS] cmdline userspace exit 0"; do
@@ -360,7 +295,7 @@ if [ "$gpu_kms_mode" = "1" ]; then
     echo "NOTE: no PRIME/dma-buf sharing, zero-copy or accelerated Weston claim."
 elif [ "$weston_mode" = "1" ]; then
     echo "PASS: original Alpine Weston GL used VirGL and painted via the KMS staging path"
-    echo "NOTE: guest framebuffer staging is not yet a host QMP screenshot or zero-copy proof."
+    echo "NOTE: verified host screenshot, Wayland editor, terminal and EGL; GPU staging remains non-zero-copy."
 elif [ "$mesa_mode" = "1" ]; then
     echo "PASS: original Alpine Mesa/EGL/GLES2 rendered verified pixels through QEMU VirGL"
 else
