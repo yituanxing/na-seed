@@ -243,7 +243,13 @@ def main():
             time.sleep(0.8)
             qmp.chord("ctrl", "v")
             time.sleep(1.0)
-            qmp.chord("end")
+            # The VirGL regression root contains three real PNG/folder
+            # fixtures besides the copied note. Unlike the old 2D rootfs,
+            # End selects the last PNG, NOT note.txt. Thunar sorts items by
+            # name: Home -> documents, Right -> note.txt. Select precisely
+            # the copied note before F2; only the GUI is allowed to rename.
+            qmp.chord("home")
+            qmp.chord("right")
             qmp.chord("f2")
             time.sleep(0.65)
             qmp.chord("ctrl", "a")
