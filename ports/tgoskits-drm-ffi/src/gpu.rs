@@ -303,11 +303,7 @@ static RENDER_CONTEXTS: [AtomicBool; RENDER_SLOTS] =
 // This is a bounded *transitional* NaSeed File -> original GPU resource
 // adapter. Original axdrm GEM/refcount/VM ownership is still required for
 // arbitrary Mesa BO allocation and mapping. No copied GPU command engine.
-// Original bounded 16-slot adapter was exhausted by simultaneously running
-// unmodified Alpine GTK/VTE clients. 64 slots remain strictly File-local:
-// each BO has its own GPU resource, GEM page refs, mmap pins and fence-driven
-// teardown. Resource IDs encode an 8-bit handle, so stay <= 255.
-const BO_PER_FILE: usize = 64;
+const BO_PER_FILE: usize = 16;
 static RENDER_BO_SIZE: [AtomicU32; RENDER_SLOTS * BO_PER_FILE] =
     [const { AtomicU32::new(0) }; RENDER_SLOTS * BO_PER_FILE];
 // Keep shape facts for validating guest-supplied 3D transfers before

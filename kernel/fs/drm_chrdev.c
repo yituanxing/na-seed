@@ -39,9 +39,7 @@ extern int nas_tgos_drm_check_original_abi(void);
 #define NAS_DRM_IOCTL_VIRTGPU_EXECBUFFER UINT32_C(0xc0406442)
 #define NAS_DRM_IOCTL_VIRTGPU_WAIT UINT32_C(0xc0086448)
 #define NAS_TGOS_MAX_RENDER_COMMAND (1024U*1024U)
-/* Bound EXECBUFFER's real user BO list to the same per-File GPU table
- * capacity as the original TGOSKits adapter (64). No fabricated handles. */
-#define NAS_TGOS_MAX_RENDER_BOS 64U
+#define NAS_TGOS_MAX_RENDER_BOS 16U
 #define NAS_DRM_IOCTL_VIRTGPU_RESOURCE_CREATE UINT32_C(0xc0386444)
 #define NAS_DRM_IOCTL_VIRTGPU_RESOURCE_INFO UINT32_C(0xc0106445)
 #define NAS_DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST UINT32_C(0xc02c6446)
