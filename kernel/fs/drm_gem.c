@@ -29,7 +29,9 @@ struct gem_object {
     uint64_t size,rounded_bytes,mmap_offset;
     uint32_t handle,pitch;
     unsigned pages,owner_slot,refs;
-    bool handle_live;
+    /* Only valid for TGOSKits 2D image resources, never for dumb GEM. */
+    uint32_t image_width,image_height;
+    bool handle_live,tgos_image;
 };
 static struct gem_object objects[GEM_MAX_OBJECTS];
 /* In the opt-in TGOS GPU owner, original VirGL's per-file BO slots
@@ -149,6 +151,33 @@ int nas_drm_gem_tgos_backing_create(unsigned slot,uint32_t handle,uint32_t bytes
     struct gem_object *o=find_handle(slot,created.handle);
     if(!o || o->size!=bytes || o->pitch!=bytes)__builtin_trap();
     o->handle=handle;
+    return 0;
+}
+/* A Rust-created, real VirGL 2D resource can also be a KMS framebuffer
+ * after host transfer has retired its fence. The image layout is set while
+ * still exclusively owned by the creating OpenFile, before the resource is
+ * exposed to userspace. Physical GEM backing remains page rounded. */
+int nas_drm_gem_tgos_image_layout(unsigned slot,uint32_t handle,
+                                  uint32_t width,uint32_t height,
+                                  uint32_t pitch) {
+    struct gem_object *o=find_handle(slot,handle);
+    if(!o || o->tgos_image || !width || !height || !pitch ||
+       width>UINT32_MAX/4U || pitch!=width*4U ||
+       (uint64_t)pitch*height>o->size)return -EINVAL;
+    o->pitch=pitch;
+    o->image_width=width;
+    o->image_height=height;
+    o->tgos_image=true;
+    return 0;
+}
+int nas_drm_gem_tgos_image_info(unsigned slot,uint32_t handle,
+                                uint32_t *width,uint32_t *height) {
+    if(!width || !height)return -EINVAL;
+    *width=0;*height=0;
+    struct gem_object *o=find_handle(slot,handle);
+    if(!o || !o->tgos_image)return -ENOENT;
+    *width=o->image_width;
+    *height=o->image_height;
     return 0;
 }
 int nas_drm_gem_tgos_backing_count(unsigned slot,uint32_t handle,
