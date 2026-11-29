@@ -9,6 +9,7 @@ on:
       - "kernel/fs/procfs.c"
       - "kernel/fs/epoll.c"
       - "kernel/fs/socket_syscall.c"
+      - "ports/lwip/netconn_bridge.h"
       - "kernel/task.h"
       - "tests/native-desktop.sh"
       - ".github/workflows/native-virgl-fiveapps.yml"
