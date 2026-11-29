@@ -70,6 +70,7 @@ jobs:
             build/tgos-weston-alpine/ext4-note.txt
             build/tgos-weston-alpine/ext4-archive.txt
             build/tgos-weston-alpine/qmp-first.log
+            build/tgos-weston-alpine/qmp-reopen-visible.xwd
             build/tgos-weston-alpine/weston-desktop-first.ppm
             build/tgos-weston-alpine/weston-desktop.ppm
             build/tgos-weston-alpine/weston-desktop.xwd

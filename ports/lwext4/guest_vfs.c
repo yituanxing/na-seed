@@ -23,7 +23,7 @@ static const char orphan_digits[]="0123456789abcdef";
  * VFS attachment pin, upstream journal error and physical final flush.
  * Diagnostics never change ownership or downgrade a failed unmount. */
 static int ext_unmount_issue(const char *stage,int rc) {
-#ifdef NAS_ENABLE_M191_ALPINE_ROOT
+#if defined(NAS_ENABLE_M191_ALPINE_ROOT) || defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
     if(rc) {
         extern void nas_print(const char *);
         extern void nas_dec(uint64_t);

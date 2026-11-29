@@ -193,7 +193,8 @@ desktop_snapshot_pid=""
 # or stale monitor socket to satisfy an independent-boot assertion.
 rm -f "$work/weston-desktop.ppm" "$work/weston-desktop.xwd" \
       "$work/qmp-input.log" "$work/desktop-qmp.sock" \
-      "$work/desktop-monitor.sock" "$work/weston-monitor.log"
+      "$work/desktop-monitor.sock" "$work/weston-monitor.log" \
+      "$work/qmp-reopen-visible.xwd"
 if [ "$weston_mode" = "1" ]; then
     test -n "${DISPLAY:-}" || {
         echo "FAIL: Weston host screenshot requires DISPLAY from outer Xvfb" >&2
@@ -208,6 +209,7 @@ if [ "$weston_mode" = "1" ]; then
         qmp_editor_sent=0
         qmp_folder_sent=0
         qmp_reopen_sent=0
+        reopen_snapshot_taken=0
         while [ "$counter" -lt 8000 ]; do
             # Only actual guest process failure causes early HMP quit;
             # never treat a QEMU monitor 'quit' as a passing guest exit.
@@ -229,6 +231,15 @@ if [ "$weston_mode" = "1" ]; then
                             exit 1
                         }
                         qmp_reopen_sent=1
+                    fi
+                    if [ "$qmp_reopen_sent" = "1" ] &&
+                       [ "$reopen_snapshot_taken" = "0" ] &&
+                       grep -Fq "TGOS_WESTON_EXT4_REOPEN_WINDOW_VISIBLE_PASS" "$work/serial.log"; then
+                        xwd -root -silent -display "$DISPLAY" \
+                            -out "$work/qmp-reopen-visible.xwd" || exit 1
+                        reopen_snapshot_taken=1
+                        echo "TGOS_WESTON_EXT4_HOST_REOPEN_SCREEN_CAPTURED" \
+                            >> "$work/qmp-input.log"
                     fi
                 else
                 if [ "$qmp_editor_sent" = "0" ] &&
@@ -421,12 +432,22 @@ PY
             for marker in \
                 "TGOS_WESTON_EXT4_PHYSICAL_DISK_PASS phase=reopen" \
                 "TGOS_WESTON_EXT4_REOPEN_THUNAR_PASS" \
+                "TGOS_WESTON_EXT4_REOPEN_WINDOW_VISIBLE_PASS" \
+                "TGOS_WESTON_EXT4_GUI_SESSION_QUIESCED_PASS" \
                 "TGOS_WESTON_EXT4_GUI_REOPEN_PASS"; do
                 grep -Fq "$marker" "$work/serial.log" || {
                     echo "FAIL: reopened Alpine ext4 desktop missing $marker" >&2
                     exit 1
                 }
             done
+            grep -Fq "TGOS_WESTON_EXT4_HOST_REOPEN_SENT" "$work/qmp-input.log" || {
+                echo "FAIL: host did not physically send reopening key events" >&2
+                exit 1
+            }
+            test -s "$work/qmp-reopen-visible.xwd" || {
+                echo "FAIL: no host SDL screenshot of reopened original Mousepad" >&2
+                exit 1
+            }
         else
         for marker in \
             "TGOS_WESTON_EXT4_PHYSICAL_DISK_PASS phase=edit" \

@@ -82,7 +82,7 @@ static void m191_boot_fail(const char *phase,int code) {
 }
 #endif
 static bool boot_shutdown_failed(const char *stage,int code) {
-#ifdef NAS_EXTERNAL_EXT4_BOOT_ROOT
+#if defined(NAS_EXTERNAL_EXT4_BOOT_ROOT) || defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
     nas_print("[LWEXT4 SHUTDOWN ERROR] ");nas_print(stage);
     nas_print(" errno=");nas_dec((uint64_t)(code<0?-code:code));
     nas_print("\n");

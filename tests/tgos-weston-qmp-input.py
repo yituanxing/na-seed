@@ -229,6 +229,12 @@ def main():
             folder_frame = host_region_pixels(290, 770, 215, 460)
             qmp.chord("home")
             qmp.chord("ret")
+            if phase == "reopen":
+                # Do not guess a fixed Mousepad placement from one host ROI:
+                # guest KMS now verifies an actual new GTK window, and the
+                # host takes an independent SDL screenshot before shutdown.
+                print("TGOS_WESTON_EXT4_HOST_REOPEN_SENT", flush=True)
+                return
             stable = 0
             last = None
             ready = False
@@ -253,12 +259,6 @@ def main():
                   f"frames={attempt+1} delta={changed} drift={drift}",
                   flush=True)
             print("TGOS_WESTON_2D_GUI_NOTE_GUI_OPEN_SENT", flush=True)
-            if phase == "reopen":
-                # The second boot only OPENS the persisted document through
-                # the unmodified Thunar/MIME handler; it must not type a new
-                # test string or modify the ext4 file through the guest shell.
-                print("TGOS_WESTON_EXT4_HOST_REOPEN_SENT", flush=True)
-                return
             qmp.move_to(240, 180)
             qmp.click()
             time.sleep(0.6)

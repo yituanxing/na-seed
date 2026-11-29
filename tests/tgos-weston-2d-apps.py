@@ -9,6 +9,7 @@ is verified by tests/tgos-render-alpine.sh.
 """
 import os
 import select
+import signal
 import threading
 from pathlib import Path
 import shutil
@@ -77,7 +78,7 @@ def report_input_probe(stop, thread, counts, samples):
           f" sample_pointer={samples[1]!r}", flush=True)
 
 
-def run_replay(env, weston, app_window, require, show_file):
+def run_replay(env, weston, app_window, require, show_file, snapshot_fb):
     # The physical VirtIO-Blk/lwext4 backend already mounts an actual ext4
     # volume at /mnt.  A tmpfs test would lose the bytes after reboot and
     # could never prove real desktop persistence. Fail closed without it.
@@ -154,22 +155,60 @@ def run_replay(env, weston, app_window, require, show_file):
             "restarted original Alpine Thunar", ["thunar", str(base)],
             "EXT4_REOPEN_THUNAR", required_pixels=500, wait_seconds=75.0)
         # app_window already proved the original file manager is visible.
+        # Capture the true KMS framebuffer before QMP navigates in Thunar.
+        # A pidof hit alone does NOT prove the MIME-launched editor displayed.
+        before_open = snapshot_fb()
         print("TGOS_WESTON_EXT4_QMP_REOPEN_READY", flush=True)
-        deadline = time.monotonic() + 100
-        opened = False
+        deadline = time.monotonic() + 105
+        mousepad_pids = []
+        observed_pixels = 0
         while time.monotonic() < deadline:
             require(weston.poll() is None and thunar.poll() is None,
                     "rebooted Alpine GUI or compositor died before reopening")
-            if subprocess.run(["pidof", "mousepad"], capture_output=True,
-                              timeout=8).returncode == 0:
-                opened = True
-                break
+            pidof = subprocess.run(["pidof", "mousepad"], capture_output=True,
+                                   text=True, timeout=8)
+            if pidof.returncode == 0:
+                mousepad_pids = [int(x) for x in pidof.stdout.split()
+                                if x.isdigit()]
+                frame = snapshot_fb()
+                observed_pixels = sum(
+                    before_open[i:i+4] != frame[i:i+4]
+                    for i in range(0, len(frame), 4))
+                # Original Mousepad redraws >150k pixels in the established
+                # VirGL GUI test. The changed Thunar location bar/icons alone
+                # cannot satisfy this threshold.
+                if mousepad_pids and observed_pixels >= 50000:
+                    break
             time.sleep(0.5)
-        require(opened, "restarted Thunar did not open original Mousepad via GUI")
+        require(mousepad_pids and observed_pixels >= 50000,
+                "MIME-launched Mousepad never displayed a real new KMS window")
+        print("TGOS_WESTON_EXT4_REOPEN_MOUSEPAD_DISPLAY_CHANGED_PIXELS: "
+              + str(observed_pixels), flush=True)
+        print("TGOS_WESTON_EXT4_REOPEN_WINDOW_VISIBLE_PASS", flush=True)
+        # Leave the real window present long enough for host SDL/XWD
+        # verification, then perform normal GUI-session shutdown before
+        # the kernel's strict ext4 final-unmount/durability gate.
+        time.sleep(4)
         require(note.read_text().strip() == expected,
                 "rebooted original Mousepad did not preserve ext4 note bytes")
         require(archived.read_text().strip() == expected,
                 "rebooted desktop lost the physically renamed ext4 archive")
+        for pid in mousepad_pids:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        until = time.monotonic() + 25
+        while time.monotonic() < until:
+            alive = subprocess.run(["pidof", "mousepad"], capture_output=True,
+                                   timeout=8).returncode == 0
+            if not alive:
+                break
+            time.sleep(0.5)
+        require(not alive, "MIME-launched Mousepad still holds ext4 on shutdown")
+        thunar.terminate()
+        thunar.wait(timeout=15)
+        print("TGOS_WESTON_EXT4_GUI_SESSION_QUIESCED_PASS", flush=True)
         print("TGOS_WESTON_EXT4_GUI_REOPEN_PASS", flush=True)
         print("TGOS_WESTON_2D_APPS_REAL_DESKTOP_PASS", flush=True)
         print("TGOS_WESTON_2D_APPS_ALL_ORIGINAL_APPS_STABLE_PASS", flush=True)
