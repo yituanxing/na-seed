@@ -29,6 +29,14 @@ docker export "$cid" > "$work/installed-root.tar"
 sudo rm -rf "$root"
 mkdir -p "$root"
 sudo tar --numeric-owner -xf "$work/installed-root.tar" -C "$root"
+# Docker export includes the container sentinel /.dockerenv. It belongs to
+# the image-building *host*, not to the installed Alpine operating system.
+# If carried into the physical ext4, OpenRC classifies NaSeed as [DOCKER]
+# and deliberately skips the entire sysinit/udev chain. Remove the export
+# provenance only; leave stock OpenRC scripts and runtime rules untouched.
+sudo rm -f "$root/.dockerenv" "$root/run/.containerenv"
+test ! -e "$root/.dockerenv" && test ! -e "$root/run/.containerenv"
+echo "PASS: exported Alpine is a real installed OS, not a Docker container"
 sudo rm -f "$root/root/install-profile.sh"
 printf 'naseed-alpine\n' | sudo tee "$root/etc/hostname" >/dev/null
 # Preserve the stock Alpine OpenRC runlevels after Docker export.
