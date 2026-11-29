@@ -24,7 +24,12 @@ with tempfile.TemporaryDirectory(prefix="naseed-unix-",dir="/tmp") as directory:
                     assert accepted.recv(64)==b"first", "seqpacket boundary 1"
                     assert accepted.recv(64)==b"second", "seqpacket boundary 2"
                 else:
-                    assert accepted.recv(10)==b"firstsecond", "stream contents"
+                    received=b""
+                    while len(received)<11:
+                        piece=accepted.recv(11-len(received))
+                        assert piece, "premature stream EOF"
+                        received+=piece
+                    assert received==b"firstsecond", "stream contents"
             finally:
                 accepted.close()
         finally:
