@@ -1,9 +1,10 @@
 name: NaSeed full original 2D applications replay on Weston VirGL 3D
 on:
   push:
-    branches: [experiment/tgoskits-weston-gl-20261129, experiment/virgl-gtk-physical-input-20261129, experiment/virgl-reuse-proven-2d-gui-20261129, experiment/virgl-ext4-reboot-gui-20261129]
+    branches: [experiment/tgoskits-weston-gl-20261129, experiment/virgl-gtk-physical-input-20261129, experiment/virgl-reuse-proven-2d-gui-20261129, experiment/virgl-ext4-reboot-gui-20261129, experiment/virgl-five-apps-ext4-20261129]
     paths:
       - "tests/tgos-weston-2d-apps.py"
+      - "kernel/drivers/pty.c"
       - "tests/tgos-weston-qmp-input.py"
       - "tests/tgos-weston-guest.py"
       - "kernel/platform/x86_virtio_pci.c"
@@ -41,7 +42,7 @@ jobs:
         run: |
           sh -n tests/tgos-render-alpine.sh
           python3 -m py_compile tests/tgos-weston-guest.py tests/tgos-weston-2d-apps.py tests/tgos-weston-qmp-input.py
-      - name: Replay real Alpine GUI edit/save/fileops then cold reboot SAME ext4 drive and reopen
+      - name: Replay five real Alpine GPU desktop apps then cold reboot SAME ext4 drive and reopen
         run: |
           xvfb-run -a -s "-screen 0 1280x800x24 +extension GLX" sh -ec '
             TGOS_WESTON_PROBE=1 TGOS_WESTON_2D_APP_REPLAY=1 \
@@ -50,11 +51,17 @@ jobs:
             cp "$work/serial.log" "$work/serial-first.log"
             cp "$work/weston-desktop.ppm" "$work/weston-desktop-first.ppm"
             cp "$work/qmp-input.log" "$work/qmp-first.log"
+            cp "$work/qmp-terminal-before.xwd" "$work/qmp-terminal-before-first.xwd"
+            cp "$work/qmp-terminal-after.xwd" "$work/qmp-terminal-after-first.xwd"
+            grep -Fq "TGOS_WESTON_MORE_APPS_REAL_XFCE4_VTE_SHELL_INPUT_PASS" "$work/serial-first.log"
+            grep -Fq "TGOS_WESTON_MORE_APPS_REAL_RISTRETTO_PNG_PASS" "$work/serial-first.log"
             # The SECOND QEMU process uses the existing physical ext4 file.
             # Never mkfs or seed data again; prove persisted bytes after boot.
             TGOS_WESTON_PROBE=1 TGOS_WESTON_2D_APP_REPLAY=1 \
               TGOS_WESTON_EXT4_REOPEN=1 sh tests/tgos-render-alpine.sh
             grep -Fq "TGOS_WESTON_EXT4_GUI_REOPEN_PASS" "$work/serial.log"
+            grep -Fq "TGOS_WESTON_EXT4_REOPEN_VTE_COMMAND_PERSISTED_PASS" "$work/serial.log"
+            grep -Fq "TGOS_WESTON_EXT4_OFFLINE_VTE_COMMAND_PASS" "$work/serial.log"
             grep -Fq "TGOS_WESTON_EXT4_OFFLINE_CONTENT_PASS phase=reopen" \
               "$work/serial.log" || test "$(cat "$work/ext4-note.txt")" = "naseed gui roundtrip"
             echo "TGOS_WESTON_EXT4_INDEPENDENT_REBOOT_PASS"
@@ -69,6 +76,9 @@ jobs:
             build/tgos-weston-alpine/serial-first.log
             build/tgos-weston-alpine/ext4-note.txt
             build/tgos-weston-alpine/ext4-archive.txt
+            build/tgos-weston-alpine/ext4-vte-command.txt
+            build/tgos-weston-alpine/qmp-terminal-before-first.xwd
+            build/tgos-weston-alpine/qmp-terminal-after-first.xwd
             build/tgos-weston-alpine/qmp-first.log
             build/tgos-weston-alpine/qmp-reopen-visible.xwd
             build/tgos-weston-alpine/weston-desktop-first.ppm

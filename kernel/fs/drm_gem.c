@@ -22,7 +22,13 @@
 #include <stddef.h>
 #include <stdbool.h>
 
+/* The existing 2D driver keeps its 32-slot quota; only the experimental
+ * original TGOSKits VirGL multi-application profile uses a larger pool. */
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+#define GEM_MAX_OBJECTS 128U
+#else
 #define GEM_MAX_OBJECTS 32U
+#endif
 #define GEM_MAX_BYTES (32ULL*1024ULL*1024ULL)
 #define GEM_PAGE 4096ULL
 /* Nonzero Linux DRM fake mmap offset; this is not a physical address. */
@@ -58,11 +64,11 @@ static struct gem_import *find_import(unsigned slot,uint32_t handle) {
 }
 #endif
 /* In the opt-in TGOS GPU owner, original VirGL's per-file BO slots
- * occupy handles 1..16. Reserve that range before allocating dumb GEM
+ * occupy handles 1..64. Reserve that range before allocating dumb GEM
  * objects on card0 so Mesa GBM and KMS can share one file without two
  * independent allocators accidentally assigning the same handle. */
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
-static uint32_t next_handle=17U;
+static uint32_t next_handle=65U;
 #else
 static uint32_t next_handle=1U;
 #endif
