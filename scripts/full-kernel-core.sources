@@ -87,6 +87,7 @@ kernel/fs/eventfd.c
 kernel/fs/timerfd.c
 kernel/fs/inotify.c
 kernel/fs/unix_socket.c
+kernel/fs/unix_record.c
 kernel/mm/anon_regions.c
 kernel/drivers/tty.c
 kernel/drivers/vt.c

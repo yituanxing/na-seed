@@ -19,6 +19,7 @@
 #include "io.h"
 #include "file_ops.h"
 #include "unix_socket.h"
+#include "unix_record.h"
 #include "syscall.h"
 #include "socket_syscall.h"
 #include "path_request.h"
@@ -65,12 +66,17 @@ static uint64_t lwip_control_result(int rc) {
  * and socketpair. A listener owns pending accepted slots, never a task-local
  * FD until accept transfers ownership. All ISA-specific numbers are decoded
  * above this shared implementation. */
+static bool record_fd(uint64_t fd) {
+    return fd<NAS_FD_LIMIT && TASK.fds->entries[fd].kind==FD_SOCKET &&
+           nas_unix_record_is_slot(TASK.fds->entries[fd].slot);
+}
 static bool unix_fd(uint64_t fd) {
     return fd<NAS_FD_LIMIT && TASK.fds->entries[fd].kind==FD_SOCKET &&
            nas_file_slot_live(TASK.fds->entries[fd].slot)
            && !nas_lwip_socket_is_slot(TASK.fds->entries[fd].slot)
            && !nas_netlink_core_is_slot(TASK.fds->entries[fd].slot)
            && !nas_packet_socket_is_slot(TASK.fds->entries[fd].slot)
+           && !nas_unix_record_is_slot(TASK.fds->entries[fd].slot)
            ;
 }
 static uint64_t sys_socket(uint64_t domain,uint64_t type,uint64_t protocol) {
@@ -80,6 +86,7 @@ static uint64_t sys_socket(uint64_t domain,uint64_t type,uint64_t protocol) {
     unsigned socket_type=(unsigned)(type&15U);
     if(((domain==16 || domain==17) && socket_type!=3U) ||
        (socket_type!=1U
+        && !(domain==1 && (socket_type==2U || socket_type==5U))
         && !(domain==2 && (socket_type==2U || socket_type==3U))
         && !(domain==16 && socket_type==3U) /* SOCK_RAW Netlink */
         && !(domain==17 && socket_type==3U) /* SOCK_RAW Ethernet */
@@ -113,7 +120,11 @@ static uint64_t sys_socket(uint64_t domain,uint64_t type,uint64_t protocol) {
     if(!nas_fd_install_new(nas_current_task,fd,slot,FD_SOCKET,
                            2ULL|(type&0x800ULL),(type&0x80000ULL)!=0))
         nas_fail("reserved socket descriptor became occupied");
-    if(domain==1) {
+    if(domain==1 && socket_type!=1U) {
+        int rc=nas_unix_record_open(slot,socket_type);
+        if(rc) {nas_fs_close_fd(fd);return (uint64_t)(int64_t)rc;}
+    }
+    if(domain==1 && socket_type==1U) {
         int rc=nas_unix_socket_init(slot);
         if(rc) {
             nas_fs_close_fd(fd);
@@ -394,12 +405,14 @@ static int unix_address(uint64_t addr,uint64_t length,char out[109]) {
     return 0;
 }
 static uint64_t sys_unix_bind(uint64_t fd,uint64_t address,uint64_t size) {
-    if(!unix_fd(fd))return (uint64_t)-EBADF;
+    if(!unix_fd(fd) && !record_fd(fd))return (uint64_t)-EBADF;
     char path[109];
     int rc=unix_address(address,size,path);
     if(rc<0)return (uint64_t)(int64_t)rc;
-    if(rc>0)return (uint64_t)(int64_t)nas_unix_socket_bind_abstract(
-        TASK.fds->entries[fd].slot,(const uint8_t *)path,(unsigned)rc);
+    unsigned slot=TASK.fds->entries[fd].slot;
+    if(rc>0)return (uint64_t)(int64_t)(record_fd(fd) ?
+        nas_unix_record_bind_abstract(slot,(const uint8_t *)path,(unsigned)rc) :
+        nas_unix_socket_bind_abstract(slot,(const uint8_t *)path,(unsigned)rc));
     struct nas_fs_path_request request;
     rc=nas_fs_kernel_path_begin((uint64_t)-100,path,&request);
     if(rc)return (uint64_t)(int64_t)rc;
@@ -408,25 +421,32 @@ static uint64_t sys_unix_bind(uint64_t fd,uint64_t address,uint64_t size) {
     rc=nas_fs_lookup_parent_at(request.start.dentry?&request.start:NULL,
                                request.root.dentry?&request.root:NULL,
                                request.pathname,&parent,leaf);
-    if(!rc)rc=nas_unix_socket_bind(TASK.fds->entries[fd].slot,&parent,leaf,
-                                   0777U & ~(uint32_t)TASK.fs->umask,path);
+    if(!rc)rc=record_fd(fd) ?
+        nas_unix_record_bind(slot,&parent,leaf,
+                             0777U & ~(uint32_t)TASK.fs->umask,path) :
+        nas_unix_socket_bind(slot,&parent,leaf,
+                             0777U & ~(uint32_t)TASK.fs->umask,path);
     if(parent.dentry && nas_vfs_path_put(&parent))
         nas_fail("UNIX bind parent Path ownership corrupted");
     nas_fs_path_end(&request);
     return (uint64_t)(int64_t)rc;
 }
 static uint64_t sys_unix_listen(uint64_t fd,uint64_t backlog) {
-    if(!unix_fd(fd))return (uint64_t)-EBADF;
-    return (uint64_t)(int64_t)nas_unix_socket_listen(TASK.fds->entries[fd].slot,
-                                                 backlog>16?16U:(unsigned)backlog);
+    if(!unix_fd(fd) && !record_fd(fd))return (uint64_t)-EBADF;
+    unsigned slot=TASK.fds->entries[fd].slot;
+    return (uint64_t)(int64_t)(record_fd(fd) ?
+        nas_unix_record_listen(slot,backlog>16U?16U:(unsigned)backlog) :
+        nas_unix_socket_listen(slot,backlog>16U?16U:(unsigned)backlog));
 }
 static uint64_t sys_unix_connect(uint64_t fd,uint64_t address,uint64_t size) {
-    if(!unix_fd(fd))return (uint64_t)-EBADF;
+    if(!unix_fd(fd) && !record_fd(fd))return (uint64_t)-EBADF;
     char path[109];
     int rc=unix_address(address,size,path);
     if(rc<0)return (uint64_t)(int64_t)rc;
-    if(rc>0)return (uint64_t)(int64_t)nas_unix_socket_connect_abstract(
-        TASK.fds->entries[fd].slot,(const uint8_t *)path,(unsigned)rc);
+    unsigned slot=TASK.fds->entries[fd].slot;
+    if(rc>0)return (uint64_t)(int64_t)(record_fd(fd) ?
+        nas_unix_record_connect_abstract(slot,(const uint8_t *)path,(unsigned)rc) :
+        nas_unix_socket_connect_abstract(slot,(const uint8_t *)path,(unsigned)rc));
     struct nas_fs_path_request request;
     rc=nas_fs_kernel_path_begin((uint64_t)-100,path,&request);
     if(rc)return (uint64_t)(int64_t)rc;
@@ -434,7 +454,9 @@ static uint64_t sys_unix_connect(uint64_t fd,uint64_t address,uint64_t size) {
     rc=nas_fs_lookup_path_at(request.start.dentry?&request.start:NULL,
                              request.root.dentry?&request.root:NULL,
                              request.pathname,true,&found);
-    if(!rc)rc=nas_unix_socket_connect(TASK.fds->entries[fd].slot,&found);
+    if(!rc)rc=record_fd(fd) ?
+        nas_unix_record_connect(slot,&found) :
+        nas_unix_socket_connect(slot,&found);
     if(found.dentry && nas_vfs_path_put(&found))
         nas_fail("UNIX connect result Path ownership corrupted");
     nas_fs_path_end(&request);
@@ -457,7 +479,9 @@ static uint64_t sys_unix_accept_slot(unsigned listener_slot,uint64_t address,
     unsigned nextfd=nas_fd_first_unused(nas_current_task,0);
     if(nextfd==NAS_FD_LIMIT)return (uint64_t)-EMFILE;
     unsigned slot;
-    int rc=nas_unix_socket_accept(listener_slot,&slot);
+    int rc=nas_unix_record_is_slot(listener_slot) ?
+        nas_unix_record_accept(listener_slot,&slot) :
+        nas_unix_socket_accept(listener_slot,&slot);
     if(rc)return (uint64_t)(int64_t)rc;
     if(!nas_fd_attach_owned(nas_current_task,nextfd,slot,FD_SOCKET,
                             (flags&0x80000ULL)!=0))
@@ -628,26 +652,28 @@ uint64_t nas_fs_socket_accept_description(unsigned listener_slot,
         return (uint64_t)-EBADF;
     if(nas_lwip_socket_is_slot(listener_slot))
         return sys_lwip_accept_slot(listener_slot,address,length_ptr,flags);
-    if(nas_unix_socket_listening(listener_slot))
+    if(nas_unix_socket_listening(listener_slot) ||
+       nas_unix_record_listening(listener_slot))
         return sys_unix_accept_slot(listener_slot,address,length_ptr,flags);
     return (uint64_t)-EINVAL;
 }
 static uint64_t sys_socket_accept_fd(uint64_t fd,uint64_t address,
                                      uint64_t length_ptr,uint64_t flags) {
-    if(!unix_fd(fd) && !lwip_fd(fd))return (uint64_t)-EBADF;
+    if(!unix_fd(fd) && !record_fd(fd) && !lwip_fd(fd))return (uint64_t)-EBADF;
     return nas_fs_socket_accept_description(TASK.fds->entries[fd].slot,
                                              address,length_ptr,flags);
 }
 static uint64_t sys_unix_name(uint64_t fd,uint64_t address,
                               uint64_t length_ptr,bool peer) {
-    if(!unix_fd(fd))return (uint64_t)-EBADF;
+    if(!unix_fd(fd) && !record_fd(fd))return (uint64_t)-EBADF;
     if(!address || !length_ptr)return (uint64_t)-EFAULT;
     uint32_t size;
     if(!nas_user_read_bytes(length_ptr,(uint8_t *)&size,4))
         return (uint64_t)-EFAULT;
     uint8_t output[110]={1,0};
-    uint32_t actual=2+nas_unix_socket_name(
-        TASK.fds->entries[fd].slot,peer,output+2);
+    uint32_t actual=2+(record_fd(fd) ?
+        nas_unix_record_name(TASK.fds->entries[fd].slot,peer,output+2) :
+        nas_unix_socket_name(TASK.fds->entries[fd].slot,peer,output+2));
     if(size>actual)size=actual;
     if(!nas_user_prepare_write(length_ptr,4) ||
        (size && !nas_user_prepare_write(address,size)))
@@ -669,26 +695,32 @@ static uint64_t sys_ipv4_name(uint64_t fd,uint64_t address,
 }
 static uint64_t sys_unix_setsockopt(uint64_t fd,uint64_t level,
                                     uint64_t opt,uint64_t address,uint64_t size) {
-    if(!unix_fd(fd))return (uint64_t)-EBADF;
-    if(level!=1 || opt!=2)return (uint64_t)-ENOPROTOOPT;
+    if(!unix_fd(fd) && !record_fd(fd))return (uint64_t)-EBADF;
+    if(level!=1 || (opt!=2 && !(record_fd(fd) && opt==16)))return (uint64_t)-ENOPROTOOPT;
     if(size<4)return (uint64_t)-EINVAL;
     uint32_t value;
     if(!nas_user_read_bytes(address,(uint8_t *)&value,4))
         return (uint64_t)-EFAULT;
-    int rc=nas_unix_socket_reuseaddr(TASK.fds->entries[fd].slot,true,value!=0);
+    unsigned slot=TASK.fds->entries[fd].slot;
+    int rc=record_fd(fd) ?
+        (opt==16 ? nas_unix_record_passcred(slot,true,value!=0) :
+                   nas_unix_record_reuseaddr(slot,true,value!=0)) :
+        nas_unix_socket_reuseaddr(slot,true,value!=0);
     return rc<0?(uint64_t)(int64_t)rc:0;
 }
 static uint64_t sys_unix_getsockopt(uint64_t fd,uint64_t level,
                                     uint64_t opt,uint64_t address,
                                     uint64_t size_ptr) {
-    if(!unix_fd(fd))return (uint64_t)-EBADF;
+    if(!unix_fd(fd) && !record_fd(fd))return (uint64_t)-EBADF;
     if(level!=1)return (uint64_t)-ENOPROTOOPT;
     uint32_t size;
     if(!nas_user_read_bytes(size_ptr,(uint8_t *)&size,4))
         return (uint64_t)-EFAULT;
     if(opt==17) { /* SO_PEERCRED: Linux struct ucred {pid,uid,gid}. */
         uint32_t credentials[3];
-        int rc=nas_unix_socket_peercred(TASK.fds->entries[fd].slot,credentials);
+        int rc=record_fd(fd) ?
+            nas_unix_record_peercred(TASK.fds->entries[fd].slot,credentials) :
+            nas_unix_socket_peercred(TASK.fds->entries[fd].slot,credentials);
         if(rc)return (uint64_t)(int64_t)rc;
         if(size<sizeof(credentials))return (uint64_t)-EINVAL;
         size=sizeof(credentials);
@@ -701,11 +733,19 @@ static uint64_t sys_unix_getsockopt(uint64_t fd,uint64_t level,
     if(size<4)return (uint64_t)-EINVAL;
     uint32_t value;
     if(opt==2) { /* SO_REUSEADDR */
-        int rc=nas_unix_socket_reuseaddr(TASK.fds->entries[fd].slot,false,false);
+        int rc=record_fd(fd) ?
+            nas_unix_record_reuseaddr(TASK.fds->entries[fd].slot,false,false) :
+            nas_unix_socket_reuseaddr(TASK.fds->entries[fd].slot,false,false);
         if(rc<0)return (uint64_t)(int64_t)rc;
         value=(uint32_t)rc;
     }
-    else if(opt==3)value=1; /* SO_TYPE: stream */
+    else if(opt==3)value=record_fd(fd) ?
+        (uint32_t)nas_unix_record_type(TASK.fds->entries[fd].slot) : 1U;
+    else if(opt==16 && record_fd(fd)) {
+        int rc=nas_unix_record_passcred(TASK.fds->entries[fd].slot,false,false);
+        if(rc<0)return (uint64_t)(int64_t)rc;
+        value=(uint32_t)rc;
+    }
     else if(opt==4)value=0; /* SO_ERROR: no pending asynchronous error */
     else return (uint64_t)-ENOPROTOOPT;
     size=4;
@@ -1480,6 +1520,216 @@ static uint64_t sys_unix_recvmsg(uint64_t fd,uint64_t address,uint64_t flags) {
     nas_fs_drop_kernel_description(slot);
     return result;
 }
+
+/* Record socket usercopy boundary: one complete message, one data-plane
+ * commit. No stream pipe fallback and no passing user pointers to providers.
+ * Udev's SOCK_DGRAM monitor and SEQPACKET control socket share this path. */
+#define UNIX_RECORD_MAX 1024U
+static uint64_t sys_record_sendto(uint64_t fd,uint64_t user_data,
+                                  uint64_t length,uint64_t flags,
+                                  uint64_t addr,uint64_t addr_len) {
+    if(!record_fd(fd))return (uint64_t)-EBADF;
+    if(flags&~(0x40ULL|0x4000ULL))return (uint64_t)-EOPNOTSUPP;
+    if(!length || length>UNIX_RECORD_MAX)return (uint64_t)-EMSGSIZE;
+    unsigned slot=TASK.fds->entries[fd].slot;
+    if(!addr) {
+        if(addr_len)return (uint64_t)-EINVAL;
+        return nas_fs_fd_write(fd,user_data,length);
+    }
+    char name[109];
+    int rc=unix_address(addr,addr_len,name);
+    if(rc<0)return (uint64_t)(int64_t)rc;
+    uint8_t packet[UNIX_RECORD_MAX];
+    if(!nas_user_read_bytes(user_data,packet,(size_t)length))
+        return (uint64_t)-EFAULT;
+    if(rc>0)return (uint64_t)nas_unix_record_sendto(slot,NULL,
+                        (const uint8_t *)name,(unsigned)rc,packet,(unsigned)length);
+    struct nas_fs_path_request request;
+    rc=nas_fs_kernel_path_begin((uint64_t)-100,name,&request);
+    if(rc)return (uint64_t)(int64_t)rc;
+    struct nas_vfs_path target={0};
+    rc=nas_fs_lookup_path_at(request.start.dentry?&request.start:NULL,
+                            request.root.dentry?&request.root:NULL,
+                            request.pathname,true,&target);
+    int64_t result=rc;
+    if(!rc)result=nas_unix_record_sendto(slot,&target,NULL,0,
+                                         packet,(unsigned)length);
+    if(target.dentry && nas_vfs_path_put(&target))
+        nas_fail("Unix record sendto Path pin corrupted");
+    nas_fs_path_end(&request);
+    return (uint64_t)result;
+}
+static uint64_t sys_record_sendmsg(uint64_t fd,uint64_t address,uint64_t flags) {
+    if(!record_fd(fd))return (uint64_t)-EBADF;
+    if(flags&~(0x40ULL|0x4000ULL|0x80ULL))
+        return (uint64_t)-EOPNOTSUPP;
+    struct nas_msghdr msg;
+    if(!nas_user_read_bytes(address,(uint8_t *)&msg,sizeof(msg)))
+        return (uint64_t)-EFAULT;
+    if(msg.iovlen>32U)return (uint64_t)-EMSGSIZE;
+    if(msg.controllen) {
+        /* SCM_CREDENTIALS is the sender's real Task identity, not a way
+         * to forge one. SCM_RIGHTS needs per-record File ownership and
+         * therefore remains explicitly unsupported here. */
+        uint8_t control[32]={0};
+        if(!msg.control || msg.controllen<28U || msg.controllen>32U ||
+           !nas_user_read_bytes(msg.control,control,(size_t)msg.controllen))
+            return (uint64_t)-EINVAL;
+        uint64_t cmsg_len=0;
+        uint32_t level=0,type=0,cred[3];
+        memcpy(&cmsg_len,control,8);
+        memcpy(&level,control+8,4);
+        memcpy(&type,control+12,4);
+        memcpy(cred,control+16,sizeof(cred));
+        if(cmsg_len!=28ULL || level!=1U || type!=2U)
+            return (uint64_t)-EOPNOTSUPP;
+        const struct nas_credentials *actual=&TASK.credentials;
+        if(cred[0]!=(uint32_t)TASK.tgid ||
+           (cred[1]!=actual->ruid && cred[1]!=actual->euid &&
+            cred[1]!=actual->suid) ||
+           (cred[2]!=actual->rgid && cred[2]!=actual->egid &&
+            cred[2]!=actual->sgid))return (uint64_t)-EPERM;
+    }
+    unsigned slot=TASK.fds->entries[fd].slot;
+    struct nas_fs_io_vectors vectors={0};
+    int rc=nas_fs_io_vectors_import_datagram(slot,msg.iov,msg.iovlen,true,&vectors);
+    if(rc)return (uint64_t)(int64_t)rc;
+    if(!vectors.total || vectors.total>UNIX_RECORD_MAX) {
+        nas_fs_io_vectors_release(&vectors);
+        return (uint64_t)-EMSGSIZE;
+    }
+    uint8_t data[UNIX_RECORD_MAX];
+    bool copied=nas_fs_io_vectors_copyin(&vectors,data,vectors.total);
+    unsigned count=(unsigned)vectors.total;
+    nas_fs_io_vectors_release(&vectors);
+    if(!copied)return (uint64_t)-EFAULT;
+    if(!msg.name) {
+        if(msg.namelen)return (uint64_t)-EINVAL;
+        /* Stage the complete checked userspace iovec exactly once and
+         * send exactly one message. Never re-read racy user pages. */
+        return (uint64_t)nas_unix_record_send_connected(slot,data,count);
+    }
+    /* Reuse one address parser and kernel-only sendto backend. */
+    char name[109];
+    rc=unix_address(msg.name,msg.namelen,name);
+    if(rc<0)return (uint64_t)(int64_t)rc;
+    if(rc>0)return (uint64_t)nas_unix_record_sendto(slot,NULL,
+                     (const uint8_t *)name,(unsigned)rc,data,count);
+    struct nas_fs_path_request request;
+    rc=nas_fs_kernel_path_begin((uint64_t)-100,name,&request);
+    if(rc)return (uint64_t)(int64_t)rc;
+    struct nas_vfs_path target={0};
+    rc=nas_fs_lookup_path_at(request.start.dentry?&request.start:NULL,
+                            request.root.dentry?&request.root:NULL,
+                            request.pathname,true,&target);
+    int64_t result=rc;
+    if(!rc)result=nas_unix_record_sendto(slot,&target,NULL,0,data,count);
+    if(target.dentry && nas_vfs_path_put(&target))
+        nas_fail("Unix record sendmsg Path pin corrupted");
+    nas_fs_path_end(&request);
+    return (uint64_t)result;
+}
+static uint64_t sys_record_recvmsg(uint64_t fd,uint64_t address,uint64_t flags) {
+    if(!record_fd(fd))return (uint64_t)-EBADF;
+    if(flags&~(0x40ULL|0x2ULL|0x20ULL))return (uint64_t)-EOPNOTSUPP;
+    struct nas_msghdr msg;
+    if(!nas_user_read_bytes(address,(uint8_t *)&msg,sizeof(msg)) ||
+       !nas_user_prepare_write(address,sizeof(msg)))return (uint64_t)-EFAULT;
+    if(msg.iovlen>32U)return (uint64_t)-EMSGSIZE;
+    unsigned slot=TASK.fds->entries[fd].slot;
+    struct nas_fs_io_vectors vectors={0};
+    int rc=nas_fs_io_vectors_import_datagram(slot,msg.iov,msg.iovlen,false,&vectors);
+    if(rc)return (uint64_t)(int64_t)rc;
+    unsigned capacity=vectors.total>UNIX_RECORD_MAX ?
+                       UNIX_RECORD_MAX:(unsigned)vectors.total;
+    if(nas_fs_io_vectors_accessible_prefix(&vectors,capacity,false)!=capacity) {
+        nas_fs_io_vectors_release(&vectors);
+        return (uint64_t)-EFAULT;
+    }
+    uint32_t credentials[3]={0};
+    uint64_t control_capacity=msg.controllen;
+    int passcred=nas_unix_record_passcred(slot,false,false);
+    if(passcred<0){nas_fs_io_vectors_release(&vectors);return (uint64_t)(int64_t)passcred;}
+    if(msg.name && msg.namelen &&
+       !nas_user_prepare_write(msg.name,msg.namelen>112U?112U:msg.namelen)) {
+        nas_fs_io_vectors_release(&vectors);
+        return (uint64_t)-EFAULT;
+    }
+    if(passcred && msg.control && msg.controllen>=32U &&
+       !nas_user_prepare_write(msg.control,32U)) {
+        nas_fs_io_vectors_release(&vectors);
+        return (uint64_t)-EFAULT;
+    }
+    uint8_t data[UNIX_RECORD_MAX],source[112]={0};
+    unsigned source_len=0,actual=0;
+    int64_t got=nas_unix_record_recvfrom(slot,data,capacity,
+                   (flags&0x2ULL)!=0,source,&source_len,&actual,credentials);
+    if(got<0) {nas_fs_io_vectors_release(&vectors);return (uint64_t)got;}
+    uint64_t transferred=0;
+    bool ok=nas_fs_io_vectors_copyout(&vectors,data,(unsigned)got,&transferred);
+    nas_fs_io_vectors_release(&vectors);
+    if(!ok)return (uint64_t)-EFAULT;
+    if(msg.name) {
+        uint32_t actual_name=source_len ? source_len+2U : 0U;
+        unsigned n=msg.namelen<actual_name?msg.namelen:actual_name;
+        if(n && !nas_user_write_bytes(msg.name,source,n))return (uint64_t)-EFAULT;
+        msg.namelen=actual_name;
+    } else msg.namelen=0;
+    msg.flags=actual>(unsigned)got?0x20U:0U;
+    msg.controllen=0;
+    if(passcred) {
+        if(msg.control && control_capacity>=32U) {
+            uint8_t control[32]={0};
+            uint64_t cmsg_len=28ULL;
+            uint32_t level=1U,cmsg_type=2U;
+            memcpy(control,&cmsg_len,8U);
+            memcpy(control+8U,&level,4U);
+            memcpy(control+12U,&cmsg_type,4U);
+            memcpy(control+16U,credentials,sizeof(credentials));
+            if(!nas_user_write_bytes(msg.control,control,sizeof(control)))
+                return (uint64_t)-EFAULT;
+            msg.controllen=sizeof(control);
+        } else msg.flags|=0x8U; /* MSG_CTRUNC */
+    }
+    if(!nas_user_write_bytes(address,(const uint8_t *)&msg,sizeof(msg)))
+        return (uint64_t)-EFAULT;
+    return (flags&0x20ULL)?actual:(uint64_t)got;
+}
+static uint64_t sys_record_recvfrom(uint64_t fd,uint64_t user_data,
+                                    uint64_t requested,uint64_t flags,
+                                    uint64_t user_name,uint64_t user_namelen) {
+    if(!record_fd(fd))return (uint64_t)-EBADF;
+    if(flags&~(0x2ULL|0x20ULL|0x40ULL))return (uint64_t)-EOPNOTSUPP;
+    if((user_name && !user_namelen) ||
+       (!user_name && user_namelen))return (uint64_t)-EFAULT;
+    uint32_t capacity=0;
+    if(user_namelen && !nas_user_read_bytes(user_namelen,
+                      (uint8_t *)&capacity,sizeof(capacity)))
+        return (uint64_t)-EFAULT;
+    unsigned amount=requested>UNIX_RECORD_MAX ?
+                    UNIX_RECORD_MAX:(unsigned)requested;
+    if((amount && !nas_user_prepare_write(user_data,amount)) ||
+       (user_namelen && !nas_user_prepare_write(user_namelen,4)) ||
+       (user_name && capacity && !nas_user_prepare_write(
+          user_name,capacity>112U?112U:capacity)))return (uint64_t)-EFAULT;
+    uint8_t data[UNIX_RECORD_MAX],source[112]={0};
+    unsigned name_length=0,original=0;
+    int64_t got=nas_unix_record_recvfrom(TASK.fds->entries[fd].slot,
+                       data,amount,(flags&0x2ULL)!=0,
+                       source,&name_length,&original,NULL);
+    if(got<0)return (uint64_t)got;
+    if(got && !nas_user_write_bytes(user_data,data,(unsigned)got))
+        return (uint64_t)-EFAULT;
+    if(user_name) {
+        uint32_t name_size=name_length?name_length+2U:0U;
+        uint32_t n=capacity<name_size?capacity:name_size;
+        if((n && !nas_user_write_bytes(user_name,source,n)) ||
+           !nas_user_write_bytes(user_namelen,
+                                 (const uint8_t *)&name_size,4))
+            return (uint64_t)-EFAULT;
+    }
+    return flags&0x20ULL?(uint64_t)original:(uint64_t)got;
+}
 static uint64_t sys_ipv4_sendmsg(uint64_t fd,uint64_t address,uint64_t flags) {
     if(lwip_fd(fd)) {
         unsigned slot=TASK.fds->entries[fd].slot;
@@ -1788,6 +2038,43 @@ struct nas_fs_result nas_fs_socket_syscall(enum nas_syscall_op op,
         case NAS_SC_accept:case NAS_SC_accept4:
         case NAS_SC_sendto:case NAS_SC_recvfrom:
         case NAS_SC_sendmsg:case NAS_SC_recvmsg:
+        case NAS_SC_shutdown:
+            SOCKET_RESULT((uint64_t)-EOPNOTSUPP);
+        default:break;
+        }
+    }
+    if(op!=NAS_SC_socket && record_fd(args[1])) {
+        switch(op) {
+        case NAS_SC_bind:
+            SOCKET_RESULT(sys_unix_bind(args[1],args[2],args[3]));
+        case NAS_SC_listen:
+            SOCKET_RESULT(sys_unix_listen(args[1],args[2]));
+        case NAS_SC_connect:
+            SOCKET_RESULT(sys_unix_connect(args[1],args[2],args[3]));
+        case NAS_SC_accept:
+            SOCKET_RESULT(sys_socket_accept_fd(args[1],args[2],args[3],0));
+        case NAS_SC_accept4:
+            SOCKET_RESULT(sys_socket_accept_fd(args[1],args[2],args[3],args[4]));
+        case NAS_SC_getsockname:
+            SOCKET_RESULT(sys_unix_name(args[1],args[2],args[3],false));
+        case NAS_SC_getpeername:
+            SOCKET_RESULT(sys_unix_name(args[1],args[2],args[3],true));
+        case NAS_SC_setsockopt:
+            SOCKET_RESULT(sys_unix_setsockopt(args[1],args[2],args[3],
+                                             args[4],args[5]));
+        case NAS_SC_getsockopt:
+            SOCKET_RESULT(sys_unix_getsockopt(args[1],args[2],args[3],
+                                             args[4],args[5]));
+        case NAS_SC_sendto:
+            SOCKET_RESULT(sys_record_sendto(args[1],args[2],args[3],
+                                             args[4],args[5],args[6]));
+        case NAS_SC_recvfrom:
+            SOCKET_RESULT(sys_record_recvfrom(args[1],args[2],args[3],
+                                               args[4],args[5],args[6]));
+        case NAS_SC_sendmsg:
+            SOCKET_RESULT(sys_record_sendmsg(args[1],args[2],args[3]));
+        case NAS_SC_recvmsg:
+            SOCKET_RESULT(sys_record_recvmsg(args[1],args[2],args[3]));
         case NAS_SC_shutdown:
             SOCKET_RESULT((uint64_t)-EOPNOTSUPP);
         default:break;

@@ -54,6 +54,7 @@
 #include "inotify.h"
 #include "pidfd.h"
 #include "unix_socket.h"
+#include "unix_record.h"
 #include "packet_socket.h"
 #include "../../ports/lwip/socket_port.h"
 #include "../../ports/lwip/network_boot.h"
@@ -102,66 +103,68 @@ extern void nas_putchar(char c);
 /* The two endpoints are one pipe object, with separate shared-description
  * slots. Allocation remains transactional until both FD/slot pairs are
  * available; only then is the backend created. */
-static uint64_t sys_channel_pair(uint64_t user_pair, uint64_t flags,
-                                 bool stream_socket) {
-    /* Resolve writable lazy/COW destinations before allocating any open
-     * descriptions: a user-supplied read-only page is EFAULT, not panic. */
-    if (!nas_user_prepare_write(user_pair, 8)) return (uint64_t)-EFAULT;
-    unsigned fds[2], slots[2];
+static uint64_t sys_channel_pair(uint64_t user_pair,uint64_t flags,
+                                  unsigned socket_type) {
+    /* One FD reservation/rollback path for pipe2, SOCK_STREAM and real
+     * record-based AF_UNIX socketpair; only stream sockets need pipe rings. */
+    if(!nas_user_prepare_write(user_pair,8))return (uint64_t)-EFAULT;
+    unsigned fds[2],slots[2];
+    bool is_socket=socket_type!=0U;
     int capacity=nas_fd_reserve(nas_current_task,0,2,fds,slots,
-                                stream_socket ? "socketpair" : "pipe2");
+                                is_socket?"socketpair":"pipe2");
     if(capacity)return (uint64_t)(int64_t)capacity;
-    int result = stream_socket ?
-        nas_pipe_create_socketpair(slots[0], slots[1]) :
-        nas_pipe_create(slots[0], slots[1]);
-    if (result) return (uint64_t)(int64_t)result;
-    for (unsigned i = 0; i < 2; i++) {
-        unsigned fd = fds[i], slot = slots[i];
-        uint8_t kind=stream_socket ? FD_SOCKET : i ? FD_PIPE_W : FD_PIPE_R;
-        uint64_t status=(stream_socket ? 2ULL : i ? 1ULL : 0ULL) |
-                        (flags & 0x800ULL);
+    int result=socket_type==1U ?
+        nas_pipe_create_socketpair(slots[0],slots[1]) :
+        !is_socket?nas_pipe_create(slots[0],slots[1]):0;
+    if(result)return (uint64_t)(int64_t)result;
+    for(unsigned i=0;i<2;i++) {
+        unsigned fd=fds[i],slot=slots[i];
+        uint8_t kind=is_socket?FD_SOCKET:i?FD_PIPE_W:FD_PIPE_R;
+        uint64_t status=(is_socket?2ULL:i?1ULL:0ULL)|(flags&0x800ULL);
         if(!nas_fd_install_new(nas_current_task,fd,slot,kind,status,
-                               !!(flags & 0x80000ULL)))
-            nas_fs_fail("reserved pipe/socket FD was occupied");
+                               (flags&0x80000ULL)!=0))
+            nas_fs_fail("reserved pipe/socket FD became occupied");
     }
-    if(stream_socket) {
-        int rc=nas_unix_socket_pair_ready(slots[0],slots[1]);
+    if(is_socket) {
+        int rc=socket_type==1U ?
+            nas_unix_socket_pair_ready(slots[0],slots[1]) :
+            nas_unix_record_pair_ready(slots[0],slots[1],socket_type);
         if(rc) {
             nas_fs_close_fd(fds[0]);
             nas_fs_close_fd(fds[1]);
             return (uint64_t)(int64_t)rc;
         }
     }
-    uint8_t output[8] = {0};
-    for (unsigned i = 0; i < 2; i++)
-        for (unsigned j = 0; j < 4; j++)
-            output[i * 4 + j] = (uint8_t)(fds[i] >> (j * 8));
-    if (!nas_user_write_bytes(user_pair, output, sizeof(output))) {
-        /* A future preemptive kernel may invalidate the preflight. Never
-         * retain published descriptors after a failed userspace copy. */
+    uint8_t output[8]={0};
+    for(unsigned i=0;i<2;i++)
+        for(unsigned j=0;j<4;j++)
+            output[i*4+j]=(uint8_t)(fds[i]>>(j*8));
+    if(!nas_user_write_bytes(user_pair,output,sizeof(output))) {
         nas_fs_close_fd(fds[0]);
         nas_fs_close_fd(fds[1]);
         return (uint64_t)-EFAULT;
     }
-    nas_print(stream_socket ? "[SOCKETPAIR] created a=" : "[PIPE] created read=");
+    nas_print(is_socket?"[SOCKETPAIR] created a=":"[PIPE] created read=");
     nas_dec(fds[0]);
-    nas_print(stream_socket ? " b=" : " write=");
-    nas_dec(fds[1]); nas_print("\n");
+    nas_print(is_socket?" b=":" write=");
+    nas_dec(fds[1]);nas_print("\n");
     return 0;
 }
 static uint64_t sys_pipe2(uint64_t user_pair,uint64_t flags) {
-    if(flags & ~(0x800ULL|0x80000ULL))return (uint64_t)-EINVAL;
-    return sys_channel_pair(user_pair,flags,false);
+    if(flags&~(0x800ULL|0x80000ULL))return (uint64_t)-EINVAL;
+    return sys_channel_pair(user_pair,flags,0U);
 }
 static uint64_t sys_socketpair(uint64_t domain,uint64_t type,
                                uint64_t protocol,uint64_t user_pair) {
-    /* Real AF_UNIX SOCK_STREAM IPC only; never claim generic networking.
-     * SOCK_NONBLOCK/SOCK_CLOEXEC share the existing open-file semantics. */
+    /* Linux AF_UNIX supports both byte streams and record-oriented pairs.
+     * Reserved File descriptions have exactly the same ownership semantics. */
     if(domain!=1)return (uint64_t)-EAFNOSUPPORT;
-    if((type & 15U)!=1U || (type & ~(15ULL|0x800ULL|0x80000ULL)))
+    unsigned kind=(unsigned)(type&15ULL);
+    if((kind!=1U && kind!=2U && kind!=5U) ||
+       (type&~(15ULL|0x800ULL|0x80000ULL)))
         return (uint64_t)-ESOCKTNOSUPPORT;
     if(protocol)return (uint64_t)-EPROTONOSUPPORT;
-    return sys_channel_pair(user_pair,type & (0x800ULL|0x80000ULL),true);
+    return sys_channel_pair(user_pair,type&(0x800ULL|0x80000ULL),kind);
 }
 /* AF_UNIX Linux syscall ABI lives in socket_syscall.c. */
 /* A single plan precedes the entire logical transfer, independent of the
