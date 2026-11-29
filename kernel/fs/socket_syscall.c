@@ -1603,12 +1603,9 @@ static uint64_t sys_record_sendmsg(uint64_t fd,uint64_t address,uint64_t flags) 
     if(!copied)return (uint64_t)-EFAULT;
     if(!msg.name) {
         if(msg.namelen)return (uint64_t)-EINVAL;
-        /* A single File-owned transaction: do not split iovecs into
-         * multiple messages, even when the payload spans user pages. */
-        uint64_t rc=nas_unix_record_sendto(slot,NULL,NULL,0,data,count);
-        if((int64_t)rc==-ECONNREFUSED || (int64_t)rc==-ENOTCONN)
-            return nas_fs_fd_writev(fd,msg.iov,msg.iovlen);
-        return rc;
+        /* One vectorized File write must be one atomic record. Its
+         * provider rejects oversized datagrams before staging usercopy. */
+        return nas_fs_fd_writev(fd,msg.iov,msg.iovlen);
     }
     /* Reuse one address parser and kernel-only sendto backend. */
     char name[109];
@@ -1648,10 +1645,11 @@ static uint64_t sys_record_recvmsg(uint64_t fd,uint64_t address,uint64_t flags) 
         return (uint64_t)-EFAULT;
     }
     uint32_t credentials[3]={0};
+    uint64_t control_capacity=msg.controllen;
     int passcred=nas_unix_record_passcred(slot,false,false);
     if(passcred<0){nas_fs_io_vectors_release(&vectors);return (uint64_t)(int64_t)passcred;}
     if(msg.name && msg.namelen &&
-       !nas_user_prepare_write(msg.name,msg.namelen>110U?110U:msg.namelen)) {
+       !nas_user_prepare_write(msg.name,msg.namelen>112U?112U:msg.namelen)) {
         nas_fs_io_vectors_release(&vectors);
         return (uint64_t)-EFAULT;
     }
@@ -1660,7 +1658,7 @@ static uint64_t sys_record_recvmsg(uint64_t fd,uint64_t address,uint64_t flags) 
         nas_fs_io_vectors_release(&vectors);
         return (uint64_t)-EFAULT;
     }
-    uint8_t data[UNIX_RECORD_MAX],source[110]={0};
+    uint8_t data[UNIX_RECORD_MAX],source[112]={0};
     unsigned source_len=0,actual=0;
     int64_t got=nas_unix_record_recvfrom(slot,data,capacity,
                    (flags&0x2ULL)!=0,source,&source_len,&actual,credentials);
@@ -1678,10 +1676,18 @@ static uint64_t sys_record_recvmsg(uint64_t fd,uint64_t address,uint64_t flags) 
     msg.flags=actual>(unsigned)got?0x20U:0U;
     msg.controllen=0;
     if(passcred) {
-        if(msg.control && msg.controllen>=32U) {
-            /* This branch is replaced with the original input capacity
-             * immediately below. */
-        }
+        if(msg.control && control_capacity>=32U) {
+            uint8_t control[32]={0};
+            uint64_t cmsg_len=28ULL;
+            uint32_t level=1U,cmsg_type=2U;
+            memcpy(control,&cmsg_len,8U);
+            memcpy(control+8U,&level,4U);
+            memcpy(control+12U,&cmsg_type,4U);
+            memcpy(control+16U,credentials,sizeof(credentials));
+            if(!nas_user_write_bytes(msg.control,control,sizeof(control)))
+                return (uint64_t)-EFAULT;
+            msg.controllen=sizeof(control);
+        } else msg.flags|=0x8U; /* MSG_CTRUNC */
     }
     if(!nas_user_write_bytes(address,(const uint8_t *)&msg,sizeof(msg)))
         return (uint64_t)-EFAULT;
