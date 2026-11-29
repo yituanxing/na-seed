@@ -1,7 +1,7 @@
 name: NaSeed full original 2D applications replay on Weston VirGL 3D
 on:
   push:
-    branches: [experiment/tgoskits-weston-gl-20261129, experiment/virgl-gtk-physical-input-20261129, experiment/virgl-reuse-proven-2d-gui-20261129]
+    branches: [experiment/tgoskits-weston-gl-20261129, experiment/virgl-gtk-physical-input-20261129, experiment/virgl-reuse-proven-2d-gui-20261129, experiment/virgl-alpine-more-apps-20261129]
     paths:
       - "tests/tgos-weston-2d-apps.py"
       - "tests/tgos-weston-qmp-input.py"
@@ -40,7 +40,7 @@ jobs:
         run: |
           sh -n tests/tgos-render-alpine.sh
           python3 -m py_compile tests/tgos-weston-guest.py tests/tgos-weston-2d-apps.py tests/tgos-weston-qmp-input.py
-      - name: Replay Thunar, PCManFM, Mousepad and D-Bus on one original Weston VirGL desktop
+      - name: Replay real Thunar, Mousepad, PCManFM, Ristretto PNG and Xfce VTE terminal on VirGL
         run: |
           TGOS_WESTON_PROBE=1 TGOS_WESTON_2D_APP_REPLAY=1 \
           xvfb-run -a -s "-screen 0 1280x800x24 +extension GLX" \

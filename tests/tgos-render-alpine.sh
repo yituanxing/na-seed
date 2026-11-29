@@ -37,7 +37,8 @@ elif [ "$weston_mode" = "1" ]; then
         # and Weston/Pixman paths, now exercised in GPU VirGL compositor.
         extra_packages="$extra_packages thunar pcmanfm mousepad dbus \
             shared-mime-info adwaita-icon-theme hicolor-icon-theme \
-            desktop-file-utils gdk-pixbuf gdk-pixbuf-loaders"
+            desktop-file-utils gdk-pixbuf gdk-pixbuf-loaders \
+            ristretto xfce4-terminal"
         memory=4096M
         timeout_seconds=460
     fi
@@ -363,7 +364,9 @@ PY
             "TGOS_WESTON_2D_APPS_ALL_ORIGINAL_APPS_STABLE_PASS" \
             "TGOS_WESTON_2D_APPS_QMP_EDITOR_SAVED_PASS" \
             "TGOS_WESTON_2D_APPS_QMP_FILEOPS_PASS" \
-            "TGOS_WESTON_2D_APPS_ORIGINAL_THUNAR_MOUSEPAD_GUI_PASS"; do
+            "TGOS_WESTON_2D_APPS_ORIGINAL_THUNAR_MOUSEPAD_GUI_PASS" \
+            "TGOS_WESTON_MORE_APPS_REAL_RISTRETTO_PNG_PASS" \
+            "TGOS_WESTON_MORE_APPS_REAL_XFCE4_TERMINAL_PASS"; do
             grep -Fq "$marker" "$work/serial.log" || {
                 echo "FAIL: original 2D application under 3D VirGL missing $marker" >&2
                 exit 1

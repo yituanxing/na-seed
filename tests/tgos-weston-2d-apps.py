@@ -213,6 +213,27 @@ def run_replay(env, weston, app_window, require, show_file):
         require(weston.poll() is None,
                 f"Weston VirGL died while launching {title}")
 
+    # Extend beyond the three original file applications. Use UNMODIFIED
+    # signed Alpine v3.23 GTK image viewer and VTE terminal packages.
+    # Ristretto opens the real decoded PNG created by the original GdkPixbuf
+    # acceptance, not a fake bitmap or a test-only Wayland app.
+    for title, argv, label in (
+        ("original Alpine Ristretto PNG image viewer",
+         ["ristretto", str(decoded_png)], "REAL_RISTRETTO_PNG"),
+        ("original Alpine Xfce VTE interactive terminal",
+         ["xfce4-terminal", "--disable-server", "--command=/bin/sh"],
+         "REAL_XFCE4_TERMINAL"),
+    ):
+        require(shutil.which(argv[0]) is not None,
+                f"signed Alpine {argv[0]} binary absent")
+        proc = app_window(title, argv, label, required_pixels=500,
+                          wait_seconds=75.0)
+        applications.append((title, proc,
+                             Path("/run/tgos-" + label + ".log")))
+        require(proc.poll() is None and weston.poll() is None,
+                f"real Alpine {argv[0]} failed after drawing")
+        print("TGOS_WESTON_MORE_APPS_" + label + "_PASS", flush=True)
+
     time.sleep(4)
     for title, proc, logfile in applications:
         if proc.poll() is not None:
