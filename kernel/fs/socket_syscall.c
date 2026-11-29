@@ -1561,6 +1561,8 @@ static uint64_t sys_record_sendto(uint64_t fd,uint64_t user_data,
 }
 static uint64_t sys_record_sendmsg(uint64_t fd,uint64_t address,uint64_t flags) {
     if(!record_fd(fd))return (uint64_t)-EBADF;
+    if(flags&~(0x40ULL|0x4000ULL|0x80ULL))
+        return (uint64_t)-EOPNOTSUPP;
     struct nas_msghdr msg;
     if(!nas_user_read_bytes(address,(uint8_t *)&msg,sizeof(msg)))
         return (uint64_t)-EFAULT;
