@@ -705,6 +705,8 @@ enum {
     SYS_GPU_MMIO_CARD_SUBSYSTEM, SYS_GPU_MMIO_RENDER,
     SYS_GPU_MMIO_RENDER_DEV, SYS_GPU_MMIO_RENDER_UEVENT,
     SYS_GPU_MMIO_RENDER_DEVICE, SYS_GPU_MMIO_RENDER_SUBSYSTEM,
+    /* Original libdrm follows /sys/dev/char/226:0/device/subsystem. */
+    SYS_GPU_MMIO_DEVICE_SUBSYSTEM, SYS_GPU_MMIO_BUS_PLATFORM,
 #endif
     SYS_NODE_COUNT
 };
@@ -826,6 +828,9 @@ static const struct sys_entry sys_entries[SYS_NODE_COUNT]={
                                       "platform:virtio-mmio\n",SYS_FILE}
     ,[SYS_GPU_MMIO_DEVICE_UEVENT]={SYS_GPU_MMIO_DEVICE,"uevent",
                                      "DRIVER=virtio_mmio\nMODALIAS=platform:virtio-mmio\n",SYS_FILE}
+    ,[SYS_GPU_MMIO_DEVICE_SUBSYSTEM]={SYS_GPU_MMIO_DEVICE,"subsystem",
+                                     "../../../bus/platform",SYS_LINK}
+    ,[SYS_GPU_MMIO_BUS_PLATFORM]={SYS_GPU_BUS,"platform",0,SYS_DIR}
     ,[SYS_GPU_MMIO_DRM]={SYS_GPU_MMIO_DEVICE,"drm",0,SYS_DIR}
     ,[SYS_GPU_MMIO_CARD]={SYS_GPU_MMIO_DRM,"card0",0,SYS_DIR}
     ,[SYS_GPU_MMIO_CARD_DEV]={SYS_GPU_MMIO_CARD,"dev","226:0\n",SYS_FILE}
@@ -861,14 +866,18 @@ static bool sys_entry_visible(unsigned id) {
     if(id>=SYS_CLASS_GRAPHICS && id<=SYS_DISPLAY_SUBSYSTEM)
         return nas_display_primary()!=NULL;
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
-    if(id>=SYS_GPU_BUS && id<=SYS_GPU_CARD_SUBSYSTEM) {
+    /* /sys/bus is common to PCI and platform MMIO; expose only real
+     * subclasses of the registered GPU owner (never fabricate a PCI BDF). */
+    if(id==SYS_GPU_BUS)
+        return sys_gpu_has_pci_owner() || sys_gpu_has_mmio_owner();
+    if(id>SYS_GPU_BUS && id<=SYS_GPU_CARD_SUBSYSTEM) {
         if(id==SYS_GPU_CLASS_LINK || id==SYS_GPU_CHAR_LINK)
             return sys_gpu_has_mmio_owner() || sys_gpu_has_pci_owner();
         if(id>=SYS_GPU_CARD_DIR && id<=SYS_GPU_CARD_SUBSYSTEM &&
            !nas_tgos_original_gpu_scanout_active())return false;
         return sys_gpu_has_pci_owner();
     }
-    if(id>=SYS_GPU_MMIO_PLATFORM && id<=SYS_GPU_MMIO_RENDER_SUBSYSTEM) {
+    if(id>=SYS_GPU_MMIO_PLATFORM && id<=SYS_GPU_MMIO_BUS_PLATFORM) {
         if(id>=SYS_GPU_MMIO_CARD && id<=SYS_GPU_MMIO_CARD_SUBSYSTEM &&
            !nas_tgos_original_gpu_scanout_active())return false;
         return sys_gpu_has_mmio_owner();
