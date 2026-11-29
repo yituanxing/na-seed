@@ -6,13 +6,21 @@ set -eu
 
 mesa_mode="${TGOS_MESA_PROBE:-0}"
 weston_mode="${TGOS_WESTON_PROBE:-0}"
+gpu_kms_mode="${TGOS_GPU_KMS_PROBE:-0}"
+[ "$gpu_kms_mode" = "0" ] || [ "$gpu_kms_mode" = "1" ] || exit 2
 [ "$mesa_mode" = "0" ] || [ "$mesa_mode" = "1" ] || exit 2
 [ "$weston_mode" = "0" ] || [ "$weston_mode" = "1" ] || exit 2
-[ "$mesa_mode" = "0" ] || [ "$weston_mode" = "0" ] || {
-    echo "FAIL: Mesa and Weston profiles must be isolated" >&2
+[ "$((mesa_mode + weston_mode + gpu_kms_mode))" -le 1 ] || {
+    echo "FAIL: Mesa, Weston and GPU-KMS profiles must be isolated" >&2
     exit 2
 }
-if [ "$weston_mode" = "1" ]; then
+if [ "$gpu_kms_mode" = "1" ]; then
+    work="$PWD/build/tgos-gpu-kms-alpine"
+    guest_script=tgos-gpu-kms-guest.py
+    extra_packages=""
+    memory=2048M
+    timeout_seconds=100
+elif [ "$weston_mode" = "1" ]; then
     work="$PWD/build/tgos-weston-alpine"
     guest_script=tgos-weston-guest.py
     extra_packages="mesa-dri-gallium mesa-egl mesa-gbm mesa-gles weston weston-backend-drm weston-shell-desktop weston-clients wayland-utils libseat seatd eudev xkeyboard-config"
@@ -100,7 +108,25 @@ cat "$work/serial.log"
     echo "FAIL: actual Alpine userspace did not exit 0, qemu=$rc" >&2
     exit 1
 }
-if [ "$weston_mode" = "1" ]; then
+if [ "$gpu_kms_mode" = "1" ]; then
+    for marker in \
+        "TGOS_GPU_KMS_NO_FAKE_PRIME_CAP_PASS" \
+        "TGOS_GPU_KMS_REAL_VIRGL_3D_RESOURCE_PASS" \
+        "TGOS_GPU_KMS_REAL_HOST_UPLOAD_PASS" \
+        "TGOS_GPU_KMS_REAL_3D_FB_BIND_PASS" \
+        "TGOS_GPU_KMS_ACTIVE_BO_UNREF_GUARD_PASS" \
+        "TGOS_GPU_TO_KMS_UPSTREAM_FENCED_READBACK_PIXELS_PASS" \
+        "TGOS_GPU_KMS_REAL_SETCRTC_PRESENT_PASS" \
+        "TGOS_GPU_KMS_RMFB_RELEASE_PASS" \
+        "TGOS_GPU_KMS_GPU_RESOURCE_FINAL_CLOSE_PASS" \
+        "TGOS_GPU_KMS_REAL_UPSTREAM_TRANSFER_BRIDGE_PASS" \
+        "[PASS] cmdline userspace exit 0"; do
+        grep -Fq "$marker" "$work/serial.log" || {
+            echo "FAIL: original TGOS GPU-KMS transfer bridge missing $marker" >&2
+            exit 1
+        }
+    done
+elif [ "$weston_mode" = "1" ]; then
     for marker in \
         "TGOS_WESTON_SAME_GPU_NODES_READY" \
         "TGOS_WESTON_WAYLAND_SOCKET_PASS" \
@@ -168,7 +194,10 @@ if grep -Fq "[FAIL]" "$work/serial.log"; then
     echo "FAIL: NaSeed kernel printed failure" >&2
     exit 1
 fi
-if [ "$weston_mode" = "1" ]; then
+if [ "$gpu_kms_mode" = "1" ]; then
+    echo "PASS: real upstream VirGL upload + fenced GPU readback reached KMS via GEM"
+    echo "NOTE: no PRIME/dma-buf sharing, zero-copy or accelerated Weston claim."
+elif [ "$weston_mode" = "1" ]; then
     echo "PASS: original Alpine Weston GL used VirGL and painted via the KMS staging path"
     echo "NOTE: guest framebuffer staging is not yet a host QMP screenshot or zero-copy proof."
 elif [ "$mesa_mode" = "1" ]; then
