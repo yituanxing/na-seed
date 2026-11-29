@@ -9,6 +9,31 @@ apk add --no-cache alpine-base openrc alpine-conf dbus seatd eudev \
     mesa-dri-gallium mesa-egl mesa-gbm mesa-gles xfce4 xfce4-terminal \
     thunar mousepad ristretto pcmanfm xkeyboard-config font-dejavu \
     adwaita-icon-theme shared-mime-info git python3 sqlite lua5.4 zstd build-base
+# The full-desktop profile is NOT an assembly of selected GUI demos.
+# Run Alpine's own upstream setup-desktop xfce (Xorg, LightDM, elogind,
+# policykit, gvfs, real XFCE components, stock OpenRC service definitions).
+# Use links as the browser because upstream Firefox is not shipped for all
+# three CPU architectures; this is an official setup-desktop option.
+if [ "${NAS_FULL_XFCE:-0}" = 1 ]; then
+    adduser -D -h /home/desktop -s /bin/sh desktop
+    echo 'desktop:naseed-ci-only' | chpasswd
+    for group in video input audio; do
+        addgroup desktop "$group"
+    done
+    apk add --no-cache links
+    BROWSER=links setup-desktop xfce
+    apk add --no-cache xwininfo xprop xdpyinfo
+    mkdir -p /etc/lightdm/lightdm.conf.d
+    cat > /etc/lightdm/lightdm.conf.d/70-naseed-acceptance.conf <<'LIGHTDM'
+[Seat:*]
+autologin-user=desktop
+autologin-user-timeout=0
+user-session=xfce
+LIGHTDM
+    test -x /usr/bin/startxfce4
+    apk info -e xorg-server xfce4 lightdm xfce4-terminal
+    test -f /usr/share/xsessions/xfce.desktop
+fi
 # Standard installed services, not a custom desktop supervisor.
 for service in devfs dmesg udev udev-trigger udev-settle; do
     if [ -x "/etc/init.d/$service" ]; then rc-update add "$service" sysinit; fi

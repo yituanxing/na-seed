@@ -7,7 +7,11 @@ case "$arch" in
  riscv64) platform=linux/riscv64 ;;
  *) exit 2 ;;
 esac
-work="$PWD/build/full-alpine/$arch"
+if [ "${NAS_FULL_XFCE:-0}" = 1 ]; then
+    work="$PWD/build/full-alpine-xfce/$arch"
+else
+    work="$PWD/build/full-alpine/$arch"
+fi
 root="$work/root"
 mkdir -p "$work"
 version=3.23.7
@@ -20,7 +24,11 @@ curl -fLsS --retry 3 -o "$work/$archive.sha256" "$url.sha256"
 # of the target ISA. No --no-scripts, patched packages or guest helper ELF.
 tag="naseed-full-alpine:$arch"
 docker import --platform "$platform" "$work/$archive" "$tag" >/dev/null
-cid=$(docker create --platform "$platform" "$tag" /bin/sh /root/install-profile.sh)
+if [ "${NAS_FULL_XFCE:-0}" = 1 ]; then
+    cid=$(docker create --platform "$platform" --env NAS_FULL_XFCE=1 "$tag" /bin/sh /root/install-profile.sh)
+else
+    cid=$(docker create --platform "$platform" "$tag" /bin/sh /root/install-profile.sh)
+fi
 trap 'docker rm -f "$cid" >/dev/null 2>&1 || :' EXIT
 docker cp tests/full-alpine-install.sh "$cid:/root/install-profile.sh"
 docker start -a "$cid"
