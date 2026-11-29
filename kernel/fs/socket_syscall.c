@@ -405,12 +405,14 @@ static int unix_address(uint64_t addr,uint64_t length,char out[109]) {
     return 0;
 }
 static uint64_t sys_unix_bind(uint64_t fd,uint64_t address,uint64_t size) {
-    if(!unix_fd(fd))return (uint64_t)-EBADF;
+    if(!unix_fd(fd) && !record_fd(fd))return (uint64_t)-EBADF;
     char path[109];
     int rc=unix_address(address,size,path);
     if(rc<0)return (uint64_t)(int64_t)rc;
-    if(rc>0)return (uint64_t)(int64_t)nas_unix_socket_bind_abstract(
-        TASK.fds->entries[fd].slot,(const uint8_t *)path,(unsigned)rc);
+    unsigned slot=TASK.fds->entries[fd].slot;
+    if(rc>0)return (uint64_t)(int64_t)(record_fd(fd) ?
+        nas_unix_record_bind_abstract(slot,(const uint8_t *)path,(unsigned)rc) :
+        nas_unix_socket_bind_abstract(slot,(const uint8_t *)path,(unsigned)rc));
     struct nas_fs_path_request request;
     rc=nas_fs_kernel_path_begin((uint64_t)-100,path,&request);
     if(rc)return (uint64_t)(int64_t)rc;
@@ -419,25 +421,32 @@ static uint64_t sys_unix_bind(uint64_t fd,uint64_t address,uint64_t size) {
     rc=nas_fs_lookup_parent_at(request.start.dentry?&request.start:NULL,
                                request.root.dentry?&request.root:NULL,
                                request.pathname,&parent,leaf);
-    if(!rc)rc=nas_unix_socket_bind(TASK.fds->entries[fd].slot,&parent,leaf,
-                                   0777U & ~(uint32_t)TASK.fs->umask,path);
+    if(!rc)rc=record_fd(fd) ?
+        nas_unix_record_bind(slot,&parent,leaf,
+                             0777U & ~(uint32_t)TASK.fs->umask,path) :
+        nas_unix_socket_bind(slot,&parent,leaf,
+                             0777U & ~(uint32_t)TASK.fs->umask,path);
     if(parent.dentry && nas_vfs_path_put(&parent))
         nas_fail("UNIX bind parent Path ownership corrupted");
     nas_fs_path_end(&request);
     return (uint64_t)(int64_t)rc;
 }
 static uint64_t sys_unix_listen(uint64_t fd,uint64_t backlog) {
-    if(!unix_fd(fd))return (uint64_t)-EBADF;
-    return (uint64_t)(int64_t)nas_unix_socket_listen(TASK.fds->entries[fd].slot,
-                                                 backlog>16?16U:(unsigned)backlog);
+    if(!unix_fd(fd) && !record_fd(fd))return (uint64_t)-EBADF;
+    unsigned slot=TASK.fds->entries[fd].slot;
+    return (uint64_t)(int64_t)(record_fd(fd) ?
+        nas_unix_record_listen(slot,backlog>16U?16U:(unsigned)backlog) :
+        nas_unix_socket_listen(slot,backlog>16U?16U:(unsigned)backlog));
 }
 static uint64_t sys_unix_connect(uint64_t fd,uint64_t address,uint64_t size) {
-    if(!unix_fd(fd))return (uint64_t)-EBADF;
+    if(!unix_fd(fd) && !record_fd(fd))return (uint64_t)-EBADF;
     char path[109];
     int rc=unix_address(address,size,path);
     if(rc<0)return (uint64_t)(int64_t)rc;
-    if(rc>0)return (uint64_t)(int64_t)nas_unix_socket_connect_abstract(
-        TASK.fds->entries[fd].slot,(const uint8_t *)path,(unsigned)rc);
+    unsigned slot=TASK.fds->entries[fd].slot;
+    if(rc>0)return (uint64_t)(int64_t)(record_fd(fd) ?
+        nas_unix_record_connect_abstract(slot,(const uint8_t *)path,(unsigned)rc) :
+        nas_unix_socket_connect_abstract(slot,(const uint8_t *)path,(unsigned)rc));
     struct nas_fs_path_request request;
     rc=nas_fs_kernel_path_begin((uint64_t)-100,path,&request);
     if(rc)return (uint64_t)(int64_t)rc;
@@ -445,7 +454,9 @@ static uint64_t sys_unix_connect(uint64_t fd,uint64_t address,uint64_t size) {
     rc=nas_fs_lookup_path_at(request.start.dentry?&request.start:NULL,
                              request.root.dentry?&request.root:NULL,
                              request.pathname,true,&found);
-    if(!rc)rc=nas_unix_socket_connect(TASK.fds->entries[fd].slot,&found);
+    if(!rc)rc=record_fd(fd) ?
+        nas_unix_record_connect(slot,&found) :
+        nas_unix_socket_connect(slot,&found);
     if(found.dentry && nas_vfs_path_put(&found))
         nas_fail("UNIX connect result Path ownership corrupted");
     nas_fs_path_end(&request);
