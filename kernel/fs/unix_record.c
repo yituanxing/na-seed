@@ -234,6 +234,11 @@ static int64_t queue_send(unsigned slot,struct record_socket *dst,
     dst->count++;
     return length;
 }
+int64_t nas_unix_record_send_connected(unsigned slot,
+                                       const uint8_t *data,unsigned length) {
+    struct record_socket *s=at(slot);
+    return s?queue_send(slot,connected_peer(s),data,length):-EBADF;
+}
 int64_t nas_unix_record_sendto(unsigned slot,const struct nas_vfs_path *target,
                                 const uint8_t *abstract_name,unsigned abstract_len,
                                 const uint8_t *data,unsigned length) {
