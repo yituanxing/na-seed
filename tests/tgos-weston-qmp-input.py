@@ -5,6 +5,9 @@ Only QEMU input-send-event drives applications. File effects are checked by
 the guest after the commands, never forged by this host script.
 """
 import json
+import os
+import struct
+import subprocess
 from pathlib import Path
 import socket
 import sys
@@ -124,6 +127,34 @@ class QMP:
             time.sleep(0.06)
 
 
+def host_address_pixels():
+    """Read REAL QEMU SDL output through the existing Xvfb display.
+
+    The Thunar path bar is in the screen rectangle checked below. A selected
+    icon does not change those path glyphs, preventing false navigation PASS.
+    XWD visual is true-color 32bpp in the signed Alpine CI's Xvfb fixture.
+    """
+    shot = subprocess.run(["xwd", "-root", "-silent"], check=True,
+                          stdout=subprocess.PIPE, timeout=18).stdout
+    h = struct.unpack(">25I", shot[:100])
+    header_size, width, height, bytes_per_line, ncolors = (
+        h[0], h[4], h[5], h[12], h[19])
+    if (width, height, bytes_per_line) != (1280, 800, 5120):
+        raise RuntimeError("unexpected original QEMU SDL Xvfb geometry "
+                           + repr((width, height, bytes_per_line)))
+    frame_start = header_size + ncolors * 12
+    xmin, xmax, ymin, ymax = 495, 700, 286, 317
+    return b"".join(
+        shot[frame_start + y * bytes_per_line + xmin * 4:
+             frame_start + y * bytes_per_line + xmax * 4]
+        for y in range(ymin, ymax))
+
+
+def changed_pixels(first, second):
+    return sum(first[n:n+4] != second[n:n+4]
+               for n in range(0, len(first), 4))
+
+
 def main():
     if len(sys.argv) != 3 or sys.argv[2] not in ("editor", "fileops"):
         raise SystemExit(
@@ -142,10 +173,27 @@ def main():
             qmp.move_to(520, 340)
             qmp.click()
             time.sleep(0.7)
-            qmp.move_to(330, 230)
-            qmp.double_click()
-            print("TGOS_WESTON_2D_GUI_DOCUMENTS_DOUBLE_CLICK_SENT", flush=True)
-            qmp.move_to(330, 230)
+            # Ground the click in actual VirGL screenshot geometry:
+            # the first Thunar "documents" icon is near guest (230,230),
+            # NOT (330,230), which selects the PNG beside it.
+            before = host_address_pixels()
+            navigated = False
+            for attempt in range(3):
+                qmp.move_to(230, 230)
+                qmp.double_click()
+                after = host_address_pixels()
+                delta = changed_pixels(before, after)
+                print("TGOS_WESTON_2D_GUI_DOCUMENTS_ADDRESS_DELTA "
+                      f"attempt={attempt+1} pixels={delta}", flush=True)
+                if delta > 65:
+                    navigated = True
+                    break
+            if not navigated:
+                raise RuntimeError(
+                    "real Thunar address bar never changed after physical "
+                    "double click on actual documents icon")
+            print("TGOS_WESTON_2D_GUI_DOCUMENTS_NAVIGATION_PASS", flush=True)
+            qmp.move_to(230, 230)
             qmp.double_click()
             time.sleep(2.0)
             print("TGOS_WESTON_2D_GUI_NOTE_DOUBLE_CLICK_SENT", flush=True)
@@ -160,7 +208,7 @@ def main():
             # Original accepted 2D Round 9 Thunar copy + rename sequence.
             qmp.chord("ctrl", "w")
             time.sleep(1.0)
-            qmp.move_to(330, 230)
+            qmp.move_to(230, 230)
             qmp.click()
             qmp.chord("ctrl", "c")
             qmp.chord("alt", "up")

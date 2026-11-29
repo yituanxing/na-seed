@@ -8,6 +8,8 @@ in the real KMS display framebuffer by the caller, and the QEMU HOST screenshot
 is verified by tests/tgos-render-alpine.sh.
 """
 import os
+import select
+import threading
 from pathlib import Path
 import shutil
 import struct
@@ -19,6 +21,60 @@ import zlib
 def png_chunk(tag, content):
     return (struct.pack(">I", len(content)) + tag + content +
             struct.pack(">I", zlib.crc32(tag + content) & 0xffffffff))
+
+
+def start_real_input_probe():
+    """Observe real /dev/input packets without consuming Weston's evdev data.
+
+    NaSeed evdev has independent per-open queues (same as Linux). This is a
+    read-only second client: it never writes/injects a guest input event.
+    """
+    counts = [0, 0]
+    samples = [[], []]
+    stop = threading.Event()
+    def sample():
+        fds = []
+        try:
+            for name in ("event0", "event1"):
+                fds.append(os.open("/dev/input/" + name,
+                                   os.O_RDONLY | os.O_NONBLOCK))
+            packet_size = struct.calcsize("@llHHi")
+            while not stop.is_set():
+                ready, _, _ = select.select(fds, [], [], 0.1)
+                for fd in ready:
+                    idx = fds.index(fd)
+                    try:
+                        data = os.read(fd, packet_size * 64)
+                    except BlockingIOError:
+                        continue
+                    if len(data) % packet_size:
+                        print("TGOS_WESTON_EVDEV_BAD_PACKET size="
+                              + str(len(data)), flush=True)
+                    for off in range(0, len(data) - packet_size + 1,
+                                     packet_size):
+                        _, _, typ, code, value = struct.unpack_from(
+                            "@llHHi", data, off)
+                        counts[idx] += 1
+                        if len(samples[idx]) < 10:
+                            samples[idx].append((typ, code, value))
+        except Exception as error:
+            print("TGOS_WESTON_EVDEV_PROBE_ERROR: "
+                  + repr(error), flush=True)
+        finally:
+            for fd in fds:
+                os.close(fd)
+    thread = threading.Thread(target=sample, daemon=True)
+    thread.start()
+    return stop, thread, counts, samples
+
+
+def report_input_probe(stop, thread, counts, samples):
+    stop.set()
+    thread.join(timeout=3)
+    print("TGOS_WESTON_REAL_QMP_EVDEV_COUNTS"
+          f" keyboard={counts[0]} pointer={counts[1]}"
+          f" sample_keyboard={samples[0]!r}"
+          f" sample_pointer={samples[1]!r}", flush=True)
 
 
 def run_replay(env, weston, app_window, require, show_file):
@@ -94,6 +150,7 @@ def run_replay(env, weston, app_window, require, show_file):
     applications.append(
         ("original Thunar", thunar, Path("/run/tgos-2D_APPS_GTK_THUNAR.log")))
 
+    probe_stop, probe_thread, probe_counts, probe_samples = start_real_input_probe()
     # True 2D GUI sequence: Thunar -> documents -> note.txt double-click ->
     # Mousepad -> Ctrl+A -> physically typed text -> Ctrl+S.
     expected = "naseed gui roundtrip"
@@ -105,6 +162,7 @@ def run_replay(env, weston, app_window, require, show_file):
         require(weston.poll() is None, "Weston died during original 2D GUI edit")
         require(thunar.poll() is None, "Thunar died during original 2D GUI edit")
         time.sleep(0.5)
+    report_input_probe(probe_stop, probe_thread, probe_counts, probe_samples)
     if note.read_text().strip() != expected:
         print("TGOS_WESTON_2D_APPS_QMP_EDITOR_ACTUAL_FILE: " +
               repr(note.read_text()[:200]), flush=True)
