@@ -63,18 +63,34 @@ with log.open("w") as output:
         guest.expect("Password:")
         guest.sendline("naseed-ci-only")
         guest.expect(r"# ")
-        def run(command, name, timeout=120):
+        def run(command, name, timeout=120, required=True):
             guest.sendline(command + "; rc=$?; printf '\\nFULL_STEP_%s_%s\\n' " + name + " \"$rc\"")
             guest.expect(r"\r*\nFULL_STEP_" + name + r"_([0-9]+)\r*\n", timeout=timeout)
             rc = int(guest.match.group(1))
             guest.expect(r"# ")
             if rc:
-                raise RuntimeError(f"{arch}/{phase}: {name} returned {rc}")
+                print(f"FAIL: {arch}/{phase} {name} returned {rc}", flush=True)
+                if required:
+                    raise RuntimeError(f"{arch}/{phase}: {name} returned {rc}")
+                return False
             print(f"PASS: {arch}/{phase} {name}", flush=True)
+            return True
 
         run("cat /etc/alpine-release && test -s /etc/apk/world && "
             "test -x /usr/bin/startxfce4 && apk info -e alpine-base openrc xfce4", "ROOTFS")
-        run("rc-status -a; rc-service dbus status && rc-service seatd status", "SERVICES")
+        # A failed system daemon must not conceal independent distro
+        # capability results. The final verdict still fails closed.
+        seatd_ok = run("rc-status -a; rc-service seatd status", "SEATD", required=False)
+        system_dbus_ok = run("rc-service dbus status", "SYSTEM_DBUS", required=False)
+        if not system_dbus_ok:
+            # Genuine system-daemon stderr reveals whether failure comes from
+            # nonroot credential transitions, socket ABI or configuration.
+            # Never replace upstream D-Bus with a mock or run it as root.
+            guest.sendline("timeout 8 dbus-daemon --system --nofork --nopidfile "
+                           "--print-address=1 2>&1; echo FULL_DBUS_DIAG_END")
+            guest.expect(r"\\r*\\nFULL_DBUS_DIAG_END\\r*\\n", timeout=40)
+            guest.expect(r"# ", timeout=30)
+
         if phase == "install":
             run("! apk info -e tree && apk add --no-network /root/offline-apk/tree-*.apk "
                 "&& apk info -e tree && tree --version", "APK_INSTALL", 300)
@@ -142,4 +158,7 @@ with log.open("w") as output:
 serial = log.read_text(errors="replace")
 assert "[M191 ROOT] original Alpine PID1 from mounted ext4: /sbin/init" in serial
 assert "[FAIL]" not in serial
+if not (seatd_ok and system_dbus_ok):
+    raise RuntimeError(f"{arch}/{phase}: original system services failed "
+                       f"seatd={seatd_ok} dbus={system_dbus_ok} (see guest diagnostics)")
 print(f"PASS: {arch}/{phase} full installed Alpine rootfs and clean shutdown", flush=True)
