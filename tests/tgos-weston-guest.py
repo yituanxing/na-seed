@@ -26,6 +26,10 @@ ENV.update({
     "EGL_PLATFORM": "gbm",
     "GDK_BACKEND": "wayland",
     "GTK_USE_PORTAL": "0",
+    "GSETTINGS_BACKEND": "memory",
+    "XDG_CACHE_HOME": "/run/cache",
+    "XDG_CONFIG_HOME": "/run/config",
+    "XDG_DATA_HOME": "/run/data",
     "NO_AT_BRIDGE": "1",
 })
 ENV.pop("DISPLAY", None)
@@ -118,6 +122,12 @@ def run():
     Path("/run/user/0").chmod(0o700)
     Path("/run/udev").mkdir()
     Path("/run/seatd").mkdir()
+    for directory in ("/run/cache", "/run/cache/fontconfig", "/run/config",
+                      "/run/data", "/run/tmp", "/run/foot", "/run/gtk"):
+        Path(directory).mkdir(parents=True, exist_ok=True)
+    # Original Fontconfig and GTK cannot write into the read-only Alpine CPIO
+    # rootfs. Their documented XDG paths now point at the REAL tmpfs /run.
+    assert os.access("/run/cache/fontconfig", os.W_OK)
     Path("/tmp").mkdir(exist_ok=True)
 
     if shutil.which("udevadm"):
@@ -205,8 +215,12 @@ def run():
 
     def app_window(name, command, marker, required_pixels=500):
         baseline = snapshot_fb()
-        proc = start(name, command, Path("/run/tgos-" + marker + ".log"))
+        log_file = Path("/run/tgos-" + marker + ".log")
+        proc = start(name, command, log_file)
         time.sleep(3.0)
+        if proc.poll() is not None or weston.poll() is not None:
+            show_file(log_file)
+            show_file(LOG)
         require(proc.poll() is None and weston.poll() is None,
                 f"{name} exited during real Wayland desktop rendering: "
                 f"app={proc.poll()} compositor={weston.poll()}")
@@ -234,7 +248,7 @@ def run():
 
     # Render a genuine pre-existing user document, not hardcoded mock pixels
     # or an in-kernel UI. Original GTK text editor draws its own window.
-    document = Path("/tmp/naseed-desktop-document.txt")
+    document = Path("/run/naseed-desktop-document.txt")
     document.write_text("NaSeed GPU desktop - original GTK Mousepad editor\\n"
                         "Weston EGL via TGOSKits VirGL - live KMS\\n")
     editor = app_window("original Alpine Mousepad GTK editor",
@@ -260,6 +274,9 @@ except Exception as error:
     show_file(LOG)
     show_file(SEAT_LOG)
     show_file(Path("/run/tgos-weston-client.log"))
+    show_file(Path("/run/tgos-NATIVE_EGL_APP.log"))
+    show_file(Path("/run/tgos-REAL_TERMINAL.log"))
+    show_file(Path("/run/tgos-REAL_GTK_EDITOR.log"))
     raise
 finally:
     for proc in reversed(PROCS):
