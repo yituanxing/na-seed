@@ -120,8 +120,8 @@ int nas_unix_record_bind_abstract(unsigned slot,const uint8_t *name,
 int nas_unix_record_listen(unsigned slot,unsigned backlog) {
     struct record_socket *s=at(slot);
     if(!s || s->type!=5U || s->state!=R_BOUND)return -EOPNOTSUPP;
-    if(!backlog)return -EINVAL;
-    s->backlog=backlog>RECORD_ACCEPT?RECORD_ACCEPT:backlog;
+    s->backlog=backlog>RECORD_ACCEPT?RECORD_ACCEPT:
+               backlog?backlog:1U;
     s->state=R_LISTEN;
     return 0;
 }
