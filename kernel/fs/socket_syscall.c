@@ -1605,9 +1605,9 @@ static uint64_t sys_record_sendmsg(uint64_t fd,uint64_t address,uint64_t flags) 
     if(!copied)return (uint64_t)-EFAULT;
     if(!msg.name) {
         if(msg.namelen)return (uint64_t)-EINVAL;
-        /* One vectorized File write must be one atomic record. Its
-         * provider rejects oversized datagrams before staging usercopy. */
-        return nas_fs_fd_writev(fd,msg.iov,msg.iovlen);
+        /* Stage the complete checked userspace iovec exactly once and
+         * send exactly one message. Never re-read racy user pages. */
+        return (uint64_t)nas_unix_record_send_connected(slot,data,count);
     }
     /* Reuse one address parser and kernel-only sendto backend. */
     char name[109];
