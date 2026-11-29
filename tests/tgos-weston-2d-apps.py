@@ -78,14 +78,27 @@ def report_input_probe(stop, thread, counts, samples):
 
 
 def run_replay(env, weston, app_window, require, show_file):
-    base = Path("/run/desktop")
+    # The physical VirtIO-Blk/lwext4 backend already mounts an actual ext4
+    # volume at /mnt.  A tmpfs test would lose the bytes after reboot and
+    # could never prove real desktop persistence. Fail closed without it.
+    require(Path("/mnt/desktop-persistence.marker").read_text().strip() ==
+            "naseed-original-alpine-virgl-ext4",
+            "missing real mounted ext4 GUI persistence disk")
+    base = Path("/mnt/desktop")
     documents = base / "documents"
-    documents.mkdir(parents=True, exist_ok=True)
+    require(documents.is_dir(), "original ext4 desktop directory missing")
     note = documents / "note.txt"
-    note.write_text("NaSeed real 2D-to-3D application parity\n"
-                    "Original Alpine Thunar / PCManFM / Mousepad / D-Bus\n")
-    require(note.read_text().startswith("NaSeed real 2D-to-3D"),
-            "real writable desktop rootfs not accessible")
+    archived = base / "archived.txt"
+    original = ("NaSeed real 2D-to-3D application parity\n"
+                "Original Alpine Thunar / PCManFM / Mousepad / D-Bus\n")
+    expected = "naseed gui roundtrip"
+    contents = note.read_text()
+    first_boot = contents == original and not archived.exists()
+    reboot = contents.strip() == expected and archived.is_file()
+    require(first_boot or reboot,
+            "on-disk desktop state not recognized; refusing to overwrite data")
+    print("TGOS_WESTON_EXT4_PHYSICAL_DISK_PASS phase=" +
+          ("edit" if first_boot else "reopen"), flush=True)
 
     # Same signed package components as the existing full 2D GUI acceptance.
     # Rebuild targets' post-install MIME/icon/GSettings caches on the HOST,
@@ -132,6 +145,36 @@ def run_replay(env, weston, app_window, require, show_file):
             "real session bus ListNames rejected: " + reply.stderr[-2000:])
     print("TGOS_WESTON_2D_APPS_DBUS_SESSION_PASS", flush=True)
 
+    if reboot:
+        # This process is running in a DIFFERENT QEMU boot on the exact same
+        # physical ext4 disk. Only the GUI can open the existing file.
+        require(archived.read_text().strip() == expected,
+                "ext4 archive content missing after independent reboot")
+        thunar = app_window(
+            "restarted original Alpine Thunar", ["thunar", str(base)],
+            "EXT4_REOPEN_THUNAR", required_pixels=500, wait_seconds=75.0)
+        # app_window already proved the original file manager is visible.
+        print("TGOS_WESTON_EXT4_QMP_REOPEN_READY", flush=True)
+        deadline = time.monotonic() + 100
+        opened = False
+        while time.monotonic() < deadline:
+            require(weston.poll() is None and thunar.poll() is None,
+                    "rebooted Alpine GUI or compositor died before reopening")
+            if subprocess.run(["pidof", "mousepad"], capture_output=True,
+                              timeout=8).returncode == 0:
+                opened = True
+                break
+            time.sleep(0.5)
+        require(opened, "restarted Thunar did not open original Mousepad via GUI")
+        require(note.read_text().strip() == expected,
+                "rebooted original Mousepad did not preserve ext4 note bytes")
+        require(archived.read_text().strip() == expected,
+                "rebooted desktop lost the physically renamed ext4 archive")
+        print("TGOS_WESTON_EXT4_GUI_REOPEN_PASS", flush=True)
+        print("TGOS_WESTON_2D_APPS_REAL_DESKTOP_PASS", flush=True)
+        print("TGOS_WESTON_2D_APPS_ALL_ORIGINAL_APPS_STABLE_PASS", flush=True)
+        return
+
     # Reuse the VERIFIED original 2D desktop GUI order rather than blindly
     # sending keys to three overlapping GTK windows.
     # Reference: tests/alpine-desktop-gui.py original QMP file-manager flow.
@@ -153,7 +196,6 @@ def run_replay(env, weston, app_window, require, show_file):
     probe_stop, probe_thread, probe_counts, probe_samples = start_real_input_probe()
     # True 2D GUI sequence: Thunar -> documents -> note.txt double-click ->
     # Mousepad -> Ctrl+A -> physically typed text -> Ctrl+S.
-    expected = "naseed gui roundtrip"
     print("TGOS_WESTON_2D_APPS_QMP_EDITOR_READY", flush=True)
     deadline = time.monotonic() + 140
     while time.monotonic() < deadline:
@@ -176,7 +218,6 @@ def run_replay(env, weston, app_window, require, show_file):
 
     # Replay the 2D Round 9 file operations: Ctrl+C, Alt+Up, Ctrl+V,
     # select copied file and F2 rename. These must modify actual FS bytes.
-    archived = base / "archived.txt"
     copied = base / "note.txt"
     require(not archived.exists() and not copied.exists(),
             "2D fileops fixture not clean")
@@ -192,6 +233,13 @@ def run_replay(env, weston, app_window, require, show_file):
     require(archived.is_file() and not copied.exists() and
             archived.read_text().strip() == expected,
             "ORIGINAL 2D Thunar GUI copy and rename failed")
+    # The archive must already be persisted in the real mounted ext4, not
+    # copied into the image by the host for the next boot.
+    with archived.open("rb") as stream:
+        os.fsync(stream.fileno())
+    with note.open("rb") as stream:
+        os.fsync(stream.fileno())
+    print("TGOS_WESTON_EXT4_FIRST_BOOT_FILEOPS_PASS", flush=True)
     require(note.read_text().strip() == expected,
             "fileops modified original source note")
     print("TGOS_WESTON_2D_APPS_QMP_FILEOPS_PASS", flush=True)
