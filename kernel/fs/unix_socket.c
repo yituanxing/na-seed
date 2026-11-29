@@ -27,7 +27,7 @@ struct local_socket {
     struct nas_vfs_path bound;
     uint32_t owner_pid,peer_pid,peer_uid,peer_gid;
     bool has_peer;
-    unsigned first,count,queue[NAS_UNIX_BACKLOG];
+    unsigned first,count,backlog,queue[NAS_UNIX_BACKLOG];
     uint8_t name[109],peer_name[109];
     unsigned name_len,peer_name_len;
     bool abstract,reuseaddr;
@@ -236,7 +236,8 @@ int nas_unix_socket_bind_abstract(unsigned slot,const uint8_t *name,
 int nas_unix_socket_listen(unsigned slot,unsigned backlog) {
     if(!socket_at(slot) || socket_at(slot)->state!=SOCK_BOUND)
         return -EINVAL;
-    if(!backlog)return -EINVAL;
+    socket_at(slot)->backlog=backlog>NAS_UNIX_BACKLOG ? NAS_UNIX_BACKLOG :
+                             backlog ? backlog : 1U;
     socket_at(slot)->state=SOCK_LISTEN;
     socket_at(slot)->owner_pid=(uint32_t)nas_current_task->tgid;
     return 0;
@@ -244,7 +245,7 @@ int nas_unix_socket_listen(unsigned slot,unsigned backlog) {
 static int connect_listener(unsigned slot,unsigned listener) {
     struct local_socket *s=socket_at(listener);
     if(!s || s->state!=SOCK_LISTEN)return -ECONNREFUSED;
-    if(s->count==NAS_UNIX_BACKLOG)return -EAGAIN;
+    if(s->count>=s->backlog)return -EAGAIN;
     unsigned peer=NAS_OPEN_FILE_LIMIT;
     for(unsigned i=0;i<NAS_OPEN_FILE_LIMIT;i++)
         if(!nas_open_files[i].refcount && i!=slot) {peer=i;break;}
