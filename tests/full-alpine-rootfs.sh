@@ -36,6 +36,17 @@ sudo tar --numeric-owner -xf "$work/installed-root.tar" -C "$root"
 # provenance only; leave stock OpenRC scripts and runtime rules untouched.
 sudo rm -f "$root/.dockerenv" "$root/run/.containerenv"
 test ! -e "$root/.dockerenv" && test ! -e "$root/run/.containerenv"
+# AF_UNIX is statically built into NaSeed's kernel. Original Alpine
+# OpenRC legitimately calls "modprobe -q unix" before starting the upstream
+# udev daemon. Install the standard Linux built-in-module inventory for the
+# actual kernel's uname release. It is truthful installation metadata, not a
+# pretend loadable driver or a modification of Alpine's init scripts.
+kernel_release=$(sed -n 's/.*"Linux", "", "\([^"]*\)", "NaSeed experimental".*/\1/p' kernel/syscall/dispatch.c | head -n 1)
+test -n "$kernel_release" && test -d "$root/lib" && test ! -L "$root/lib"
+sudo mkdir -p "$root/lib/modules/$kernel_release"
+printf '%s\n' 'kernel/net/unix/unix.ko' | \
+    sudo tee "$root/lib/modules/$kernel_release/modules.builtin" >/dev/null
+sudo touch "$root/lib/modules/$kernel_release/modules.dep"
 echo "PASS: exported Alpine is a real installed OS, not a Docker container"
 sudo rm -f "$root/root/install-profile.sh"
 sudo install -m 0755 tests/full-alpine-dac-probe.py "$root/root/naseed-dac-probe.py"
