@@ -91,16 +91,52 @@ for path in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd; do
     if [ -f "$path" ]; then ovmf="$path"; break; fi
 done
 test -n "$ovmf"
+# Full desktop proof must come from the *HOST QEMU scanout*, not only
+# the guest's /dev/fb0 shadow. Capture a live screendump while original GTK
+# Mousepad is still on screen. No guest screenshot faking or baked-in image.
+monitor_opt=none
+desktop_snapshot_pid=""
+if [ "$weston_mode" = "1" ]; then
+    monitor_opt="unix:$work/desktop-monitor.sock,server,nowait"
+    (
+        counter=0
+        while [ "$counter" -lt 1400 ]; do
+            if [ -S "$work/desktop-monitor.sock" ] &&
+               [ -f "$work/serial.log" ] &&
+               grep -Fq "TGOS_WESTON_REAL_DESKTOP_APPLICATIONS_PASS" "$work/serial.log"; then
+                (printf 'screendump %s\\n' "$work/weston-desktop.ppm"; sleep 0.3) |
+                    timeout 5 socat - "UNIX-CONNECT:$work/desktop-monitor.sock" \
+                    > "$work/weston-monitor.log" 2>&1 || :
+                exit 0
+            fi
+            counter=$((counter+1))
+            sleep 0.1
+        done
+        exit 1
+    ) &
+    desktop_snapshot_pid=$!
+fi
+
 rc=0
 LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
 timeout "${timeout_seconds}s" xvfb-run -a -s "-screen 0 1280x800x24 +extension GLX" \
     qemu-system-x86_64 -M q35 -m "$memory" -cpu qemu64 \
-    -display sdl,gl=on -monitor none -serial stdio -no-reboot -no-shutdown -nic none \
+    -display sdl,gl=on -monitor "$monitor_opt" -serial stdio -no-reboot -no-shutdown -nic none \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
     -drive "if=pflash,unit=0,format=raw,file=$ovmf,readonly=on" \
     -cdrom "$work/tgos-render-alpine.iso" -vga none \
     -device virtio-gpu-gl-pci,disable-legacy=on \
     > "$work/serial.log" 2>&1 || rc=$?
+
+if [ "$weston_mode" = "1" ]; then
+    # QEMU has now exited; do not leave the monitor worker running on failure.
+    if [ -s "$work/weston-desktop.ppm" ]; then
+        wait "$desktop_snapshot_pid" || :
+    else
+        kill "$desktop_snapshot_pid" 2>/dev/null || :
+        wait "$desktop_snapshot_pid" || :
+    fi
+fi
 
 cat "$work/serial.log"
 # Debug exit 0 maps to QEMU isa-debug-exit process status 1.
@@ -127,6 +163,30 @@ if [ "$gpu_kms_mode" = "1" ]; then
         }
     done
 elif [ "$weston_mode" = "1" ]; then
+    test -s "$work/weston-desktop.ppm" || {
+        echo "FAIL: no genuine QEMU scanout screenshot captured" >&2
+        if [ -f "$work/weston-monitor.log" ]; then
+            cat "$work/weston-monitor.log" >&2
+        fi
+        exit 1
+    }
+    # Parse untouched P6 screenshot with only Python stdlib; require real
+    # 800x600 RGB data and a varied desktop picture (not a blank scanout).
+    python3 - "$work/weston-desktop.ppm" <<'PY'
+import pathlib, sys
+raw = pathlib.Path(sys.argv[1]).read_bytes()
+parts = raw.split(b'\n', 3)
+assert len(parts) == 4 and parts[0] == b'P6', "not a host PPM screenshot"
+dims = parts[1].split()
+width, height = int(dims[0]), int(dims[1])
+assert (width, height) == (800, 600), (width, height)
+assert parts[2] == b'255', "invalid host screenshot RGB depth"
+rgb = parts[3]
+assert len(rgb) == width * height * 3, "host screenshot pixel data truncated"
+sample = {rgb[i:i+3] for i in range(0, len(rgb)-3, 3 * 31)}
+assert len(sample) >= 5, f"host screenshot blank or flat ({len(sample)} colors)"
+print(f"TGOS_WESTON_HOST_QEMU_SCREENSHOT_PASS width={width} height={height} sampled_colors={len(sample)}")
+PY
     for marker in \
         "TGOS_WESTON_SAME_GPU_NODES_READY" \
         "TGOS_WESTON_WAYLAND_SOCKET_PASS" \
