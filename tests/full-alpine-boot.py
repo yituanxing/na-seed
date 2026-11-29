@@ -99,7 +99,14 @@ with log.open("w") as output:
             "grep -Eq '^[[:space:]]*nodev[[:space:]]+devtmpfs$' /proc/filesystems && "
             "awk '$2==\"/dev\" && $3==\"devtmpfs\" {ok=1} END {exit !ok}' /proc/mounts && "
             "rc-service udev status && "
-            "udevadm info --query=property --name=/dev/input/event0 | grep -q ID_INPUT",
+            "test -f /run/udev/data/c13:64 && "
+            "test -f /run/udev/data/c13:65 && "
+            "grep -qx 'E:ID_INPUT=1' /run/udev/data/c13:64 && "
+            "grep -qx 'E:ID_INPUT_KEYBOARD=1' /run/udev/data/c13:64 && "
+            "grep -qx 'E:ID_INPUT=1' /run/udev/data/c13:65 && "
+            "grep -qx 'E:ID_INPUT_MOUSE=1' /run/udev/data/c13:65 && "
+            "udevadm info --query=property --name=/dev/input/event0 | grep -qx ID_INPUT_KEYBOARD=1 && "
+            "udevadm info --query=property --name=/dev/input/event1 | grep -qx ID_INPUT_MOUSE=1",
             "UDEV_REAL_DEVICE", required=False)
         if not udev_ok:
             # Distinguish absent live udevd, control socket IPC, failed
