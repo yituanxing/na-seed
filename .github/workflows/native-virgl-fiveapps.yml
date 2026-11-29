@@ -7,6 +7,8 @@ on:
       - "kernel/fd.h"
       - "kernel/fd.c"
       - "kernel/fs/procfs.c"
+      - "kernel/fs/epoll.c"
+      - "kernel/fs/socket_syscall.c"
       - "kernel/task.h"
       - "tests/native-desktop.sh"
       - ".github/workflows/native-virgl-fiveapps.yml"

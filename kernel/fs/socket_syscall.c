@@ -67,7 +67,7 @@ static uint64_t lwip_control_result(int rc) {
  * above this shared implementation. */
 static bool unix_fd(uint64_t fd) {
     return fd<NAS_FD_LIMIT && TASK.fds->entries[fd].kind==FD_SOCKET &&
-           TASK.fds->entries[fd].slot<NAS_OPEN_FILE_LIMIT
+           nas_file_slot_live(TASK.fds->entries[fd].slot)
            && !nas_lwip_socket_is_slot(TASK.fds->entries[fd].slot)
            && !nas_netlink_core_is_slot(TASK.fds->entries[fd].slot)
            && !nas_packet_socket_is_slot(TASK.fds->entries[fd].slot)
