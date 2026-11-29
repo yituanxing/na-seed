@@ -1886,6 +1886,11 @@ int nas_vfs_register_pseudo_mounts(void) {
          * A physical root must not depend on rescue archive contents. */
         if(defaults[i+1].type==&tmp_type)continue;
         external_pseudos[i]=defaults[i+1];
+        /* External installed distributions require the kernel-populated
+         * /dev mount identity recognized by stock udev. Reuse the actual
+         * device registry backend; do not stage or forge device nodes. */
+        if(external_pseudos[i].type==&nas_devfs_type)
+            external_pseudos[i].type=&nas_devtmpfs_type;
         external_pseudos[i].permanent=false;
         rc=nas_vfs_register_mount(&external_pseudos[i]);
         if(rc)goto rollback;
