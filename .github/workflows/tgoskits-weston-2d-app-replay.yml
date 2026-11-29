@@ -1,0 +1,56 @@
+name: NaSeed full original 2D applications replay on Weston VirGL 3D
+on:
+  push:
+    branches: [experiment/tgoskits-weston-gl-20261129]
+    paths:
+      - "tests/tgos-weston-2d-apps.py"
+      - "tests/tgos-weston-guest.py"
+      - "tests/tgos-render-alpine.sh"
+      - ".github/workflows/tgoskits-weston-2d-app-replay.yml"
+      - "kernel/fs/drm_chrdev.c"
+      - "kernel/fs/drm_kms.c"
+      - "kernel/fs/drm_gem.c"
+      - "ports/tgoskits-drm-ffi/**"
+      - "Makefile"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: tgos-original-2d-apps-to-virgl-desktop-replay
+  cancel-in-progress: true
+jobs:
+  original-2d-apps-on-3d-compositor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install genuine QEMU VirGL, Alpine packaging and Rust build dependencies
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends \
+            clang lld make binutils curl cpio xorriso ovmf \
+            qemu-system-x86 qemu-system-gui libvirglrenderer1 \
+            libegl1 libgl1-mesa-dri xvfb xauth socat x11-apps imagemagick
+          rustup toolchain install nightly-2026-11-13 --profile minimal \
+            --component rust-src --target x86_64-unknown-none
+          docker info >/dev/null
+      - name: Verify exact 2D app replay driver and real Weston GL harness syntax
+        run: |
+          sh -n tests/tgos-render-alpine.sh
+          python3 -m py_compile tests/tgos-weston-guest.py tests/tgos-weston-2d-apps.py
+      - name: Replay Thunar, PCManFM, Mousepad and D-Bus on one original Weston VirGL desktop
+        run: |
+          TGOS_WESTON_PROBE=1 TGOS_WESTON_2D_APP_REPLAY=1 \
+          xvfb-run -a -s "-screen 0 1280x800x24 +extension GLX" \
+          sh tests/tgos-render-alpine.sh
+      - name: Preserve original desktop apps, QEMU host screen and kernel serial evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: naseed-original-2d-apps-on-virgl-desktop
+          path: |
+            build/tgos-weston-alpine/serial.log
+            build/tgos-weston-alpine/weston-desktop.ppm
+            build/tgos-weston-alpine/weston-desktop.xwd
+            build/tgos-weston-alpine/weston-monitor.log
+          if-no-files-found: ignore
