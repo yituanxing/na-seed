@@ -1,7 +1,7 @@
 name: NaSeed full original 2D applications replay on Weston VirGL 3D
 on:
   push:
-    branches: [experiment/tgoskits-weston-gl-20261129]
+    branches: [experiment/tgoskits-weston-gl-20261129, experiment/virgl-gtk-physical-input-20261129]
     paths:
       - "tests/tgos-weston-2d-apps.py"
       - "tests/tgos-weston-qmp-input.py"
@@ -17,7 +17,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: tgos-original-2d-apps-to-virgl-desktop-replay
+  group: tgos-original-2d-apps-to-virgl-desktop-replay-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   original-2d-apps-on-3d-compositor:
