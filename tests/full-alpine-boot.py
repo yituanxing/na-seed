@@ -88,7 +88,7 @@ with log.open("w") as output:
             # Never replace upstream D-Bus with a mock or run it as root.
             guest.sendline("timeout 8 dbus-daemon --system --nofork --nopidfile "
                            "--print-address=1 2>&1; echo FULL_DBUS_DIAG_END")
-            guest.expect(r"\\r*\\nFULL_DBUS_DIAG_END\\r*\\n", timeout=40)
+            guest.expect(r"\r*\nFULL_DBUS_DIAG_END\r*\n", timeout=40)
             guest.expect(r"# ", timeout=30)
 
         if phase == "install":
