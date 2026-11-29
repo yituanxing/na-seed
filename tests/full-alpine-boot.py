@@ -80,6 +80,12 @@ with log.open("w") as output:
             "test -x /usr/bin/startxfce4 && apk info -e alpine-base openrc xfce4", "ROOTFS")
         if os.environ.get("NAS_ENABLE_M253_PROBE") == "1":
             run("python3 /root/naseed-dac-probe.py", "REAL_NONROOT_DAC", 120)
+        # OpenRC legitimately loads built-in AF_UNIX via stock modprobe;
+        # then assert actual Linux listen(0) and record boundaries, not
+        # merely a socket() success stub.
+        run("modprobe -q unix && test -s /lib/modules/$(uname -r)/modules.builtin",
+            "UNIX_BUILTIN")
+        run("python3 /root/naseed-unix-probe.py", "UNIX_REAL_ABI", 120)
         # A failed system daemon must not conceal independent distro
         # capability results. The final verdict still fails closed.
         # Real unmodified Alpine eudev must enumerate physical VirtIO input
