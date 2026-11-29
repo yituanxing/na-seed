@@ -2,7 +2,8 @@
 """REAL QEMU VirtIO-GPU 3D BO -> fenced host readback -> KMS 2D scanout.
 
 Uses Alpine's original Python and the existing Linux DRM/VirtGPU ioctls on a
-single card0 file. It does not claim PRIME, Weston, GL rendering or zero-copy.
+separate renderD128 and card0 files. It proves real PRIME FD export/import
+and KMS GPU buffer sharing; it does not claim zero-copy or Weston itself.
 All test pixels are uploaded to the actual QEMU 3D resource first, then erased
 from the CPU backing. The KMS SETCRTC path must use the original TGOSKits
 3D TRANSFER_FROM_HOST + fence to restore the exact bytes before presenting.
@@ -22,6 +23,8 @@ SETCRTC = 0xC06864A2
 RMFB = 0xC00464AF
 GEM_CLOSE = 0x40086409
 GETCAP = 0xC010640C
+PRIME_HANDLE_TO_FD = 0xC00C642D
+PRIME_FD_TO_HANDLE = 0xC00C642E
 WIDTH, HEIGHT, PITCH = 800, 600, 3200
 LOGICAL = PITCH * HEIGHT
 ALLOCATED = (LOGICAL + 4095) & ~4095
@@ -55,6 +58,11 @@ class GpuMap(C.Structure):
                 ("pad", C.c_uint32)]
 
 
+class PrimeHandle(C.Structure):
+    _fields_ = [("handle", C.c_uint32), ("flags", C.c_uint32),
+                ("fd", C.c_int32)]
+
+
 class FB2(C.Structure):
     _fields_ = [("fb_id", C.c_uint32), ("width", C.c_uint32),
                 ("height", C.c_uint32), ("format", C.c_uint32),
@@ -82,30 +90,34 @@ class CRTC(C.Structure):
 assert (C.sizeof(Resource), C.sizeof(GpuMap), C.sizeof(FB2),
         C.sizeof(Mode), C.sizeof(CRTC)) == (56, 16, 104, 68, 104)
 
+source_fd = os.open("/dev/dri/renderD128", os.O_RDWR | os.O_CLOEXEC)
 fd = os.open("/dev/dri/card0", os.O_RDWR | os.O_CLOEXEC)
 fbid = None
 bo_handle = None
+imported_handle = None
+imported_closed = False
+export_fd = None
 pixels = None
 try:
-    # The GPU is not a PRIME/dma-buf exporter yet. A real QEMU transfer and
-    # KMS scanout must NOT change that claim behind Mesa's back.
-    prime = (C.c_uint64 * 2)(5, 0)
-    ioctl(fd, GETCAP, prime)
-    assert prime[1] == 0, f"unimplemented PRIME advertised: {prime[1]:#x}"
-    print("TGOS_GPU_KMS_NO_FAKE_PRIME_CAP_PASS", flush=True)
+    for drm_fd, label in ((source_fd, "renderD128"), (fd, "card0")):
+        prime = (C.c_uint64 * 2)(5, 0)
+        ioctl(drm_fd, GETCAP, prime)
+        assert prime[1] == 3, (
+            f"{label} lacks genuine PRIME import/export: {prime[1]:#x}")
+    print("TGOS_GPU_KMS_REAL_PRIME_CAP_PASS", flush=True)
 
     req = Resource(2, 1, 2, WIDTH, HEIGHT, 1, 1, 0, 0, 0, 0, 0,
                    LOGICAL, PITCH)
-    ioctl(fd, CREATE_3D, req)
+    ioctl(source_fd, CREATE_3D, req)
     bo_handle = req.bo_handle
     assert bo_handle and req.res_handle and req.size == ALLOCATED, (
         bo_handle, req.res_handle, req.size, ALLOCATED)
     print("TGOS_GPU_KMS_REAL_VIRGL_3D_RESOURCE_PASS", flush=True)
 
     gpu_map = GpuMap(0, bo_handle, 0)
-    ioctl(fd, VIRTGPU_MAP, gpu_map)
+    ioctl(source_fd, VIRTGPU_MAP, gpu_map)
     assert gpu_map.offset >= 0x10000000 and gpu_map.offset % 4096 == 0
-    pixels = mmap.mmap(fd, ALLOCATED, flags=mmap.MAP_SHARED,
+    pixels = mmap.mmap(source_fd, ALLOCATED, flags=mmap.MAP_SHARED,
                        prot=mmap.PROT_READ | mmap.PROT_WRITE,
                        offset=gpu_map.offset)
 
@@ -119,28 +131,50 @@ try:
     # Original TGOSKits sends a real RESOURCE_TRANSFER_TO_HOST_3D to QEMU.
     transfer = struct.pack("=11I", bo_handle, 0, 0, 0, WIDTH, HEIGHT, 1,
                            0, 0, PITCH, LOGICAL)
-    fcntl.ioctl(fd, TRANSFER_TO_HOST, transfer)
+    fcntl.ioctl(source_fd, TRANSFER_TO_HOST, transfer)
     print("TGOS_GPU_KMS_REAL_HOST_UPLOAD_PASS", flush=True)
     # Destroy the CPU copy BEFORE KMS: a pass without a real GPU->guest
     # readback would now leave a black scanout and black mapped pixels.
     pixels[:LOGICAL] = b"\x00" * LOGICAL
     assert pixels[:64] == b"\x00" * 64
 
+    # Export an actual source GPU buffer as a Linux DMA-BUF fd; import the
+    # very same resource into a DIFFERENT card0 shared File. Neither handle
+    # number nor the source GPU context is silently reused across Files.
+    exported = PrimeHandle(bo_handle, 3, -1)
+    ioctl(source_fd, PRIME_HANDLE_TO_FD, exported)
+    export_fd = exported.fd
+    assert export_fd is not None and export_fd >= 0
+    imported = PrimeHandle(0, 0, export_fd)
+    ioctl(fd, PRIME_FD_TO_HANDLE, imported)
+    imported_handle = imported.handle
+    assert imported_handle and imported_handle != bo_handle
+    os.close(export_fd)
+    export_fd = None  # KMS import must keep GPU owner alive WITHOUT PRIME fd
+    print("TGOS_GPU_KMS_REAL_PRIME_EXPORT_IMPORT_PASS", flush=True)
+
     fb = FB2()
     fb.width = WIDTH
     fb.height = HEIGHT
     fb.format = 0x34325258  # DRM_FORMAT_XRGB8888
-    fb.handles[0] = bo_handle
+    fb.handles[0] = imported_handle
     fb.pitches[0] = PITCH
     ioctl(fd, ADDFB2, fb)
     fbid = fb.fb_id
     assert fbid
     print("TGOS_GPU_KMS_REAL_3D_FB_BIND_PASS", flush=True)
 
-    # An actual KMS framebuffer must retain the upstream GPU BO until RMFB.
+    # Linux GEM import-handle close is legal after FB creation: the KMS
+    # framebuffer has its OWN object+source GPU OpenFile pins. The imported
+    # handle and exported dma-buf fd can BOTH vanish before scanout.
+    ioctl(fd, GEM_CLOSE, (C.c_uint32 * 2)(imported_handle, 0))
+    imported_closed = True
+    print("TGOS_GPU_KMS_IMPORTED_HANDLE_CLOSE_LIVE_FB_PASS", flush=True)
+
+    # Original host Resource must nevertheless stay valid until RMFB.
     try:
-        fcntl.ioctl(fd, GEM_CLOSE, struct.pack("=II", bo_handle, 0))
-        raise AssertionError("live 3D framebuffer's GPU resource was destroyed")
+        fcntl.ioctl(source_fd, GEM_CLOSE, struct.pack("=II", bo_handle, 0))
+        raise AssertionError("KMS still uses this upstream GPU resource")
     except OSError as error:
         assert error.errno == errno.EBUSY, error
     print("TGOS_GPU_KMS_ACTIVE_BO_UNREF_GUARD_PASS", flush=True)
@@ -177,11 +211,16 @@ finally:
     if fbid:
         ioctl(fd, RMFB, C.c_uint32(fbid))
         print("TGOS_GPU_KMS_RMFB_RELEASE_PASS", flush=True)
+    if imported_handle and not imported_closed:
+        ioctl(fd, GEM_CLOSE, (C.c_uint32 * 2)(imported_handle, 0))
+    if export_fd is not None:
+        os.close(export_fd)
     if bo_handle:
-        ioctl(fd, GEM_CLOSE, (C.c_uint32 * 2)(bo_handle, 0))
+        ioctl(source_fd, GEM_CLOSE, (C.c_uint32 * 2)(bo_handle, 0))
         print("TGOS_GPU_KMS_GPU_RESOURCE_FINAL_CLOSE_PASS", flush=True)
     if pixels:
         pixels.close()
     os.close(fd)
+    os.close(source_fd)
 
 print("TGOS_GPU_KMS_REAL_UPSTREAM_TRANSFER_BRIDGE_PASS", flush=True)
