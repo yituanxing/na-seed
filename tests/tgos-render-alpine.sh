@@ -160,6 +160,8 @@ if [ "$weston_mode" = "1" ]; then
         "ppm:$work/desktop-before.ppm"
     (
         counter=0
+        qmp_editor_sent=0
+        qmp_folder_sent=0
         while [ "$counter" -lt 8000 ]; do
             # Only actual guest process failure causes early HMP quit;
             # never treat a QEMU monitor 'quit' as a passing guest exit.
@@ -170,6 +172,26 @@ if [ "$weston_mode" = "1" ]; then
                     timeout 5 socat - "UNIX-CONNECT:$work/desktop-monitor.sock" \
                     >> "$work/weston-monitor.log" 2>&1 || :
                 exit 1
+            fi
+            if [ "$desktop_apps_mode" = "1" ] && [ -f "$work/serial.log" ]; then
+                if [ "$qmp_editor_sent" = "0" ] &&
+                   grep -Fq "TGOS_WESTON_2D_APPS_QMP_EDITOR_READY" "$work/serial.log"; then
+                    python3 tests/tgos-weston-qmp-input.py "$work/desktop-qmp.sock" editor \
+                        >> "$work/qmp-input.log" 2>&1 || {
+                        cat "$work/qmp-input.log" >&2
+                        exit 1
+                    }
+                    qmp_editor_sent=1
+                fi
+                if [ "$qmp_editor_sent" = "1" ] && [ "$qmp_folder_sent" = "0" ] &&
+                   grep -Fq "TGOS_WESTON_2D_APPS_QMP_FOLDER_READY" "$work/serial.log"; then
+                    python3 tests/tgos-weston-qmp-input.py "$work/desktop-qmp.sock" folder \
+                        >> "$work/qmp-input.log" 2>&1 || {
+                        cat "$work/qmp-input.log" >&2
+                        exit 1
+                    }
+                    qmp_folder_sent=1
+                fi
             fi
             if [ -f "$work/serial.log" ] &&
                grep -Fq "TGOS_WESTON_REAL_DESKTOP_APPLICATIONS_PASS" "$work/serial.log"; then
@@ -201,6 +223,9 @@ if [ "$weston_mode" = "1" ]; then
 else
     set -- timeout "$timeout_seconds" xvfb-run -a \
            -s "-screen 0 1280x800x24 +extension GLX" qemu-system-x86_64
+fi
+if [ "$desktop_apps_mode" = "1" ]; then
+    set -- "$@" -qmp "unix:$work/desktop-qmp.sock,server=on,wait=off"
 fi
 rc=0
 LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
@@ -325,7 +350,9 @@ PY
             "TGOS_WESTON_2D_APPS_GTK_PCMANFM_PASS" \
             "TGOS_WESTON_2D_APPS_GTK_MOUSEPAD_PASS" \
             "TGOS_WESTON_2D_APPS_REAL_DESKTOP_PASS" \
-            "TGOS_WESTON_2D_APPS_ALL_ORIGINAL_APPS_STABLE_PASS"; do
+            "TGOS_WESTON_2D_APPS_ALL_ORIGINAL_APPS_STABLE_PASS" \
+            "TGOS_WESTON_2D_APPS_QMP_EDITOR_SAVED_PASS" \
+            "TGOS_WESTON_2D_APPS_QMP_FOLDER_CREATED_PASS"; do
             grep -Fq "$marker" "$work/serial.log" || {
                 echo "FAIL: original 2D application under 3D VirGL missing $marker" >&2
                 exit 1

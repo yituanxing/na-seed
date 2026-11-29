@@ -107,3 +107,38 @@ def run_replay(env, weston, app_window, require, show_file):
     require(weston.poll() is None, "VirGL compositor exited during GTK replay")
     print("TGOS_WESTON_2D_APPS_REAL_DESKTOP_PASS", flush=True)
     print("TGOS_WESTON_2D_APPS_ALL_ORIGINAL_APPS_STABLE_PASS", flush=True)
+
+    # The Xorg round already proved QMP/VirtIO physical input through the
+    # original GTK programs. Reuse that path on the actual VirGL session:
+    # the host sends QMP keyboard events, only the guest checks file effects.
+    expected_text = "naseed gpu desktop works"
+    print("TGOS_WESTON_2D_APPS_QMP_EDITOR_READY", flush=True)
+    editor_saved = False
+    for _ in range(180):
+        if note.read_text() == expected_text:
+            editor_saved = True
+            break
+        require(weston.poll() is None, "Weston died during QMP GTK editing")
+        require(applications[-1][1].poll() is None,
+                "Mousepad died before QMP keyboard save")
+        time.sleep(0.5)
+    require(editor_saved,
+            "QMP keyboard did not modify and save the original Mousepad document")
+    print("TGOS_WESTON_2D_APPS_QMP_EDITOR_SAVED_PASS", flush=True)
+
+    # The host closes Mousepad through the window manager and sends the
+    # PCManFM/Thunar new-folder accelerator. A fresh on-disk directory is
+    # required, not a dialog screenshot or a synthetic guest-side mkdir.
+    folder = base / "newfolder"
+    require(not folder.exists(), "GUI folder fixture already exists")
+    print("TGOS_WESTON_2D_APPS_QMP_FOLDER_READY", flush=True)
+    folder_created = False
+    for _ in range(180):
+        if folder.is_dir():
+            folder_created = True
+            break
+        require(weston.poll() is None, "Weston died during GUI folder creation")
+        time.sleep(0.5)
+    require(folder_created,
+            "QMP keyboard did not create a directory through the file manager")
+    print("TGOS_WESTON_2D_APPS_QMP_FOLDER_CREATED_PASS", flush=True)
