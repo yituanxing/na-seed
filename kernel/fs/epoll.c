@@ -70,7 +70,7 @@ static bool instance_slot(const struct nas_task *task,uint64_t fd,
 }
 static uint16_t ready_now(const struct ep_watch *w,const struct nas_task *task){
     if(!w->used || w->disabled ||
-       w->slot>=NAS_OPEN_FILE_LIMIT || !nas_open_files[w->slot].refcount)
+       !nas_file_slot_live(w->slot))
         return 0;
     /* All kinds share one open-description operation. Future AF_INET,
      * block devices and filesystems only need to implement their own

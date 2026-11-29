@@ -1,10 +1,13 @@
 name: NaSeed full original 2D applications replay on Weston VirGL 3D
 on:
   push:
-    branches: [experiment/tgoskits-weston-gl-20261129, experiment/virgl-gtk-physical-input-20261129, experiment/virgl-reuse-proven-2d-gui-20261129, experiment/virgl-ext4-reboot-gui-20261129, experiment/virgl-five-apps-ext4-20261129]
+    branches: [experiment/tgoskits-weston-gl-20261129, experiment/virgl-gtk-physical-input-20261129, experiment/virgl-reuse-proven-2d-gui-20261129, experiment/virgl-ext4-reboot-gui-20261129, experiment/virgl-five-apps-ext4-20261129, experiment/virgl-3isa-fiveapps-20261129]
     paths:
       - "tests/tgos-weston-2d-apps.py"
       - "kernel/drivers/pty.c"
+      - "kernel/fd.h"
+      - "kernel/fd.c"
+      - "kernel/task.h"
       - "tests/tgos-weston-qmp-input.py"
       - "tests/tgos-weston-guest.py"
       - "kernel/platform/x86_virtio_pci.c"

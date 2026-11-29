@@ -535,7 +535,7 @@ int64_t nas_proc_readlink(struct nas_proc_node node,char *out,unsigned cap) {
     const struct nas_task *task=living(node.pid);
     if(!task || !task->fds || node.fd>=NAS_FD_LIMIT)return -ENOENT;
     struct nas_fd_entry e=task->fds->entries[node.fd];
-    if(e.kind==FD_CLOSED || e.slot>=NAS_OPEN_FILE_LIMIT)return -ENOENT;
+    if(e.kind==FD_CLOSED || !nas_file_slot_live(e.slot))return -ENOENT;
     const struct nas_open_file *f=&nas_open_files[e.slot];
     /* A genuine VFS-owned open retains its Dentry, so /proc/pid/fd must
      * describe that owned location before consulting the legacy 256-byte
@@ -785,7 +785,7 @@ static uint64_t lock_owner_pid(const void *owner) {
         if(!t || t->state==NAS_TASK_FREE || !t->fds)continue;
         for(unsigned fd=0;fd<NAS_FD_LIMIT;fd++) {
             const struct nas_fd_entry *e=&t->fds->entries[fd];
-            if(e->kind==FD_CLOSED || e->slot>=NAS_OPEN_FILE_LIMIT)continue;
+            if(e->kind==FD_CLOSED || !nas_file_slot_live(e->slot))continue;
             if(owner==&nas_open_files[e->slot])return t->tgid;
         }
     }
