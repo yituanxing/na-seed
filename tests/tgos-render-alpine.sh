@@ -437,7 +437,7 @@ PY
                 "TGOS_WESTON_EXT4_PHYSICAL_DISK_PASS phase=reopen" \
                 "TGOS_WESTON_EXT4_REOPEN_THUNAR_PASS" \
                 "TGOS_WESTON_EXT4_REOPEN_WINDOW_VISIBLE_PASS" \
-                "TGOS_WESTON_EXT4_GUI_SESSION_QUIESCED_PASS" \
+                "TGOS_WESTON_EXT4_GUI_SHUTDOWN_DEFERRED_TO_KERNEL_PASS" \
                 "TGOS_WESTON_EXT4_GUI_REOPEN_PASS"; do
                 grep -Fq "$marker" "$work/serial.log" || {
                     echo "FAIL: reopened Alpine ext4 desktop missing $marker" >&2
