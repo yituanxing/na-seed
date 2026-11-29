@@ -99,34 +99,45 @@ for path in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd; do
     if [ -f "$path" ]; then ovmf="$path"; break; fi
 done
 test -n "$ovmf"
-# Full desktop proof must come from the *HOST QEMU scanout*, not only
-# the guest's /dev/fb0 shadow. Capture a live screendump while original GTK
-# Mousepad is still on screen. No guest screenshot faking or baked-in image.
+# The QEMU GL device has no legacy HMP screenshot Surface. The actual
+# SDL OpenGL presentation is visible instead in the HOST Xvfb window.
+# The Weston job wraps the entire test with xvfb-run so this watcher
+# captures the SAME X11 display as QEMU, not a separate blank server.
 monitor_opt=none
 desktop_snapshot_pid=""
 if [ "$weston_mode" = "1" ]; then
+    test -n "${DISPLAY:-}" || {
+        echo "FAIL: Weston host screenshot requires DISPLAY from outer Xvfb" >&2
+        exit 1
+    }
     monitor_opt="unix:$work/desktop-monitor.sock,server,nowait"
+    xwd -root -silent -display "$DISPLAY" -out "$work/desktop-before.xwd"
+    convert "$work/desktop-before.xwd" -depth 8 -compress none \
+        "ppm:$work/desktop-before.ppm"
     (
         counter=0
         while [ "$counter" -lt 1400 ]; do
-            # A guest application failure is a failed desktop test, not a
-            # reason to burn the entire QEMU timeout. Exit only AFTER the
-            # kernel records userspace nonzero status in the real serial log.
-            # HMP quit cannot turn failure into a PASS (QEMU exits != 1).
+            # Only actual guest process failure causes early HMP quit;
+            # never treat a QEMU monitor 'quit' as a passing guest exit.
             if [ -S "$work/desktop-monitor.sock" ] &&
                [ -f "$work/serial.log" ] &&
                grep -Fq "[FAIL] M1 userspace exited nonzero" "$work/serial.log"; then
-                (printf 'quit\n'; sleep 0.2) |
+                (printf 'quit\\n'; sleep 0.2) |
                     timeout 5 socat - "UNIX-CONNECT:$work/desktop-monitor.sock" \
                     >> "$work/weston-monitor.log" 2>&1 || :
                 exit 1
             fi
-            if [ -S "$work/desktop-monitor.sock" ] &&
-               [ -f "$work/serial.log" ] &&
+            if [ -f "$work/serial.log" ] &&
                grep -Fq "TGOS_WESTON_REAL_DESKTOP_APPLICATIONS_PASS" "$work/serial.log"; then
-                (printf 'screendump %s\n' "$work/weston-desktop.ppm"; sleep 0.3) |
-                    timeout 5 socat - "UNIX-CONNECT:$work/desktop-monitor.sock" \
-                    > "$work/weston-monitor.log" 2>&1 || :
+                # True X11 host display pixels from QEMU's SDL GL window.
+                # Do not use guest FB shadow, HMP's nonexistent GL Surface
+                # or a generated/placeholder screenshot.
+                xwd -root -silent -display "$DISPLAY" \
+                    -out "$work/weston-desktop.xwd" || exit 1
+                convert "$work/weston-desktop.xwd" -depth 8 -compress none \
+                    "ppm:$work/weston-desktop.ppm" || exit 1
+                echo "HOST_XVFB_GENUINE_SDL_SCREEN_CAPTURED" \
+                    > "$work/weston-monitor.log"
                 exit 0
             fi
             counter=$((counter+1))
@@ -137,23 +148,25 @@ if [ "$weston_mode" = "1" ]; then
     desktop_snapshot_pid=$!
 fi
 
-# Real interactive desktop needs actual keyboard and pointer hardware.
-# Preserve original 2D/Mesa tests unchanged: only Weston boots virtio-input.
+# Real interactive desktop needs keyboard/pointer hardware. The Weston
+# runner supplies the Xvfb DISPLAY to BOTH screenshot watcher and QEMU.
 if [ "$weston_mode" = "1" ]; then
-    set -- -device virtio-keyboard-pci,disable-legacy=on \
+    set -- timeout "$timeout_seconds" qemu-system-x86_64 \
+           -device virtio-keyboard-pci,disable-legacy=on \
            -device virtio-mouse-pci,disable-legacy=on
 else
-    set --
+    set -- timeout "$timeout_seconds" xvfb-run -a \
+           -s "-screen 0 1280x800x24 +extension GLX" qemu-system-x86_64
 fi
 rc=0
 LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
-timeout "${timeout_seconds}s" xvfb-run -a -s "-screen 0 1280x800x24 +extension GLX" \
-    qemu-system-x86_64 -M q35 -m "$memory" -cpu qemu64 \
-    -display sdl,gl=on -monitor "$monitor_opt" -serial stdio -no-reboot -no-shutdown -nic none \
+"$@" -M q35 -m "$memory" -cpu qemu64 \
+    -display sdl,gl=on -monitor "$monitor_opt" -serial stdio \
+    -no-reboot -no-shutdown -nic none \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
     -drive "if=pflash,unit=0,format=raw,file=$ovmf,readonly=on" \
     -cdrom "$work/tgos-render-alpine.iso" -vga none \
-    -device virtio-gpu-gl-pci,disable-legacy=on "$@" \
+    -device virtio-gpu-gl-pci,disable-legacy=on \
     > "$work/serial.log" 2>&1 || rc=$?
 
 if [ "$weston_mode" = "1" ]; then
@@ -200,22 +213,44 @@ elif [ "$weston_mode" = "1" ]; then
         fi
         exit 1
     }
-    # Parse untouched P6 screenshot with only Python stdlib; require real
-    # 800x600 RGB data and a varied desktop picture (not a blank scanout).
-    python3 - "$work/weston-desktop.ppm" <<'PY'
+    # Compare host SDL output with the *same* Xvfb display before QEMU
+    # existed. This proves that mapped QEMU graphics changed actual host
+    # display pixels and rules out a uniform, fabricated or blank screenshot.
+    python3 - "$work/desktop-before.ppm" "$work/weston-desktop.ppm" <<'PY'
 import pathlib, sys
-raw = pathlib.Path(sys.argv[1]).read_bytes()
-parts = raw.split(b'\n', 3)
-assert len(parts) == 4 and parts[0] == b'P6', "not a host PPM screenshot"
-dims = parts[1].split()
-width, height = int(dims[0]), int(dims[1])
-assert (width, height) == (800, 600), (width, height)
-assert parts[2] == b'255', "invalid host screenshot RGB depth"
-rgb = parts[3]
-assert len(rgb) == width * height * 3, "host screenshot pixel data truncated"
-sample = {rgb[i:i+3] for i in range(0, len(rgb)-3, 3 * 31)}
-assert len(sample) >= 5, f"host screenshot blank or flat ({len(sample)} colors)"
-print(f"TGOS_WESTON_HOST_QEMU_SCREENSHOT_PASS width={width} height={height} sampled_colors={len(sample)}")
+
+def decode_ppm(filename):
+    raw = pathlib.Path(filename).read_bytes()
+    assert raw.startswith(b"P6"), "not a raw P6 host X11 screenshot"
+    pos = 2
+    tokens = []
+    while len(tokens) < 3:
+        while raw[pos] in b" \t\r\n":
+            pos += 1
+        if raw[pos] == 35:
+            pos = raw.index(10, pos) + 1
+            continue
+        end = pos
+        while raw[end] not in b" \t\r\n":
+            end += 1
+        tokens.append(int(raw[pos:end]))
+        pos = end
+    assert raw[pos] in b" \t\r\n", "PPM header missing pixel delimiter"
+    rgb = raw[pos+1:]
+    width, height, maximum = tokens
+    assert (width,height,maximum)==(1280,800,255), tokens
+    assert len(rgb)==width*height*3, "incomplete actual host RGB frame"
+    return rgb
+
+blank = decode_ppm(sys.argv[1])
+desktop = decode_ppm(sys.argv[2])
+positions = range(0, len(desktop)-2, 3*37)
+colors = {desktop[i:i+3] for i in positions}
+changed = sum(blank[i:i+3]!=desktop[i:i+3] for i in positions)
+assert len(colors)>=5, f"host SDL screen is flat ({len(colors)} colors)"
+assert changed>=300, f"QEMU SDL did not alter host X11 output: {changed}"
+print(f"TGOS_WESTON_HOST_QEMU_SCREENSHOT_PASS width=1280 height=800 "
+      f"sampled_colors={len(colors)} changed_host_pixels={changed}")
 PY
     for marker in \
         "TGOS_WESTON_SAME_GPU_NODES_READY" \
