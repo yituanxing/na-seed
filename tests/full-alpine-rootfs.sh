@@ -31,6 +31,23 @@ mkdir -p "$root"
 sudo tar --numeric-owner -xf "$work/installed-root.tar" -C "$root"
 sudo rm -f "$root/root/install-profile.sh"
 printf 'naseed-alpine\n' | sudo tee "$root/etc/hostname" >/dev/null
+# Preserve the stock Alpine OpenRC runlevels after Docker export.
+# These are symlinks to ORIGINAL APK init scripts, not synthetic services.
+for entry in \
+    sysinit/devfs sysinit/dmesg sysinit/udev sysinit/udev-trigger \
+    sysinit/udev-settle boot/hostname boot/bootmisc boot/localmount \
+    default/seatd default/dbus; do
+    level=${entry%/*}
+    service=${entry#*/}
+    test -x "$root/etc/init.d/$service" || {
+        echo "FAIL: stock Alpine OpenRC service unavailable: $service" >&2
+        exit 1
+    }
+    sudo mkdir -p "$root/etc/runlevels/$level"
+    sudo ln -sfn "/etc/init.d/$service" "$root/etc/runlevels/$entry"
+    test -L "$root/etc/runlevels/$entry"
+done
+echo "PASS: original Alpine sysinit/boot/default service symlinks staged"
 sudo cat "$root/root/installed-package-manifest.txt" > "$work/packages.txt"
 sudo cat "$root/etc/apk/world" > "$work/apk-world.txt"
 test "$(wc -l < "$work/packages.txt")" -gt 100
