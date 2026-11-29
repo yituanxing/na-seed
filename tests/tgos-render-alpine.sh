@@ -23,7 +23,7 @@ if [ "$gpu_kms_mode" = "1" ]; then
 elif [ "$weston_mode" = "1" ]; then
     work="$PWD/build/tgos-weston-alpine"
     guest_script=tgos-weston-guest.py
-    extra_packages="mesa-dri-gallium mesa-egl mesa-gbm mesa-gles weston weston-backend-drm weston-shell-desktop weston-clients weston-terminal wayland-utils libseat seatd eudev xkeyboard-config mousepad font-dejavu"
+    extra_packages="mesa-dri-gallium mesa-egl mesa-gbm mesa-gles weston weston-backend-drm weston-shell-desktop weston-clients weston-terminal wayland-utils libseat seatd eudev xkeyboard-config mousepad font-dejavu gdk-pixbuf gdk-pixbuf-loaders"
     memory=3072M
     timeout_seconds=160
 elif [ "$mesa_mode" = "1" ]; then
@@ -64,6 +64,26 @@ docker run --rm -v "$root:/target" -e "MESA_EXTRA_PACKAGES=$extra_packages" alpi
       -X https://dl-cdn.alpinelinux.org/alpine/v3.23/community \
       add python3 libdrm $MESA_EXTRA_PACKAGES
 '
+# APK --no-scripts intentionally skips post-install triggers. GTK's genuine
+# PNG/image module loader and GSettings databases MUST be generated for the
+# target Alpine rootfs. Build them with the ORIGINAL target binaries before
+# packing the immutable CPIO. This is distro packaging, not a fake GTK shim.
+if [ "$weston_mode" = "1" ]; then
+    sudo chroot "$root" /usr/bin/gdk-pixbuf-query-loaders --update-cache
+    sudo chroot "$root" /usr/bin/glib-compile-schemas /usr/share/glib-2.0/schemas
+    pixbuf_cache="$root/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"
+    test -s "$pixbuf_cache" || {
+        echo "FAIL: original Alpine GDK-Pixbuf loader cache was not generated" >&2
+        exit 1
+    }
+    test -s "$root/usr/share/glib-2.0/schemas/gschemas.compiled" || {
+        echo "FAIL: original Alpine GSettings compiled schemas missing" >&2
+        exit 1
+    }
+    # Modules and cache are real Alpine package artifacts: no static PNG
+    # or custom replacement for GTK's normal GdkPixbuf decode pipeline.
+    echo "TGOS_WESTON_ALPINE_GTK_ASSET_CACHE_READY"
+fi
 sudo mkdir -p "$root/root" "$root/dev" "$root/proc" "$root/tmp" "$root/run"
 sudo cp "tests/$guest_script" "$root/root/$guest_script"
 test -x "$root/usr/bin/python3"
