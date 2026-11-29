@@ -86,7 +86,10 @@ with log.open("w") as output:
         udev_ok = run(
             "rc-status -a; test -L /etc/runlevels/sysinit/udev && "
             "test -L /etc/runlevels/sysinit/udev-trigger && "
-            "grep -Eq '^[[:space:]]*nodev[[:space:]]+devtmpfs
+            "grep -Eq '^[[:space:]]*nodev[[:space:]]+devtmpfs$' /proc/filesystems && "
+            "awk '$2==\"/dev\" && $3==\"devtmpfs\" {ok=1} END {exit !ok}' /proc/mounts && "
+            "rc-service udev status && "
+            "udevadm info --query=property --name=/dev/input/event0 | grep -q ID_INPUT",
             "UDEV_REAL_DEVICE", required=False)
         if not udev_ok:
             run("cat /proc/filesystems; cat /proc/mounts; ls -l /dev/input; "
