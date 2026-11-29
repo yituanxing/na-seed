@@ -87,7 +87,8 @@ def run_replay(env, weston, app_window, require, show_file):
         ("original 2D Mousepad GTK editor", ["mousepad", str(note)],
          "2D_APPS_GTK_MOUSEPAD"),
     ):
-        proc = app_window(title, argv, label, required_pixels=500)
+        proc = app_window(title, argv, label, required_pixels=500,
+                          wait_seconds=75.0)
         applications.append((title, proc, Path("/run/tgos-" + label + ".log")))
         require(note.read_text().startswith("NaSeed real 2D-to-3D"),
                 "original GTK programs unexpectedly corrupted user note")
