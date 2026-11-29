@@ -23,6 +23,14 @@
 #include <stddef.h>
 #include <stdbool.h>
 
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+/* This is the unchanged upstream VirtIO-GPU 3D transfer API, called through
+ * NaSeed's existing Rust transport owner. GPU must finish host readback
+ * before any CPU KMS copy; no new renderer, no synthetic pixels. */
+extern int nas_tgos_original_gpu_render_readback_fb(uint32_t slot,
+                  uint32_t handle,uint32_t width,uint32_t height,
+                  uint32_t pitch);
+#endif
 #define KMS_CRTC 42U
 #define KMS_ENCODER 43U
 #define KMS_CONNECTOR 44U
@@ -146,6 +154,7 @@ _Static_assert(sizeof(struct kms_client_cap)==16U,"Linux DRM client cap");
 struct kms_framebuffer {
     struct nas_vm_device *backing;
     uint32_t id,pitch,owner_slot;
+    uint32_t gpu_bo_handle; /* zero = ordinary CPU dumb buffer */
 };
 static struct kms_framebuffer fbs[KMS_FB_MAX];
 static uint32_t next_fb_id=64U;
@@ -213,6 +222,15 @@ static int copyin(void *dest,uint64_t src,size_t count) {
 }
 static int scanout_copy(struct kms_framebuffer *fb) {
     if(!kms_available() || !fb || !fb->backing)return -ENODEV;
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+    if(fb->gpu_bo_handle) {
+        /* A real, fenced GPU-to-GEM transfer. KMS then uses the existing
+         * proven asynchronous 2D output path, not an unproven 3D scanout. */
+        int rc=nas_tgos_original_gpu_render_readback_fb(
+            fb->owner_slot,fb->gpu_bo_handle,KMS_WIDTH,KMS_HEIGHT,KMS_PITCH);
+        if(rc)return rc;
+    }
+#endif
     uint8_t scratch[KMS_PAGE];
     for(uint64_t pos=0;pos<(uint64_t)KMS_PITCH*KMS_HEIGHT;) {
         uint64_t bytes=(uint64_t)KMS_PITCH*KMS_HEIGHT-pos;
@@ -371,6 +389,18 @@ static uint64_t add_fb(unsigned slot,uint64_t arg,bool modern) {
         backing->put(backing->context);
         return (uint64_t)-EINVAL;
     }
+    uint32_t gpu_bo_handle=0;
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+    uint32_t image_width=0,image_height=0;
+    if(nas_drm_gem_tgos_image_info(slot,handle,
+                                    &image_width,&image_height)==0) {
+        if(!modern || image_width!=KMS_WIDTH || image_height!=KMS_HEIGHT) {
+            backing->put(backing->context);
+            return (uint64_t)-EINVAL;
+        }
+        gpu_bo_handle=handle;
+    }
+#endif
     struct kms_framebuffer *target=NULL;
     for(unsigned i=0;i<KMS_FB_MAX;i++)
         if(!fbs[i].backing){target=&fbs[i];break;}
@@ -388,9 +418,16 @@ static uint64_t add_fb(unsigned slot,uint64_t arg,bool modern) {
     }
     *target=(struct kms_framebuffer){
         .backing=backing,.id=next_fb_id++,
-        .pitch=pitch,.owner_slot=slot
+        .pitch=pitch,.owner_slot=slot,.gpu_bo_handle=gpu_bo_handle
     };
     return 0;
+}
+bool nas_drm_kms_gpu_bo_pinned(unsigned slot,uint32_t handle) {
+    if(!handle || slot>=NAS_OPEN_FILE_LIMIT)return false;
+    for(unsigned i=0;i<KMS_FB_MAX;i++)
+        if(fbs[i].backing && fbs[i].owner_slot==slot &&
+           fbs[i].gpu_bo_handle==handle)return true;
+    return false;
 }
 static int release_fb(struct kms_framebuffer *fb) {
     if(!fb || !fb->backing)return -ENOENT;
