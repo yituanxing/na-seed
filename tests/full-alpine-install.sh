@@ -32,5 +32,5 @@ test -s /etc/apk/world
 test -x /sbin/init
 test -x /usr/bin/startxfce4
 test -x /usr/bin/weston
-rm -f /etc/hostname
-printf 'naseed-alpine\n' > /etc/hostname
+# Docker bind-mounts /etc/hostname; the installed target hostname is
+# written to the exported rootfs by the image builder (not this container).
