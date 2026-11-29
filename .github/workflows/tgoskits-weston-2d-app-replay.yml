@@ -6,6 +6,7 @@ on:
       - "tests/tgos-weston-2d-apps.py"
       - "tests/tgos-weston-qmp-input.py"
       - "tests/tgos-weston-guest.py"
+      - "kernel/platform/x86_virtio_pci.c"
       - "tests/tgos-render-alpine.sh"
       - ".github/workflows/tgoskits-weston-2d-app-replay.yml"
       - "kernel/fs/drm_chrdev.c"
