@@ -420,6 +420,10 @@ PY
         }
     done
     if [ "$desktop_apps_mode" = "1" ]; then
+        grep -Fq "[LWEXT4 PID1 QUIESCED] no live non-init user Tasks" "$work/serial.log" || {
+            echo "FAIL: ordinary ext4 session skipped scheduler-owned user Task quiescence" >&2
+            exit 1
+        }
         grep -Fq "[LWEXT4 GUEST] clean upstream unmount and durable flush" "$work/serial.log" || {
             echo "FAIL: original ext4 guest shutdown was not clean" >&2
             exit 1
