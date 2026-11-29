@@ -27,7 +27,7 @@ int64_t nas_unix_record_sendto(unsigned slot,const struct nas_vfs_path *target,
                                const uint8_t *abstract_name,unsigned abstract_len,
                                const uint8_t *data,unsigned length);
 int64_t nas_unix_record_recvfrom(unsigned slot,uint8_t *data,unsigned cap,
-                                 bool peek,uint8_t source[110],
+                                 bool peek,uint8_t source[112],
                                  unsigned *source_len,unsigned *original_len,
                                  uint32_t credentials[3]);
 #endif
