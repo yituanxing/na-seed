@@ -43,7 +43,8 @@ elif [ "$weston_mode" = "1" ]; then
         # and Weston/Pixman paths, now exercised in GPU VirGL compositor.
         extra_packages="$extra_packages thunar pcmanfm mousepad dbus \
             shared-mime-info adwaita-icon-theme hicolor-icon-theme \
-            desktop-file-utils gdk-pixbuf gdk-pixbuf-loaders"
+            desktop-file-utils gdk-pixbuf gdk-pixbuf-loaders \
+            ristretto xfce4-terminal"
         memory=4096M
         timeout_seconds=460
     fi
@@ -194,7 +195,8 @@ desktop_snapshot_pid=""
 rm -f "$work/weston-desktop.ppm" "$work/weston-desktop.xwd" \
       "$work/qmp-input.log" "$work/desktop-qmp.sock" \
       "$work/desktop-monitor.sock" "$work/weston-monitor.log" \
-      "$work/qmp-reopen-visible.xwd"
+      "$work/qmp-reopen-visible.xwd" \
+      "$work/qmp-terminal-before.xwd" "$work/qmp-terminal-after.xwd"
 if [ "$weston_mode" = "1" ]; then
     test -n "${DISPLAY:-}" || {
         echo "FAIL: Weston host screenshot requires DISPLAY from outer Xvfb" >&2
@@ -208,6 +210,7 @@ if [ "$weston_mode" = "1" ]; then
         counter=0
         qmp_editor_sent=0
         qmp_folder_sent=0
+        qmp_terminal_sent=0
         qmp_reopen_sent=0
         reopen_snapshot_taken=0
         while [ "$counter" -lt 8000 ]; do
@@ -265,6 +268,19 @@ if [ "$weston_mode" = "1" ]; then
                         exit 1
                     }
                     qmp_folder_sent=1
+                fi
+                if [ "$qmp_folder_sent" = "1" ] && [ "$qmp_terminal_sent" = "0" ] &&
+                   grep -Fq "TGOS_WESTON_MORE_APPS_VTE_QMP_INPUT_READY" "$work/serial.log"; then
+                    xwd -root -silent -display "$DISPLAY" \
+                        -out "$work/qmp-terminal-before.xwd" || :
+                    python3 tests/tgos-weston-qmp-input.py "$work/desktop-qmp.sock" terminal \
+                        >> "$work/qmp-input.log" 2>&1 || {
+                        cat "$work/qmp-input.log" >&2
+                        exit 1
+                    }
+                    xwd -root -silent -display "$DISPLAY" \
+                        -out "$work/qmp-terminal-after.xwd" || :
+                    qmp_terminal_sent=1
                 fi
                 fi
             fi
@@ -438,7 +454,8 @@ PY
                 "TGOS_WESTON_EXT4_REOPEN_THUNAR_PASS" \
                 "TGOS_WESTON_EXT4_REOPEN_WINDOW_VISIBLE_PASS" \
                 "TGOS_WESTON_EXT4_GUI_SHUTDOWN_DEFERRED_TO_KERNEL_PASS" \
-                "TGOS_WESTON_EXT4_GUI_REOPEN_PASS"; do
+                "TGOS_WESTON_EXT4_GUI_REOPEN_PASS" \
+                "TGOS_WESTON_EXT4_REOPEN_VTE_COMMAND_PERSISTED_PASS"; do
                 grep -Fq "$marker" "$work/serial.log" || {
                     echo "FAIL: reopened Alpine ext4 desktop missing $marker" >&2
                     exit 1
@@ -461,6 +478,13 @@ PY
             "TGOS_WESTON_2D_APPS_GTK_THUNAR_PASS" \
             "TGOS_WESTON_2D_APPS_GTK_PCMANFM_PASS" \
             "TGOS_WESTON_2D_APPS_GTK_MOUSEPAD_PASS" \
+            "TGOS_WESTON_MORE_APPS_POSIX_PTY_SHELL_PASS" \
+            "TGOS_WESTON_MORE_APPS_CTTY_EXEC_SHELL_PASS" \
+            "TGOS_WESTON_MORE_APPS_REAL_TIOCPKT_PASS" \
+            "TGOS_WESTON_MORE_APPS_REAL_VTE_PTY_CHILD_READY" \
+            "TGOS_WESTON_MORE_APPS_REAL_XFCE4_VTE_SHELL_INPUT_PASS" \
+            "TGOS_WESTON_MORE_APPS_REAL_RISTRETTO_PNG_PASS" \
+            "TGOS_WESTON_EXT4_REAL_VTE_COMMAND_ON_DISK_PASS" \
             "TGOS_WESTON_2D_APPS_REAL_DESKTOP_PASS" \
             "TGOS_WESTON_2D_APPS_ALL_ORIGINAL_APPS_STABLE_PASS" \
             "TGOS_WESTON_2D_APPS_QMP_EDITOR_SAVED_PASS" \
@@ -481,6 +505,13 @@ PY
             "$work/desktop-persistent.ext4" > "$work/ext4-archive.txt" 2>/dev/null
         test "$(cat "$work/ext4-note.txt")" = 'naseed gui roundtrip'
         test "$(cat "$work/ext4-archive.txt")" = 'naseed gui roundtrip'
+        # Read-only host oracle: the ORIGINAL guest VTE shell (not Python)
+        # created this metadata through the physical QMP keyboard. Require
+        # a regular ext4 file after BOTH clean boots, not just an in-guest mark.
+        debugfs -R 'stat /desktop/vtetermok' \
+            "$work/desktop-persistent.ext4" > "$work/ext4-vte-command.txt" 2>&1
+        grep -Fq 'Type: regular' "$work/ext4-vte-command.txt"
+        echo "TGOS_WESTON_EXT4_OFFLINE_VTE_COMMAND_PASS"
         echo "TGOS_WESTON_EXT4_OFFLINE_CONTENT_PASS phase=$( [ "$reopen_mode" = 1 ] && echo reopen || echo edit )"
     else
         # Unchanged strict original Weston/EGL/terminal/editor acceptance.

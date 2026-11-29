@@ -150,6 +150,9 @@ def run_replay(env, weston, app_window, require, show_file, snapshot_fb):
         # physical ext4 disk. Only the GUI can open the existing file.
         require(archived.read_text().strip() == expected,
                 "ext4 archive content missing after independent reboot")
+        require((base / "vtetermok").is_file(),
+                "original Xfce VTE shell command not durable across reboot")
+        print("TGOS_WESTON_EXT4_REOPEN_VTE_COMMAND_PERSISTED_PASS", flush=True)
         thunar = app_window(
             "restarted original Alpine Thunar", ["thunar", str(base)],
             "EXT4_REOPEN_THUNAR", required_pixels=500, wait_seconds=75.0)
@@ -293,6 +296,196 @@ def run_replay(env, weston, app_window, require, show_file, snapshot_fb):
                 "original GTK app damaged saved GUI document")
         require(weston.poll() is None,
                 f"Weston VirGL died while launching {title}")
+
+    # Differentiate basic genuine PTY+BusyBox shell process creation from
+    # Xfce VTE-specific spawn behavior. This runs original /bin/sh through
+    # the real NaSeed /dev/ptmx and /dev/pts implementation, never a fake
+    # terminal or direct host-side edit of the GUI verification document.
+    master, slave = os.openpty()
+    try:
+        pty_shell = subprocess.Popen(
+            ["/bin/sh", "-c", "printf naseed-pty-shell-ok"],
+            stdin=slave, stdout=slave, stderr=slave, env=env)
+        os.close(slave)
+        slave = -1
+        readable, _, _ = select.select([master], [], [], 15.0)
+        require(bool(readable), "real Alpine /bin/sh emitted no PTY output")
+        received = os.read(master, 512)
+        require(b"naseed-pty-shell-ok" in received,
+                "real Alpine /bin/sh PTY result incorrect: " + repr(received))
+        require(pty_shell.wait(timeout=15) == 0,
+                "original /bin/sh subprocess did not exit through PTY")
+        print("TGOS_WESTON_MORE_APPS_POSIX_PTY_SHELL_PASS", flush=True)
+    finally:
+        if slave >= 0:
+            os.close(slave)
+        os.close(master)
+
+    # A simple openpty() with inherited descriptors does NOT cover VTE's
+    # session-leader/controlling-terminal setup. Run a real unmodified Alpine
+    # Python -> setsid -> TIOCSCTTY -> execve(/bin/sh) differential probe.
+    # This is diagnostic only: it never substitutes for VTE or relaxes the
+    # downstream five-original-application acceptance.
+    session_master, session_slave = os.openpty()
+    session_child = None
+    try:
+        ctty_code = (
+            "import fcntl, os, termios\n"
+            "os.setsid()\n"
+            "fcntl.ioctl(0, termios.TIOCSCTTY, 0)\n"
+            "os.execv('/bin/sh', ['/bin/sh', '-c', "
+            "'printf naseed-ctty-shell-ok'])\n"
+        )
+        session_child = subprocess.Popen(
+            [shutil.which("python3") or "/usr/bin/python3", "-c", ctty_code],
+            env=env, stdin=session_slave, stdout=session_slave,
+            stderr=session_slave)
+        os.close(session_slave)
+        session_slave = -1
+        data = bytearray()
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            readable, _, _ = select.select([session_master], [], [], 0.5)
+            if readable:
+                try:
+                    chunk = os.read(session_master, 512)
+                except OSError:  # Linux PTY master EIO after slave close
+                    break
+                if not chunk:
+                    break
+                data.extend(chunk)
+                if b"naseed-ctty-shell-ok" in data:
+                    break
+            if session_child.poll() is not None:
+                break
+        exit_code = session_child.wait(timeout=8)
+        print("TGOS_WESTON_VTE_CTTY_DIAGNOSTIC "
+              f"exit={exit_code} output={bytes(data)!r}", flush=True)
+        require(exit_code == 0 and b"naseed-ctty-shell-ok" in data,
+                "Alpine setsid/TIOCSCTTY/execve shell PTY chain failed")
+        print("TGOS_WESTON_MORE_APPS_CTTY_EXEC_SHELL_PASS", flush=True)
+    finally:
+        if session_child is not None and session_child.poll() is None:
+            session_child.kill()
+            session_child.wait(timeout=8)
+        if session_slave >= 0:
+            os.close(session_slave)
+        os.close(session_master)
+
+    # Exercise Linux's real PTY packet framing, not just successful ioctl.
+    # VTE 0.82 enables TIOCPKT during PTY creation and rejects ENOTTY.
+    import fcntl
+    packet_master, packet_slave = os.openpty()
+    try:
+        fcntl.ioctl(packet_master, 0x5420, struct.pack("i", 1))
+        setting = struct.unpack("i", fcntl.ioctl(
+            packet_master, 0x80045438, bytes(4)))[0]
+        require(setting == 1, "TIOCGPKT did not report enabled packet mode")
+        os.write(packet_slave, b"naseed-packet")
+        ready, _, _ = select.select([packet_master], [], [], 5)
+        require(bool(ready), "TIOCPKT master never became readable")
+        observed = os.read(packet_master, 64)
+        require(observed == b"\0naseed-packet",
+                "TIOCPKT master read lacked real data prefix: " + repr(observed))
+        fcntl.ioctl(packet_master, 0x5420, struct.pack("i", 0))
+        require(struct.unpack("i", fcntl.ioctl(
+            packet_master, 0x80045438, bytes(4)))[0] == 0,
+            "TIOCGPKT did not report disabled packet mode")
+        os.write(packet_slave, b"naseed-raw")
+        ready, _, _ = select.select([packet_master], [], [], 5)
+        require(bool(ready) and os.read(packet_master, 64) == b"naseed-raw",
+                "normal master PTY framing changed after TIOCPKT disable")
+        print("TGOS_WESTON_MORE_APPS_REAL_TIOCPKT_PASS", flush=True)
+    finally:
+        os.close(packet_slave)
+        os.close(packet_master)
+
+    # Do not launch Ristretto before the interactive terminal: its genuine
+    # thumbnail-service warning is a modal GTK toplevel and can occlude VTE.
+    # The original Xfce CLI accepts '--execute' followed by the exact child
+    # argv; this differs from the prior '--command=/bin/sh' code path. Both
+    # variants must still create an unmodified Alpine /bin/sh via VTE/PTY.
+    for title, argv, label in (
+        ("original Alpine Xfce VTE interactive terminal",
+         ["xfce4-terminal", "--disable-server", "--execute", "/bin/sh", "-i"],
+         "REAL_XFCE4_TERMINAL"),
+    ):
+        require(shutil.which(argv[0]) is not None,
+                f"signed Alpine {argv[0]} binary absent")
+        proc = app_window(title, argv, label, required_pixels=500,
+                          wait_seconds=75.0)
+        applications.append((title, proc,
+                             Path("/run/tgos-" + label + ".log")))
+        require(proc.poll() is None and weston.poll() is None,
+                f"real Alpine {argv[0]} failed after drawing")
+        print("TGOS_WESTON_MORE_APPS_" + label + "_PASS", flush=True)
+
+    # A drawn terminal window is not proof VTE actually launched a PTY
+    # child. First REQUIRE a real /bin/sh process, then physical QMP input.
+    shell_pids = []
+    deadline = time.monotonic() + 45
+    while time.monotonic() < deadline:
+        ps = subprocess.run(["pidof", "sh"], text=True,
+                            capture_output=True, timeout=8)
+        if ps.returncode == 0:
+            shell_pids = [int(pid) for pid in ps.stdout.split()
+                          if pid.isdigit()]
+            if shell_pids:
+                break
+        require(applications[-1][1].poll() is None and weston.poll() is None,
+                "Xfce VTE/Weston terminated before spawning real /bin/sh")
+        time.sleep(0.5)
+    require(shell_pids,
+            "Xfce VTE --execute did not spawn original Alpine /bin/sh PTY")
+    print("TGOS_WESTON_MORE_APPS_REAL_VTE_PTY_CHILD_READY pids=" +
+          repr(shell_pids), flush=True)
+
+    # A terminal window alone is not enough. Inject the actual host QMP
+    # VirtIO keyboard into the upstream VTE + PTY + /bin/sh; only the
+    # unmodified in-guest shell can create this file.
+    terminal_file = base / "vtetermok"
+    require(not terminal_file.exists(), "VTE keyboard fixture already exists")
+    print("TGOS_WESTON_MORE_APPS_VTE_QMP_INPUT_READY", flush=True)
+    deadline = time.monotonic() + 75
+    while time.monotonic() < deadline:
+        if terminal_file.is_file():
+            break
+        require(weston.poll() is None and applications[-1][1].poll() is None,
+                "real Xfce VTE or VirGL compositor died during input")
+        time.sleep(0.4)
+    if not terminal_file.is_file():
+        show_file(Path("/run/tgos-REAL_XFCE4_TERMINAL.log"))
+        probe = subprocess.run(["pidof", "sh"], capture_output=True,
+                               text=True, timeout=10)
+        print("TGOS_WESTON_VTE_SHELL_PROCESSES "
+              f"rc={probe.returncode} pids={probe.stdout.strip()!r}",
+              flush=True)
+    require(terminal_file.is_file(),
+            "QMP VirtIO keyboard did not execute touch in original Xfce VTE shell")
+    require(note.read_text().strip() == expected,
+            "physical terminal input corrupted the previously saved GTK note")
+    print("TGOS_WESTON_MORE_APPS_REAL_XFCE4_VTE_SHELL_INPUT_PASS", flush=True)
+
+    # Finally prove five ORIGINAL Alpine GTK desktop apps coexist on the
+    # same live GPU. Ristretto's real modal thumbnail warning is deliberately
+    # left intact, never patched or bypassed to make terminal typing pass.
+    label = "REAL_RISTRETTO_PNG"
+    proc = app_window(
+        "original Alpine Ristretto PNG image viewer",
+        ["ristretto", str(decoded_png)], label,
+        required_pixels=500, wait_seconds=75.0)
+    applications.append(("original Alpine Ristretto PNG image viewer", proc,
+                         Path("/run/tgos-" + label + ".log")))
+    print("TGOS_WESTON_MORE_APPS_REAL_RISTRETTO_PNG_PASS", flush=True)
+
+    # This marker is created ONLY by a physical QMP keyboard command
+    # in the real upstream VTE /bin/sh, on the mounted ext4 disk.
+    # The second independent boot must prove it survived clean shutdown.
+    terminal_file = base / "vtetermok"
+    require(terminal_file.is_file(), "VTE Shell result not on real ext4")
+    with terminal_file.open("rb") as stream:
+        os.fsync(stream.fileno())
+    print("TGOS_WESTON_EXT4_REAL_VTE_COMMAND_ON_DISK_PASS", flush=True)
 
     time.sleep(4)
     for title, proc, logfile in applications:
