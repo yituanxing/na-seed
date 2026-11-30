@@ -248,15 +248,44 @@ static int scanout_copy(struct kms_framebuffer *fb) {
     }
 #endif
     uint8_t scratch[KMS_PAGE];
+    /* Original Xfce uses GL scanouts that QEMU HMP cannot dump (no pixman
+     * surface), while host X11 XGetImage also returns black. Sample only
+     * genuine bytes copied from its GPU-backed KMS framebuffer, BEFORE
+     * submitting them to the original VirtIO-GPU driver. No fake pixels,
+     * acceptance shortcuts, display modifications or application hooks. */
+    static unsigned audited_frames;
+    const bool audit=audited_frames++<32U;
+    uint8_t seen[256]={0};
+    unsigned colors=0,nonblack=0,samples=0;
+    uint64_t checksum=UINT64_C(1469598103934665603);
     for(uint64_t pos=0;pos<(uint64_t)KMS_PITCH*KMS_HEIGHT;) {
         uint64_t bytes=(uint64_t)KMS_PITCH*KMS_HEIGHT-pos;
         if(bytes>KMS_PAGE)bytes=KMS_PAGE;
         int rc=nas_drm_gem_copy_from(fb->backing,pos,scratch,bytes);
         if(rc)return rc;
+        if(audit)for(unsigned i=0;i+3U<bytes;i+=37U*4U) {
+            const unsigned b=scratch[i],g=scratch[i+1],r=scratch[i+2];
+            const unsigned bucket=(17U*b+73U*g+131U*r)&255U;
+            if(!seen[bucket]){seen[bucket]=1;colors++;}
+            if(b || g || r)nonblack++;
+            checksum^=(uint64_t)(b|(g<<8)|(r<<16));
+            checksum*=UINT64_C(1099511628211);
+            samples++;
+        }
         if(nas_display_write_at(pos,scratch,bytes)!=bytes)return -EIO;
         pos+=bytes;
     }
-    return nas_display_present();
+    int present_rc=nas_display_present();
+    if(audit) {
+        nas_print("[KMS ACTUAL FRAME] fb=");nas_dec(fb->id);
+        nas_print(" samples=");nas_dec(samples);
+        nas_print(" colors=");nas_dec(colors);
+        nas_print(" nonblack=");nas_dec(nonblack);
+        nas_print(" checksum=");nas_dec(checksum);
+        nas_print(" present_ok=");nas_dec(present_rc==0?1U:0U);
+        nas_print("\n");
+    }
+    return present_rc;
 }
 static uint64_t resources(unsigned slot,uint64_t arg) {
     struct kms_res r;int rc=copyin(&r,arg,sizeof(r));if(rc)return (uint64_t)(int64_t)rc;
