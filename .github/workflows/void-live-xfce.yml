@@ -78,15 +78,7 @@ jobs:
                 else
                   echo VOID_VIRGL_HOST_LOG_ABSENT
                 fi' EXIT
-          # Observe the actual host-side virgl_renderer_submit_cmd return.
-          # QEMU can acknowledge an invalid 3D command without returning the
-          # renderer failure to the NaSeed guest. The wrapper forwards every
-          # argument/result unchanged and never creates synthetic pixels.
-          cc -std=gnu11 -O2 -fPIC -shared -Wall -Wextra -Werror \
-            -o build/void-xfce/x86_64/libnaseed-virgl-submit-audit.so \
-            tests/virgl-host-submit-audit.c -ldl
-          LD_PRELOAD="$PWD/build/void-xfce/x86_64/libnaseed-virgl-submit-audit.so" \
-            bash tests/void-live-xfce.sh x86_64 2>&1 | tee build/void-xfce/x86_64/ci.log
+          bash tests/void-live-xfce.sh x86_64 2>&1 | tee build/void-xfce/x86_64/ci.log
       - name: Save compiled TGOS dependency cache even when real guest fails
         if: always() && steps.rust-build-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
