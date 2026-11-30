@@ -734,8 +734,50 @@ static void emit_flip_event(unsigned slot,uint64_t user_data) {
     fifo->records[tail]=event;
     ++fifo->count;
 }
+/* The experimental GPU-backed KMS path copies pixels to the original
+ * TGOSKits VirtIO 2D scanout; unlike a real zero-copy KMS plane the displayed
+ * host resource does NOT alias the guest GEM/3D resource. Upstream Xorg's
+ * glamor front buffer can change without a subsequent DIRTYFB or PAGE_FLIP.
+ * Refresh that actual source periodically, from a safe scheduler boundary.
+ * Never synthesize content, never bypass GEM/DRM ownership, and never run
+ * the 3D readback in an IRQ or userspace C continuation.
+ * This is deliberately limited to 3D-backed scanout, not ordinary dumb
+ * buffer KMS users which retain their event-driven presentation.
+ */
+static int kms_live_gpu_scanout_refresh(void) {
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+    static uint64_t next_refresh_ns;
+    static unsigned refresh_count;
+    if(!crtc_enabled || !current_fb || flip.pending) {
+        next_refresh_ns=0;
+        return 0;
+    }
+    struct kms_framebuffer *fb=find_fb(current_fb);
+    if(!fb || !fb->gpu_bo_handle)return 0;
+    const uint64_t now=nas_arch_monotonic_ns();
+    if(now<next_refresh_ns)return 0;
+    const struct nas_virtio_gpu_scanout_state state={
+        0
+    };
+    /* The GPU driver's present callback has just drained its previous
+     * submission. A live File pin and settled KMS front buffer are still
+     * verified by the shared scanout_copy implementation below. */
+    (void)state;
+    next_refresh_ns=now+UINT64_C(100000000); /* <=10 real frames/s */
+    int rc=scanout_copy(fb);
+    if(refresh_count++<16U) {
+        nas_print("[KMS LIVE REFRESH] fb=");nas_dec(fb->id);
+        nas_print(" rc=");nas_dec(rc==0?0U:(unsigned)(-rc));
+        nas_print(" refresh=");nas_dec(refresh_count);
+        nas_print("\n");
+    }
+    return rc;
+#else
+    return 0;
+#endif
+}
 int nas_drm_kms_deferred_step(void) {
-    if(!flip.pending)return 0;
+    if(!flip.pending)return kms_live_gpu_scanout_refresh();
     struct nas_virtio_gpu_scanout_state state={0};
     nas_virtio_gpu_get_scanout_state(&state);
     if(!state.ready)return -ENODEV;
