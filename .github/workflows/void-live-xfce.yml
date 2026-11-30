@@ -1,0 +1,75 @@
+name: Original Void musl Xfce Live on NaSeed (x86_64)
+on:
+  push:
+    branches:
+      - experiment/alpine-lightdm-preexec-audit-20261130
+    paths:
+      - .github/workflows/void-live-xfce.yml
+      - tests/void-live-xfce.sh
+      - tests/void-live-xfce-boot.py
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: original-void-xfce-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  void-xfce-vendor-rootfs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install original QEMU VirGL and ISO/rootfs extraction dependencies
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends \
+            git clang lld make binutils curl python3 python3-pexpect cpio \
+            xorriso squashfs-tools busybox-static qemu-system-x86 qemu-system-gui \
+            ipxe-qemu ovmf dosfstools mtools e2fsprogs fdisk \
+            libvirglrenderer1 libegl1 libgl1-mesa-dri libgl1 \
+            xvfb xauth x11-apps imagemagick
+          rustup toolchain install nightly-2026-11-13 --profile minimal \
+            --component rust-src --target x86_64-unknown-none
+      - name: Restore official immutable Void Xfce Live ISO
+        id: void-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: build/void-xfce/x86_64/void-live-x86_64-musl-20250202-xfce.iso
+          key: naseed-void-x86_64-musl-20250202-xfce-v1
+      - name: Check staging scripts before running full guest
+        run: |
+          bash -n tests/void-live-xfce.sh
+          python3 -m py_compile tests/void-live-xfce-boot.py
+          git diff --check
+      - name: Boot publisher-built Void musl Xfce with real NaSeed and VirGL
+        run: bash tests/void-live-xfce.sh x86_64
+      - name: Verify official ISO checksum before saving immutable cache
+        id: verified-iso
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd build/void-xfce/x86_64
+          iso=void-live-x86_64-musl-20250202-xfce.iso
+          if test -s "$iso" && test -s sha256sum.txt; then
+            line=$(awk -v n="$iso" '$2==n {print}' sha256sum.txt)
+            if test -n "$line" && printf '%s\n' "$line" | sha256sum --check --status; then
+              echo "valid=yes" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+      - name: Cache only checksum-verified pristine vendor ISO (never booted disk)
+        if: always() && steps.void-cache.outputs.cache-hit != 'true' && steps.verified-iso.outputs.valid == 'yes'
+        uses: actions/cache/save@v4
+        with:
+          path: build/void-xfce/x86_64/void-live-x86_64-musl-20250202-xfce.iso
+          key: naseed-void-x86_64-musl-20250202-xfce-v1
+      - name: Preserve guest runit/LightDM/Xorg logs and host GPU pixels
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: actual-void-xfce-x86
+          path: |
+            build/void-xfce/x86_64/void-serial.log
+            build/void-xfce/x86_64/*.xwd
+            build/void-xfce/x86_64/sha256sum.txt
+          if-no-files-found: ignore
