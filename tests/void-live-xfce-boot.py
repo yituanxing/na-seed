@@ -126,8 +126,15 @@ with (work / "void-serial.log").open("w") as log:
     monitor = None
     try:
         monitor = monitor_connect()
-        initial_guest_frame = monitor_screen(monitor, "void-before-guest")
-        print(f"VOID_QEMU_CONSOLE_BASELINE bytes={len(initial_guest_frame)}", flush=True)
+        # A cold VirtIO-GPU may not expose a scanout until its guest driver
+        # sets the first mode. This is diagnostic only, not a precondition
+        # for capturing the fully booted Xfce display.
+        try:
+            initial_guest_frame = monitor_screen(monitor, "void-before-guest")
+            print(f"VOID_QEMU_CONSOLE_BASELINE bytes={len(initial_guest_frame)}", flush=True)
+        except RuntimeError as exc:
+            print(f"VOID_QEMU_CONSOLE_BASELINE_UNAVAILABLE: {exc}", flush=True)
+            initial_guest_frame = b""
         # Real Xfce is the first acceptance goal. Do not block its
         # observation on a *different* tty/login/PAM bug. The guest-side
         # Full original Void Xfce starts xfwm4/xfdesktop after 200+ host
@@ -147,7 +154,7 @@ with (work / "void-serial.log").open("w") as log:
             # "[FD PREMATURE FINAL]" prefix killed QEMU while the kernel
             # was still printing closer_pid, owner_pid, fd, kind and slot,
             # making this persistent refcount failure impossible to triage.
-            r"\[FAIL\] M1 [^\r\n]*\r?\n",
+            r"\[FAIL\] M1 [^\r\n]+[\r\n]+",
             "Cannot continue due to errors above",
             pexpect.EOF, pexpect.TIMEOUT
         ], timeout=600)
