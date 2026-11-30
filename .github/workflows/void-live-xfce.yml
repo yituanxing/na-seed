@@ -73,15 +73,15 @@ jobs:
           source=Path(sys.argv[1])
           data=source.read_text()
           import re
-          # Ubuntu 1.0.0 casts ndw to uint32_t while newer versions do not.
-          # Match the real submit call, not one hard-coded source formatting.
-          pattern=r"return\s+ctx->submit_cmd\s*\(\s*ctx\s*,\s*buffer\s*,\s*[^;]+\);"
-          matches=list(re.finditer(pattern,data))
-          assert len(matches)==1, "virgl upstream submit call not uniquely found"
+          # Add the context restore to the exported SUBMIT function entry
+          # itself; older upstream versions use distinct body implementations.
+          pattern=r"\bint\s+virgl_renderer_submit_cmd\s*\([^;{}]*\)\s*\{"
+          matches=list(re.finditer(pattern,data,re.S))
+          assert len(matches)==1, "virgl upstream public submit function not found"
           m=matches[0]
-          new=("/* NaSeed CI: rebind after QEMU UI context switches. */\n"
-               "   virgl_renderer_force_ctx_0();\n   "+m.group(0))
-          source.write_text(data[:m.start()]+new+data[m.end():])
+          new=("\n  /* NaSeed CI: rebind after QEMU UI context switches. */\n"
+               "  virgl_renderer_force_ctx_0();")
+          source.write_text(data[:m.end()]+new+data[m.end():])
           PY
           meson setup "$src/_naseed_debug" "$src" --buildtype=debug -Db_ndebug=false -Dprefix=/usr/local
           meson compile -C "$src/_naseed_debug" -j 2
