@@ -93,11 +93,17 @@ def monitor_screen(sock, stage):
     """Read genuine QEMU GPU console pixels, not the host Xvfb root."""
     path = work / (stage + ".ppm")
     path.unlink(missing_ok=True)
-    sock.sendall(f"screendump {path}\n".encode("ascii"))
+    # HMP has a limited interactive command-line editor. Feeding the full
+    # GitHub runner path triggers readline's cursor-edit buffer and silently
+    # truncates the file name. Use a SHORT command, then archive the image.
+    short_path = Path("/tmp/ns-guest.ppm")
+    short_path.unlink(missing_ok=True)
+    sock.sendall(f"screendump {short_path}\n".encode("ascii"))
     output = monitor_read_prompt(sock)
-    if not path.is_file():
+    if not short_path.is_file():
         raise RuntimeError("QEMU guest screendump unavailable: " +
-                           output.decode("utf-8", "replace")[-1200:])
+                           output.decode("utf-8", "replace")[-400:])
+    os.replace(short_path, path)
     raw = path.read_bytes()
     match = re.match(rb"P6\s+(\d+)\s+(\d+)\s+(\d+)\s", raw)
     if not match:
