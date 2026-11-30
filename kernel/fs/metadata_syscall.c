@@ -409,7 +409,21 @@ static uint64_t sys_fchmod_fd(uint64_t fd,uint64_t mode) {
     const struct nas_open_file *opened=&nas_open_files[TASK.fds->entries[fd].slot];
     if(opened->status_flags&NAS_LINUX_O_PATH)return (uint64_t)-EBADF;
     if(!opened->vnode_pinned)return (uint64_t)-EBADF;
-    return (uint64_t)(int64_t)nas_vfs_chmod(&opened->vnode,mode);
+    int rc=nas_vfs_chmod(&opened->vnode,mode);
+    if(rc==-EROFS) {
+        static unsigned ro_fd_count;
+        if(ro_fd_count++<8U) {
+            nas_print("[CHMOD WRONG MOUNT] via=fd pid=");
+            nas_dec(TASK.pid);
+            nas_print(" fd=");nas_dec(fd);
+            nas_print(" slot=");nas_dec(TASK.fds->entries[fd].slot);
+            nas_print(" fs=");
+            nas_print(opened->vnode.filesystem?
+                      opened->vnode.filesystem->name:"?");
+            nas_print("\n");
+        }
+    }
+    return (uint64_t)(int64_t)rc;
 }
 /* One inode selector for chmodat and chownat: an owned named Path, a
  * borrowed O_PATH File, or the pinned cwd. DAC and link mutation remain VFS
@@ -458,6 +472,19 @@ static uint64_t sys_chmod_path(uint64_t dirfd,uint64_t filename,
     /* Named symlink nofollow cannot silently mutate its referent. */
     rc=(path.dentry && node.is_symlink && (flags&0x100ULL)) ?
        -EOPNOTSUPP : nas_vfs_chmod(&node,mode);
+    if(rc==-EROFS) {
+        static unsigned ro_path_count;
+        if(ro_path_count++<8U) {
+            nas_print("[CHMOD WRONG MOUNT] via=path pid=");
+            nas_dec(TASK.pid);
+            nas_print(" flags=");nas_dec(flags);
+            nas_print(" path=");nas_print(request.pathname?
+                                           request.pathname:"(empty)");
+            nas_print(" fs=");nas_print(node.filesystem?
+                                       node.filesystem->name:"?");
+            nas_print("\n");
+        }
+    }
     if(path.dentry)end_mounted_lookup(&request,&path);
     return (uint64_t)(int64_t)rc;
 }
