@@ -60,6 +60,62 @@ void nas_fd_report_exhaustion(const char *operation) {
     nas_print(" open="); nas_dec(occupied);
     nas_print(" capacity="); nas_dec(NAS_OPEN_FILE_LIMIT);
     nas_print("\n");
+
+    /* The first real ENFILE in original Xfce must distinguish workload
+     * pressure from leaked kernel-owned File references. Task-local FDs
+     * name shared OpenFiles; count each distinct CLONE_FILES table ONCE.
+     * Never change ownership, free a File or print an unbounded trace. */
+    static bool reported;
+    if(reported)return;
+    reported=true;
+    unsigned table_refs[NAS_OPEN_FILE_LIMIT]={0};
+    unsigned kinds[32]={0};
+    unsigned tables=0,fd_count=0,bad_slots=0;
+    for(unsigned i=0;i<NAS_TASK_LIMIT;i++) {
+        const struct nas_task *task=nas_task_at(i);
+        if(!task || task->state==NAS_TASK_FREE || !task->files ||
+           task->fds!=&task->files->table)continue;
+        bool visited=false;
+        for(unsigned j=0;j<i;j++) {
+            const struct nas_task *earlier=nas_task_at(j);
+            if(earlier && earlier->state!=NAS_TASK_FREE &&
+               earlier->files==task->files) {visited=true;break;}
+        }
+        if(visited)continue;
+        tables++;
+        for(unsigned fd=0;fd<NAS_FD_LIMIT;fd++) {
+            const struct nas_fd_entry *entry=&task->fds->entries[fd];
+            if(entry->kind==FD_CLOSED)continue;
+            fd_count++;
+            if(entry->slot>=NAS_OPEN_FILE_LIMIT) {bad_slots++;continue;}
+            table_refs[entry->slot]++;
+            if(entry->kind<sizeof(kinds)/sizeof(kinds[0]))
+                kinds[entry->kind]++;
+        }
+    }
+    unsigned without_fd=0,example_count=0;
+    for(unsigned slot=0;slot<NAS_OPEN_FILE_LIMIT;slot++) {
+        if(!nas_open_files[slot].refcount || table_refs[slot])continue;
+        without_fd++;
+        if(example_count++>=12U)continue;
+        nas_print("[FD CAP UNLINKED] slot=");nas_dec(slot);
+        nas_print(" refs=");nas_dec(nas_open_files[slot].refcount);
+        if(nas_open_files[slot].lease_token)nas_print(" lease");
+        if(nas_open_files[slot].origin_path) {
+            nas_print(" path=");nas_print(nas_open_files[slot].origin_path);
+        }
+        nas_print("\n");
+    }
+    nas_print("[FD CAP SUMMARY] tables=");nas_dec(tables);
+    nas_print(" fds=");nas_dec(fd_count);
+    nas_print(" unlinked=");nas_dec(without_fd);
+    nas_print(" invalid_slots=");nas_dec(bad_slots);
+    nas_print("\n");
+    for(unsigned kind=1;kind<sizeof(kinds)/sizeof(kinds[0]);kind++) {
+        if(!kinds[kind])continue;
+        nas_print("[FD CAP KIND] kind=");nas_dec(kind);
+        nas_print(" fds=");nas_dec(kinds[kind]);nas_print("\n");
+    }
 }
 
 
