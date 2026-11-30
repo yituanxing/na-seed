@@ -593,6 +593,30 @@ static int ext_sync_inode(const struct nas_fs_node *node) {
     if(!node || !node->mount || !node->mount->private_data)return -EINVAL;
     return ext_sync_mount(node->mount->private_data);
 }
+/* Linux mount(MS_REMOUNT) must update the *real* ext4 superblock and VFS
+ * read-only policy together, without detaching the live root (which would
+ * invalidate pinned open files and cwd paths). Prior to RO, flush both
+ * upstream ext4 cache and the physical BlockDevice write cache. */
+static int ext_remount_mode(const struct nas_vfs_mount *mounted,bool read_only) {
+    if(!mounted || !mounted->private_data)return -EINVAL;
+    struct nas_lwext4_mount *ctx=mounted->private_data;
+    if(!ctx->mounted || !ctx->device.ext.fs || !ctx->device.storage)
+        return -ENODEV;
+    if(!read_only && !ctx->remount_rw_permitted)return -EROFS;
+    if(ctx->device.ext.fs->read_only==read_only &&
+       mounted->read_only==read_only)return 0;
+    if(read_only && !ctx->device.ext.fs->read_only) {
+        int rc=ext_sync_mount(ctx);
+        if(rc)return rc;
+    }
+    /* Vendor lwext4 honors this live fs.read_only flag in all mutation
+     * operations. Keep the original mount descriptor in sync for the
+     * adapter's durable shutdown path; generic VFS publishes its own
+     * stable superblock only after this callback succeeds. */
+    ctx->device.ext.fs->read_only=read_only;
+    ctx->mount.read_only=read_only;
+    return 0;
+}
 /* The VFS's (mount, inode) is already resolved and can outlive a name.
  * Alter the SAME upstream ext4 inode used by stat/read/write, including an
  * open inode after rename, instead of reopening an obsolete pathname via
@@ -1302,7 +1326,7 @@ static int ext_read_directory(const struct nas_fs_node *node,
     return (int)copied;
 }
 static const struct nas_vfs_type ext_type={
-    .name="lwext4",
+    .name="lwext4",.linux_fstype="ext4",
     .exec_source_label="lwext4",
     .root=ext_lookup_root,.lookup_child=ext_lookup_child,
     .readlink=ext_readlink_node,
@@ -1314,6 +1338,7 @@ static const struct nas_vfs_type ext_type={
     .acquire_shared_page=ext_acquire_readonly_shared_page,
     .shared_page_resident=ext_readonly_shared_resident,
     .resize=ext_resize_inode,.sync=ext_sync_inode,
+    .remount=ext_remount_mode,
     .read_dir=ext_read_directory,
     .chmod=ext_chmod_inode,.chown=ext_chown_inode,.utimens=ext_utimens_inode,
     .create=ext_create_path,.mkdir=ext_mkdir_path,
@@ -1567,6 +1592,7 @@ int nas_lwext4_device_mount(struct nas_lwext4_mount *ctx,
             goto FailMount;
         }
     }
+    ctx->remount_rw_permitted=writable && !ctx->device.ext.fs->read_only;
     ctx->mount=(struct nas_vfs_mount){
         .mountpoint=ctx->mount_point,
         .type=&ext_type,
