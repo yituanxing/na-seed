@@ -522,20 +522,33 @@ static uint64_t sys_mount(uint64_t source_ptr,uint64_t target_ptr,
      * Procfs has no executable regular files,
      * device nodes or set-ID transitions; runtime tmpfs implements
      * strict atime and separately limits its data pages and inodes.
-     * Bind/remount/propagation and tmpfs noexec remain unsupported. */
+     * Root ext4 remount is supported by the actual provider; bind and
+     * propagation mounts and tmpfs noexec remain unsupported. */
     flags &= ~(1ULL<<15);
-    char source[64]={0},fstype[32],target[256],data[256]={0};
+    char source[64]={0},fstype[32]={0},target[256],data[256]={0};
+    const uint64_t MS_REMOUNT=32ULL, MS_RDONLY=1ULL;
     int rc=0;
     if(source_ptr)rc=nas_user_read_cstr(source_ptr,source,sizeof(source));
-    if(!rc && !type_ptr)rc=-EINVAL;
-    if(!rc)rc=nas_user_read_cstr(type_ptr,fstype,sizeof(fstype));
+    /* Linux permits a NULL type for remounting an existing superblock. */
+    if(!rc && !type_ptr && !(flags&MS_REMOUNT))rc=-EINVAL;
+    if(!rc && type_ptr)rc=nas_user_read_cstr(type_ptr,fstype,sizeof(fstype));
     if(!rc && data_ptr)rc=nas_user_read_cstr(data_ptr,data,sizeof(data));
     if(rc)return (uint64_t)(int64_t)rc;
+    rc=mount_target(target_ptr,target);
+    if(rc)return (uint64_t)(int64_t)rc;
+    /* A genuine ext4 root already exists. Remount its real superblock,
+     * with a durable flush on RW->RO, instead of attaching a duplicate.
+     * Silently ignoring MS_RDONLY would corrupt distro fsck assumptions. */
+    if((flags&MS_REMOUNT) && !strcmp(target,"/")) {
+        if(fstype[0] && strcmp(fstype,"ext4"))return (uint64_t)-EINVAL;
+        if(data[0] || (flags&~(MS_REMOUNT|MS_RDONLY)))
+            return (uint64_t)-EOPNOTSUPP;
+        return (uint64_t)(int64_t)nas_vfs_remount_root(
+            fstype[0]?fstype:NULL,(flags&MS_RDONLY)!=0);
+    }
     if(strcmp(fstype,"tmpfs") && strcmp(fstype,"proc") &&
        strcmp(fstype,"devtmpfs"))
         return (uint64_t)-ENODEV;
-    rc=mount_target(target_ptr,target);
-    if(rc)return (uint64_t)(int64_t)rc;
     if(!strcmp(fstype,"devtmpfs")) {
         /* A physical Alpine root already has one REAL class-backed /dev
          * superblock, registered before PID1. Linux's OpenRC devfs init
