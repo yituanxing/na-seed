@@ -545,6 +545,18 @@ static uint64_t render_resource_create(unsigned slot,uint64_t arg) {
         nas_print(" bytes=");nas_dec(req.size);nas_print("\n");
         return (uint64_t)(int64_t)rc;
     }
+    if(req.target==2U && req.width==800U && req.height==600U) {
+        static unsigned front_image_reports;
+        if(front_image_reports++<16U) {
+            nas_print("[TGOS DISPLAY-SIZED IMAGE] slot=");nas_dec(slot);
+            nas_print(" handle=");nas_dec(handle);
+            nas_print(" resource=");nas_hex(resource);
+            nas_print(" format=");nas_dec(req.format);
+            nas_print(" bind=");nas_hex(req.bind);
+            nas_print(" flags=");nas_hex(req.flags);
+            nas_print("\n");
+        }
+    }
     req.bo_handle=handle;
     req.res_handle=resource;
     if(nas_user_write_bytes(arg,(const uint8_t *)&req,sizeof(req)))return 0;
@@ -630,6 +642,13 @@ static uint64_t prime_handle_to_fd(unsigned source_slot,uint64_t user_arg) {
         nas_fs_close_fd(fds[0]);
         return (uint64_t)(int64_t)rc;
     }
+    static unsigned prime_export_reports;
+    if(prime_export_reports++<16U) {
+        nas_print("[TGOS PRIME EXPORT] source_slot=");nas_dec(source_slot);
+        nas_print(" handle=");nas_dec(req.handle);
+        nas_print(" dmabuf_slot=");nas_dec(slots[0]);
+        nas_print("\n");
+    }
     req.fd=(int32_t)fds[0];
     if(!nas_user_write_bytes(user_arg,(const uint8_t *)&req,sizeof(req))) {
         nas_fs_close_fd(fds[0]);
@@ -649,6 +668,18 @@ static uint64_t prime_fd_to_handle(unsigned target_slot,uint64_t user_arg) {
     uint32_t handle=0;
     int rc=nas_drm_gem_dmabuf_import(dmabuf_slot,target_slot,&handle);
     if(rc)return (uint64_t)(int64_t)rc;
+    static unsigned prime_import_reports;
+    if(prime_import_reports++<16U) {
+        uint32_t source_slot=0,source_handle=0;
+        int sr=nas_drm_gem_tgos_image_source(target_slot,handle,
+                                              &source_slot,&source_handle);
+        nas_print("[TGOS PRIME IMPORT] target_slot=");nas_dec(target_slot);
+        nas_print(" handle=");nas_dec(handle);
+        nas_print(" source_slot=");nas_dec(source_slot);
+        nas_print(" source_handle=");nas_dec(source_handle);
+        nas_print(" resolve_errno=");nas_dec(sr<0?(unsigned)(-sr):0U);
+        nas_print("\n");
+    }
     req.handle=handle;
     if(!nas_user_write_bytes(user_arg,(const uint8_t *)&req,sizeof(req)))
         return (uint64_t)-EFAULT;
