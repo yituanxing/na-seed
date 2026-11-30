@@ -85,8 +85,8 @@ with (work / "void-serial.log").open("w") as log:
             # A real kernel assertion stops all guest forward progress.
             # Fail the QEMU run immediately instead of waiting 600 seconds
             # to mislabel a known dangling-File panic as desktop timeout.
-            r"\\[FAIL\\] M1 close of dangling open description",
-            r"\\[FAIL\\] M1 ",
+            r"\[FAIL\] M1 close of dangling open description",
+            r"\[FAIL\] M1 ",
             "Cannot continue due to errors above",
             pexpect.EOF, pexpect.TIMEOUT
         ], timeout=600)
