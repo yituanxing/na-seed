@@ -256,8 +256,10 @@ static int scanout_copy(struct kms_framebuffer *fb) {
     static unsigned audited_frames;
     /* Keep sparse evidence after Xfce starts; modeset's first black frame
      * is expected, while the actual desktop paints many seconds later. */
-    const bool audit=audited_frames<12U ||
-        (audited_frames<2000U && (audited_frames%25U)==0U);
+    /* Full upstream Xfce can submit its first real front-buffer draws
+     * AFTER thousands of scheduler scanout turns. Never stop observing
+     * the genuine pixels before the desktop is able to render. */
+    const bool audit=audited_frames<12U || (audited_frames%64U)==0U;
     audited_frames++;
     uint8_t seen[256]={0};
     unsigned colors=0,nonblack=0,samples=0;
