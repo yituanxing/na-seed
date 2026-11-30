@@ -32,7 +32,21 @@ while [ "$n" -lt 160 ]; do
         sv status lightdm 2>&1
         ps -ef | grep -E 'lightdm|Xorg|xfce|dbus|elogind|udev' 2>&1
         echo VOID_TMPFS_LIVE_MODES
-        stat -c 'mode=%a uid=%u gid=%g path=%n' /tmp /tmp/.ICE-unix /tmp/.X11-unix /run /dev/shm 2>&1
+        stat -c 'mode=%a uid=%u gid=%g dev=%d ino=%i path=%n' /tmp /tmp/.ICE-unix /tmp/.X11-unix /run /dev/shm 2>&1
+        stat -f -c 'fs=%T type=%t path=%n' /tmp /tmp/.ICE-unix /tmp/.X11-unix 2>&1
+        if [ "$n" = 48 ]; then
+            # Probe chmod on an entirely disposable fresh inode. Never
+            # change the original X11/ICE service directories or paper
+            # over an immutable underlay selected by VFS namei.
+            echo VOID_TMPFS_CHMOD_INDEPENDENT_PROBE_BEGIN
+            if mkdir -m 1755 /tmp/.naseed-chmod-probe 2>&1; then
+                chmod 1777 /tmp/.naseed-chmod-probe 2>&1
+                echo "VOID_TMPFS_CHMOD_RESULT=$?"
+                stat -c 'probe_mode=%a probe_dev=%d probe_ino=%i' /tmp/.naseed-chmod-probe 2>&1
+                rmdir /tmp/.naseed-chmod-probe 2>&1
+            fi
+            echo VOID_TMPFS_CHMOD_INDEPENDENT_PROBE_END
+        fi
         echo VOID_DESKTOP_OBSERVER_HOME_PERMISSIONS
         ls -ld /home /home/anon /home/anon/.config /home/anon/.cache 2>&1
         ls -la /home/anon 2>&1
