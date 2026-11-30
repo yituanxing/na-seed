@@ -176,6 +176,10 @@ static void append_nul(struct event_builder *b) {
     if(b->length>=sizeof(b->data)){b->error=true;return;}
     b->data[b->length++]=0;
 }
+#if defined(NAS_ENABLE_VIRTIO_INPUT) || \
+    defined(NAS_ENABLE_H12_QEMU_USB_HID_USERLAND) || \
+    defined(NAS_ENABLE_H13_QEMU_USB_MOUSE_USERLAND) || \
+    defined(NAS_ENABLE_H14_QEMU_DUAL_HID_USERLAND)
 static void event_device_path(struct event_builder *b,unsigned index,
                               bool event_node) {
     append_piece(b,"/devices/virtual/input/input");
@@ -185,10 +189,6 @@ static void event_device_path(struct event_builder *b,unsigned index,
         append_integer(b,index);
     }
 }
-#if defined(NAS_ENABLE_VIRTIO_INPUT) || \
-    defined(NAS_ENABLE_H12_QEMU_USB_HID_USERLAND) || \
-    defined(NAS_ENABLE_H13_QEMU_USB_MOUSE_USERLAND) || \
-    defined(NAS_ENABLE_H14_QEMU_DUAL_HID_USERLAND)
 int nas_netlink_kobject_emit_input(unsigned index,bool event_node,
                                   const char *action) {
     const struct nas_input_device *device=nas_input_device_at(index);
