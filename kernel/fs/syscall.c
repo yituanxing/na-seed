@@ -838,6 +838,13 @@ static uint64_t open_path_owned(const char *path,
     /* POSIX/Linux: a session leader opening a real VT without O_NOCTTY
      * acquires its controlling terminal, independent of serial OpenRC. */
     if(!path_only && kind==FD_VT)nas_vt_open_session(flags);
+    /* A real session leader opening /dev/ttyS0 or /dev/console (without
+     * O_NOCTTY) claims the physical TTY just as VT and PTY opens do. The
+     * previous explicit-TIOCSCTTY-only path allowed agetty to print a
+     * login prompt but left the UART RX disabled, so no password prompt
+     * appeared after the user sent a line. */
+    if(!path_only && kind==FD_TTY)
+        nas_tty_open_session(have_node?opened_node.rdev:bootstrap.rdev,flags);
     /* Likewise posix_openpt/grantpt/unlockpt + setsid + open(pts) must
      * acquire the PTY as controlling tty without an explicit TIOCSCTTY.
      * This is the actual sshpass login sequence, not a synthetic shim. */
