@@ -188,6 +188,70 @@ jobs:
             }
           """
           data=data[:where]+sample+data[where:]
+          # IMPORTANT: Xfce may not create its many offscreen targets until
+          # after the last sampled KMS TRANSFER_FROM_HOST_3D. Sample the
+          # host-owned GL resources immediately AFTER each genuine Mesa
+          # EXECBUFFER, never only at transfer time.
+          submit_return=r"\breturn\s+vrend_decode_block\s*\(\s*ctx_id\s*,\s*buffer\s*,\s*ndw\s*\)\s*;"
+          submit_matches=list(re.finditer(submit_return,data))
+          assert len(submit_matches)==1, "virgl upstream submit decoder return not unique"
+          probe=r"""
+            int naseed_rc = vrend_decode_block(ctx_id, buffer, ndw);
+            static unsigned naseed_real_submits = 0;
+            if ((uint32_t)ctx_id >= 0x4e531000u &&
+                (uint32_t)ctx_id < 0x4e531200u) {
+                const unsigned sequence = ++naseed_real_submits;
+                if (sequence <= 40u || (sequence % 32u) == 0u) {
+                    const uint32_t slot = (uint32_t)ctx_id - 0x4e531000u;
+                    const uint32_t base = 0x50000000u | (slot << 16);
+                    unsigned live = 0, with_texture = 0, colored = 0;
+                    unsigned gl_errors = 0;
+                    for (uint32_t bo = 1; bo <= 96u; ++bo) {
+                        const uint32_t resource = base | bo;
+                        struct virgl_renderer_resource_info info = {0};
+                        int info_rc = virgl_renderer_resource_get_info(
+                            resource, &info);
+                        if (info_rc) continue;
+                        ++live;
+                        unsigned nonblack = 0;
+                        GLenum err = 0;
+                        if (info.tex_id && info.width >= 64u &&
+                            info.height >= 64u && info.width <= 8192u &&
+                            info.height <= 8192u) {
+                            ++with_texture;
+                            GLubyte pixels[64 * 64 * 4];
+                            glGetTextureSubImage(info.tex_id, 0,
+                                (GLint)(info.width / 2u - 32u),
+                                (GLint)(info.height / 2u - 32u), 0,
+                                64, 64, 1, GL_RGBA, GL_UNSIGNED_BYTE,
+                                sizeof(pixels), pixels);
+                            err = glGetError();
+                            if (err) ++gl_errors;
+                            if (!err)
+                                for (unsigned i = 0; i < sizeof(pixels); i+=4)
+                                    if (pixels[i] || pixels[i+1] || pixels[i+2])
+                                        ++nonblack;
+                        }
+                        if (nonblack) ++colored;
+                        if (bo <= 32u || nonblack) {
+                            fprintf(stderr, "NASEED_POST_SUBMIT_RESOURCE "
+                                "submit=%u resource=0x%x bo=%u tex=%u "
+                                "size=%ux%u colored=%u of=4096 gl_error=0x%x\n",
+                                sequence, resource, bo, info.tex_id,
+                                info.width, info.height, nonblack, err);
+                        }
+                    }
+                    fprintf(stderr, "NASEED_POST_SUBMIT_SUMMARY "
+                        "submit=%u decoder_rc=%d live=%u textures=%u "
+                        "colored=%u gl_errors=%u\n", sequence, naseed_rc,
+                        live, with_texture, colored, gl_errors);
+                    fflush(stderr);
+                }
+            }
+            return naseed_rc;
+          """
+          target=submit_matches[0]
+          data=data[:target.start()]+probe+data[target.end():]
           data="#include <stdio.h>\n#include <epoxy/gl.h>\n"+data
           source.write_text(data)
           print("VOID_VIRGL_HOST_GL_PIXEL_DIAGNOSTIC_PATCHED=1")
