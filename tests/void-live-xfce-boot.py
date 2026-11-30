@@ -264,22 +264,28 @@ with (work / "void-serial.log").open("w") as log:
                 else:
                     verified_scanout_frames = 0
                 if verified_scanout_frames >= 2:
-                    print(f"VOID_ORIGINAL_XFCE_VIRGL_PIXELS_PASS method=kernel-verified-real-gpu-scanout colors={colors} nonblack={nonblack} frames={verified_scanout_frames}",
-                          flush=True)
-                    break
+                    # Physical GPU pixels alone cannot distinguish a real
+                    # desktop from a single colored GTK warning popup.
+                    # Screenshot spatial coverage is mandatory for full PASS.
+                    print(f"VOID_GPU_FRAME_PIXELS_CONFIRMED fb={fb} colors={colors} "
+                          f"nonblack={nonblack} frames={verified_scanout_frames}", flush=True)
             if attempt % 5 == 0:
                 host_frame = screenshot("void-desktop")
                 host_colors, host_changed = sample_changed(before, host_frame)
-                print(f"VOID_SDL_X11_SCREEN_SAMPLE attempt={attempt} colors={host_colors} changed={host_changed}",
-                      flush=True)
-                if host_colors >= 80 and host_changed >= 300:
+                host_area, host_regions = desktop_area(host_frame, 1280, 800)
+                print(f"VOID_SDL_X11_SCREEN_SAMPLE attempt={attempt} colors={host_colors} "
+                      f"changed={host_changed} area={host_area:.3f} "
+                      f"regions={host_regions}", flush=True)
+                if (host_colors >= 80 and host_changed >= 300 and
+                        full_desktop_visible(host_frame, 1280, 800)):
                     print(f"VOID_ORIGINAL_XFCE_VIRGL_PIXELS_PASS method=sdl-x11-screen colors={host_colors} changed={host_changed}",
                           flush=True)
                     break
         else:
             raise RuntimeError(
                 "genuine Xfce GPU visual acceptance failed; "
-                f"best real KMS colors/nonblack/samples={best_scanout}")
+                f"best real KMS colors/nonblack/samples={best_scanout}; "
+                "no broad desktop content in actual captured GPU screen")
     except Exception as exc:
         errors.append(str(exc))
         print(f"VOID_ORIGINAL_XFCE_FAIL: {exc}", flush=True)
