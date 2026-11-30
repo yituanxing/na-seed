@@ -112,7 +112,49 @@ jobs:
           m=matches[0]
           new=("\n  /* NaSeed CI: rebind after QEMU UI context switches. */\n"
                "  virgl_renderer_force_ctx_0();")
-          source.write_text(data[:m.end()]+new+data[m.end():])
+          data=data[:m.end()]+new+data[m.end():]
+          # Host-only diagnostic: sample the real VirGL front texture before
+          # its existing TRANSFER_FROM_HOST_3D DMA. No synthetic pixels and
+          # no modification to the original guest or acceptance threshold.
+          transfer_pattern=r"\bint\s+virgl_renderer_transfer_read_iov\s*\([^;{}]*\)\s*\{"
+          transfer_matches=list(re.finditer(transfer_pattern,data,re.S))
+          assert len(transfer_matches)==1, "virgl host readback API not uniquely found"
+          where=transfer_matches[0].end()
+          sample=r"""
+            static unsigned naseed_front_samples = 0;
+            if (handle == 0x500d0001u && naseed_front_samples++ < 16) {
+                struct virgl_renderer_resource_info front = {0};
+                int info_rc = virgl_renderer_resource_get_info(handle, &front);
+                unsigned nonblack = 0;
+                GLenum before_error = glGetError();
+                GLenum sample_error = 0;
+                if (!info_rc && front.tex_id &&
+                    front.width >= 64 && front.height >= 64) {
+                    GLubyte pixels[64 * 64 * 4];
+                    glGetTextureSubImage(front.tex_id, 0,
+                        (GLint)(front.width / 2 - 32),
+                        (GLint)(front.height / 2 - 32), 0,
+                        64, 64, 1, GL_RGBA, GL_UNSIGNED_BYTE,
+                        sizeof(pixels), pixels);
+                    sample_error = glGetError();
+                    if (!sample_error)
+                        for (unsigned i = 0; i < sizeof(pixels); i += 4)
+                            if (pixels[i] || pixels[i+1] || pixels[i+2])
+                                ++nonblack;
+                }
+                fprintf(stderr,
+                    "NASEED_HOST_FRONT_GL resource=%u ctx=%u texture=%u "
+                    "width=%u height=%u info_rc=%d gl_before=0x%x "
+                    "gl_sample=0x%x nonblack=%u of=4096\\n",
+                    handle, ctx_id, front.tex_id, front.width, front.height,
+                    info_rc, before_error, sample_error, nonblack);
+                fflush(stderr);
+            }
+          """
+          data=data[:where]+sample+data[where:]
+          data="#include <stdio.h>\n#include <epoxy/gl.h>\n"+data
+          source.write_text(data)
+          print("VOID_VIRGL_HOST_GL_PIXEL_DIAGNOSTIC_PATCHED=1")
           PY
           meson setup "$src/_naseed_debug" "$src" --buildtype=debug -Db_ndebug=false -Dprefix=/usr/local
           meson compile -C "$src/_naseed_debug" -j 2
