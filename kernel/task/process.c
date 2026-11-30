@@ -450,6 +450,7 @@ uint64_t nas_process_getrusage(uint64_t who,uint64_t address) {
 #define NAS_ID_ALL 0U
 #define NAS_ID_PID 1U
 #define NAS_ID_PGID 2U
+#define NAS_ID_PIDFD 3U
 #define NAS_WEXITED 4ULL
 #define NAS_WSTOPPED 2ULL
 #define NAS_WNOWAIT 0x01000000ULL
@@ -471,6 +472,22 @@ static bool wait_child_selected(const struct nas_task *child,
     if(idtype==NAS_ID_PID)return value && child->pid==value;
     if(idtype==NAS_ID_PGID)return child->pgid==(value ? value : waiter->pgid);
     return idtype==NAS_ID_ALL;
+}
+/* Resolve Linux waitid(P_PIDFD, fd) through the shared open File.
+ * Only real pidfds are accepted, and ordinary parent/tracer ownership
+ * remains enforced by the preexisting PID child-selection logic. */
+static int waitid_pidfd_target(const struct nas_task *waiter,
+                                uint64_t fd_number,uint64_t *pid) {
+    if(fd_number>=NAS_FD_LIMIT || !waiter || !waiter->fds)return -EBADF;
+    const struct nas_fd_entry *entry=
+        &waiter->fds->entries[(unsigned)fd_number];
+    if(entry->kind==FD_CLOSED)return -EBADF;
+    if(entry->kind!=FD_PIDFD)return -EINVAL;
+    unsigned slot=entry->slot;
+    if(!nas_file_slot_live(slot) ||
+       !nas_open_files[slot].private.pidfd_target)return -EBADF;
+    *pid=nas_open_files[slot].private.pidfd_target;
+    return 0;
 }
 static enum child_event wait_child_event(const struct nas_task *child,
                                         const struct nas_task *waiter,
@@ -506,6 +523,14 @@ bool nas_process_wait4_ready(const struct nas_task *waiter,uint64_t desired,
 }
 bool nas_process_waitid_ready(const struct nas_task *waiter,uint64_t idtype,
                               uint64_t id,uint64_t options) {
+    if(idtype==NAS_ID_PIDFD) {
+        uint64_t selected_pid;
+        /* If a sibling closes a shared FD while blocked, wake to report
+         * EBADF instead of sleeping forever on the replaced descriptor. */
+        if(waitid_pidfd_target(waiter,id,&selected_pid))return true;
+        idtype=NAS_ID_PID;
+        id=selected_pid;
+    }
     return wait_find(waiter,true,idtype,id,options).child!=0;
 }
 static bool wait_copy_rusage(const struct nas_task *child,uint64_t rusage) {
@@ -583,11 +608,20 @@ _Static_assert(sizeof(struct nas_linux_child_siginfo)==128,
 
 uint64_t nas_process_waitid(uint64_t idtype,uint64_t id,uint64_t infop,
                             uint64_t options,uint64_t rusage) {
-    if(idtype>NAS_ID_PGID ||
+    if(idtype>NAS_ID_PIDFD ||
        (options&~NAS_WAITID_OPTIONS) ||
        !(options&(NAS_WEXITED|NAS_WSTOPPED|NAS_WAIT_CONTINUED)))
         return (uint64_t)-EINVAL;
     if(!infop)return (uint64_t)-EFAULT;
+    if(idtype==NAS_ID_PIDFD) {
+        uint64_t selected_pid=0;
+        int rc=waitid_pidfd_target(nas_current_task,id,&selected_pid);
+        if(rc)return (uint64_t)(int64_t)rc;
+        /* The existing PID selector still enforces real child/tracer
+         * ownership, WNOWAIT and two-phase siginfo copyout. */
+        idtype=NAS_ID_PID;
+        id=selected_pid;
+    }
     struct child_wait selected=wait_find(nas_current_task,true,idtype,id,options);
     struct nas_task *child=selected.child;
     if(child) {

@@ -59,6 +59,7 @@ echo "PASS: exported Alpine is a real installed OS, not a Docker container"
 sudo rm -f "$root/root/install-profile.sh"
 sudo install -m 0755 tests/full-alpine-dac-probe.py "$root/root/naseed-dac-probe.py"
 sudo install -m 0755 tests/full-alpine-unix-probe.py "$root/root/naseed-unix-probe.py"
+sudo install -m 0755 tests/full-alpine-pidfd-probe.py "$root/root/naseed-pidfd-probe.py"
 sudo install -m 0755 tests/full-alpine-devtmpfs-probe.py "$root/root/naseed-devtmpfs-probe.py"
 sudo install -m 0755 tests/full-alpine-kobject-probe.py "$root/root/naseed-kobject-probe.py"
 printf 'naseed-alpine\n' | sudo tee "$root/etc/hostname" >/dev/null
