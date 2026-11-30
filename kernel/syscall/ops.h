@@ -22,6 +22,8 @@ enum nas_syscall_op {
     NAS_SC_lchown,
     NAS_SC_clock_gettime,
     NAS_SC_clock_getres,
+    NAS_SC_adjtimex,
+    NAS_SC_clock_adjtime,
     NAS_SC_clock_nanosleep,
     NAS_SC_timer_create,
     NAS_SC_timer_settime,

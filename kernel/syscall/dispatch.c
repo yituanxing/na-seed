@@ -745,6 +745,9 @@ uint64_t syscall_dispatch(const uint64_t *args) {
         return nas_time_read_clock(args[1],args[2],false);
     if(nr==NAS_SC_clock_getres)
         return nas_time_read_clock(args[1],args[2],true);
+    if(nr==NAS_SC_adjtimex)return nas_time_adjtimex(args[1]);
+    if(nr==NAS_SC_clock_adjtime)
+        return args[1]==0 ? nas_time_adjtimex(args[2]) : (uint64_t)-EINVAL;
     if(nr==NAS_SC_timer_create)return nas_time_timer_create(args[1],args[2],args[3]);
     if(nr==NAS_SC_timer_settime)return nas_time_timer_settime(args[1],args[2],args[3],args[4]);
     if(nr==NAS_SC_timer_gettime)return nas_time_timer_gettime(args[1],args[2]);

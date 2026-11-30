@@ -2,7 +2,9 @@
 #include "../arch/arch.h"
 #include "../task.h"
 #include "../mm/usercopy.h"
+#include "../task/capability.h"
 #include "../errno.h"
+#include <stddef.h>
 
 /* Linux clocksource/timekeeper split, intentionally single-CPU for now.
  * A Limine RTC calendar sample anchors UTC once; runtime never reads RTC
@@ -12,8 +14,165 @@ static uint64_t mono_anchor_ns;
 static uint64_t realtime_anchor_ns;
 static bool realtime_ready;
 
+/* Linux timex UAPI: LP64 layout shared by x86-64, RV64 and AArch64.
+ * Keep NTP discipline in the ONE wall-time timekeeper. No timer-specific
+ * shim, no daemon-name special case, and no assertion of successful NTP
+ * without actually adjusting the clock. */
+struct nas_timex {
+    unsigned int modes;
+    int32_t padding0;
+    int64_t offset, freq, maxerror, esterror;
+    int32_t status, padding1;
+    int64_t constant, precision, tolerance;
+    int64_t sec, usec;
+    int64_t tick, ppsfreq, jitter;
+    int32_t shift, padding2;
+    int64_t stabil, jitcnt, calcnt, errcnt, stbcnt;
+    int32_t tai;
+    int32_t unused[11];
+};
+_Static_assert(sizeof(struct nas_timex)==208 && offsetof(struct nas_timex,tai)==160,
+               "Linux LP64 struct timex ABI");
+
+#define NTX_OFFSET 1U
+#define NTX_FREQUENCY 2U
+#define NTX_MAXERROR 4U
+#define NTX_ESTERROR 8U
+#define NTX_STATUS 16U
+#define NTX_TIMECONST 32U
+#define NTX_TAI 128U
+#define NTX_SETOFFSET 256U
+#define NTX_MICRO 4096U
+#define NTX_NANO 8192U
+#define NTX_TICK 16384U
+#define NTX_OFFSET_SINGLESHOT 0x8001U
+#define NTX_STA_UNSYNC 0x0040U
+#define NTX_STA_NANO 0x2000U
+#define NTX_TOLERANCE (500LL*65536LL)
+static int64_t ntp_freq_scaled;
+static int64_t ntp_pending_ns;
+static int64_t ntp_maxerror_us, ntp_esterror_us, ntp_constant;
+static int64_t ntp_tick_us=10000;
+static uint32_t ntp_status=NTX_STA_UNSYNC;
+static int32_t ntp_tai;
+
+/* Slew a requested phase correction at at most 500 ppm, preserving raw
+ * CLOCK_MONOTONIC even if wall time is stepped. No fake success return. */
+static int64_t ntp_phase_applied(uint64_t elapsed) {
+    int64_t budget=(int64_t)(elapsed/2000U);
+    if(ntp_pending_ns>budget)return budget;
+    if(ntp_pending_ns< -budget)return -budget;
+    return ntp_pending_ns;
+}
+static bool ntp_rate_applied(uint64_t elapsed,int64_t *out) {
+    int64_t rate=ntp_freq_scaled+(ntp_tick_us-10000)*100*65536;
+    uint64_t sec=elapsed/NAS_NSEC_PER_SEC;
+    int64_t absrate=rate<0?-rate:rate;
+    if(absrate && sec>(uint64_t)INT64_MAX/(uint64_t)absrate)return false;
+    int64_t units=(int64_t)sec*rate;
+    int64_t whole=(units/65536)*1000+(units%65536)*1000/65536;
+    int64_t sub=((int64_t)(elapsed%NAS_NSEC_PER_SEC)*rate/65536)/1000000;
+    *out=whole+sub;
+    return true;
+}
+static bool ntp_reanchor(void) {
+    uint64_t mono=nas_arch_monotonic_ns(), wall;
+    if(!nas_time_realtime_at(mono,&wall))return false;
+    int64_t applied=ntp_phase_applied(mono-mono_anchor_ns);
+    ntp_pending_ns-=applied;
+    mono_anchor_ns=mono;
+    realtime_anchor_ns=wall;
+    return true;
+}
+/* adjtimex(2) returns TIME_OK=0 or TIME_ERROR=5 for a valid time state;
+ * negative results are real Linux errors. Unsupported modes remain errors,
+ * never an invented "synced" state. */
+uint64_t nas_time_adjtimex(uint64_t user_timex) {
+    struct nas_timex tx={0};
+    if(!user_timex || !nas_user_read_bytes(user_timex,(uint8_t *)&tx,sizeof(tx)))
+        return (uint64_t)-EFAULT;
+    if(!realtime_ready)return (uint64_t)-EOPNOTSUPP;
+    const uint32_t modes=tx.modes;
+    const uint32_t allowed=NTX_OFFSET|NTX_FREQUENCY|NTX_MAXERROR|
+        NTX_ESTERROR|NTX_STATUS|NTX_TIMECONST|NTX_TAI|NTX_SETOFFSET|
+        NTX_MICRO|NTX_NANO|NTX_TICK;
+    if(modes && modes!=NTX_OFFSET_SINGLESHOT && (modes&~allowed))
+        return (uint64_t)-EINVAL;
+    if((modes&NTX_NANO) && (modes&NTX_MICRO))
+        return (uint64_t)-EINVAL;
+    if(modes && !nas_credentials_can_time(&nas_current_task->credentials))
+        return (uint64_t)-EPERM;
+    if((modes&NTX_FREQUENCY) && (tx.freq>NTX_TOLERANCE || tx.freq< -NTX_TOLERANCE))
+        return (uint64_t)-EINVAL;
+    if((modes&NTX_TICK) && (tx.tick<9000 || tx.tick>11000))
+        return (uint64_t)-EINVAL;
+    if((modes&NTX_TIMECONST) && (tx.constant<0 || tx.constant>10))
+        return (uint64_t)-EINVAL;
+    if(((modes&NTX_MAXERROR) && tx.maxerror<0) ||
+       ((modes&NTX_ESTERROR) && tx.esterror<0))
+        return (uint64_t)-EINVAL;
+    int64_t requested_phase=0, requested_step=0;
+    if(modes==NTX_OFFSET_SINGLESHOT || (modes&NTX_OFFSET)) {
+        int64_t factor=(ntp_status&NTX_STA_NANO)?1:1000;
+        if(__builtin_mul_overflow(tx.offset,factor,&requested_phase))
+            return (uint64_t)-EINVAL;
+    }
+    if(modes&NTX_SETOFFSET) {
+        int64_t fraction;
+        if(__builtin_mul_overflow(tx.usec,(modes&NTX_NANO)?1LL:1000LL,&fraction) ||
+           __builtin_mul_overflow(tx.sec,INT64_C(1000000000),&requested_step) ||
+           __builtin_add_overflow(requested_step,fraction,&requested_step))
+            return (uint64_t)-EINVAL;
+    }
+    if(modes) {
+        if(!ntp_reanchor())return (uint64_t)-EIO;
+        if(modes&NTX_FREQUENCY)ntp_freq_scaled=tx.freq;
+        if(modes&NTX_TICK)ntp_tick_us=tx.tick;
+        if(modes&NTX_MAXERROR)ntp_maxerror_us=tx.maxerror;
+        if(modes&NTX_ESTERROR)ntp_esterror_us=tx.esterror;
+        if(modes&NTX_STATUS)ntp_status=(uint32_t)tx.status;
+        if(modes&NTX_TIMECONST)ntp_constant=tx.constant;
+        if(modes&NTX_TAI)ntp_tai=(int32_t)tx.constant;
+        if(modes&NTX_NANO)ntp_status|=NTX_STA_NANO;
+        if(modes&NTX_MICRO)ntp_status&=~NTX_STA_NANO;
+        if(modes==NTX_OFFSET_SINGLESHOT || (modes&NTX_OFFSET))
+            ntp_pending_ns=requested_phase;
+        if(modes&NTX_SETOFFSET) {
+            if(requested_step<0) {
+                uint64_t minus=(uint64_t)(-requested_step);
+                if(minus>realtime_anchor_ns)return (uint64_t)-EINVAL;
+                realtime_anchor_ns-=minus;
+            } else {
+                if((uint64_t)requested_step>UINT64_MAX-realtime_anchor_ns)
+                    return (uint64_t)-EINVAL;
+                realtime_anchor_ns+=(uint64_t)requested_step;
+            }
+        }
+    }
+    uint64_t now;
+    if(!nas_time_realtime_ns(&now))return (uint64_t)-EIO;
+    tx.freq=ntp_freq_scaled;
+    tx.maxerror=ntp_maxerror_us;
+    tx.esterror=ntp_esterror_us;
+    tx.status=(int32_t)ntp_status;
+    tx.constant=ntp_constant;
+    tx.precision=1;
+    tx.tolerance=NTX_TOLERANCE;
+    tx.tick=ntp_tick_us;
+    tx.tai=ntp_tai;
+    tx.sec=(int64_t)(now/NAS_NSEC_PER_SEC);
+    tx.usec=(int64_t)((now%NAS_NSEC_PER_SEC)/
+                      ((ntp_status&NTX_STA_NANO)?1U:1000U));
+    tx.offset=ntp_pending_ns/((ntp_status&NTX_STA_NANO)?1:1000);
+    if(!nas_user_write_bytes(user_timex,(const uint8_t *)&tx,sizeof(tx)))
+        return (uint64_t)-EFAULT;
+    return (ntp_status&NTX_STA_UNSYNC)?5U:0U;
+}
+
 void nas_timekeeper_init(int64_t boot_epoch_seconds) {
     realtime_ready=false;
+    ntp_freq_scaled=ntp_pending_ns=ntp_maxerror_us=ntp_esterror_us=ntp_constant=0;
+    ntp_tick_us=10000;ntp_status=NTX_STA_UNSYNC;ntp_tai=0;
     /* Firmware date must be plausible, within the representable ns horizon.
      * Reject zero, negative and obviously uninitialized RTC values. */
     if(boot_epoch_seconds < INT64_C(946684800) ||
@@ -36,8 +195,23 @@ bool nas_time_realtime_available(void) {
 bool nas_time_realtime_at(uint64_t mono,uint64_t *out) {
     if(!realtime_ready || !out || mono<mono_anchor_ns) return false;
     uint64_t delta=mono-mono_anchor_ns;
-    if(delta>UINT64_MAX-realtime_anchor_ns) return false;
-    *out=realtime_anchor_ns+delta;
+    if(delta>UINT64_MAX-realtime_anchor_ns)return false;
+    uint64_t result=realtime_anchor_ns+delta;
+    int64_t rate;
+    if(!ntp_rate_applied(delta,&rate))return false;
+    int64_t phase=ntp_phase_applied(delta);
+    if((rate>0 && phase>INT64_MAX-rate) ||
+       (rate<0 && phase<INT64_MIN-rate))return false;
+    int64_t extra=rate+phase;
+    if(extra>=0) {
+        if((uint64_t)extra>UINT64_MAX-result)return false;
+        result+=(uint64_t)extra;
+    } else {
+        uint64_t remove=(uint64_t)(-(extra+1))+1U;
+        if(remove>result)return false;
+        result-=remove;
+    }
+    *out=result;
     return true;
 }
 

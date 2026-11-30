@@ -23,6 +23,9 @@ bool nas_time_realtime_available(void);
 bool nas_time_boot_epoch_seconds(uint64_t *out);
 bool nas_time_realtime_at(uint64_t monotonic_ns, uint64_t *realtime_ns);
 bool nas_time_realtime_ns(uint64_t *realtime_ns);
+/* Linux LP64 adjtimex/clock_adjtime user ABI; wall time is genuinely
+ * disciplined, CLOCK_MONOTONIC remains unchanged. */
+uint64_t nas_time_adjtimex(uint64_t user_timex);
 static inline bool nas_time_duration_ns(uint64_t sec,uint64_t nsec,uint64_t *ns) {
     if ((int64_t)sec < 0 || nsec >= NAS_NSEC_PER_SEC ||
         sec > UINT64_MAX / NAS_NSEC_PER_SEC) return false;
