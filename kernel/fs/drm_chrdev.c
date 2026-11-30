@@ -477,7 +477,43 @@ static uint64_t render_execbuffer(unsigned slot,uint64_t arg) {
             const uint32_t words=(header>>16)+1U;
             if(words>(req.size-pos)/4U) {bad=1;break;}
             const unsigned op=header&255U;
+            const unsigned object=(header>>8)&255U;
+            const unsigned payload=header>>16;
             ++count;
+            /* Original VirGL wire protocol: surface creation carries a
+             * resource ID, framebuffer binding carries SURFACE object IDs.
+             * Log these two links without modifying or executing commands.
+             * BO-list membership alone cannot establish render targets. */
+            static unsigned surface_events,fb_events,draw_events;
+            if(op==1U && object==8U && payload>=5U &&
+               surface_events++<48U) {
+                uint32_t surf=0,res=0;
+                memcpy(&surf,command+pos+4U,sizeof(surf));
+                memcpy(&res,command+pos+8U,sizeof(res));
+                nas_print("[VIRGL SURFACE RESOURCE] slot=");nas_dec(slot);
+                nas_print(" surface=");nas_hex(surf);
+                nas_print(" resource=");nas_hex(res);
+                nas_print("\n");
+            }
+            if(op==5U && payload>=2U && fb_events++<64U) {
+                uint32_t n=0,z=0,color=0;
+                memcpy(&n,command+pos+4U,sizeof(n));
+                memcpy(&z,command+pos+8U,sizeof(z));
+                if(n && payload>=3U)
+                    memcpy(&color,command+pos+12U,sizeof(color));
+                nas_print("[VIRGL FB SURFACE BIND] slot=");nas_dec(slot);
+                nas_print(" colors=");nas_dec(n);
+                nas_print(" first_surface=");nas_hex(color);
+                nas_print(" zsurface=");nas_hex(z);
+                nas_print("\n");
+            }
+            if(op==8U && payload>=2U && draw_events++<64U) {
+                uint32_t vertices=0;
+                memcpy(&vertices,command+pos+8U,sizeof(vertices));
+                nas_print("[VIRGL DRAW] slot=");nas_dec(slot);
+                nas_print(" vertices=");nas_dec(vertices);
+                nas_print("\n");
+            }
             if(op==7U)++clear;          /* VIRGL_CCMD_CLEAR */
             if(op==8U)++draw;           /* VIRGL_CCMD_DRAW_VBO */
             if(op==5U)++fb_state;       /* VIRGL_CCMD_SET_FRAMEBUFFER_STATE */
