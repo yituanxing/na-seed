@@ -254,7 +254,11 @@ static int scanout_copy(struct kms_framebuffer *fb) {
      * submitting them to the original VirtIO-GPU driver. No fake pixels,
      * acceptance shortcuts, display modifications or application hooks. */
     static unsigned audited_frames;
-    const bool audit=audited_frames++<32U;
+    /* Keep sparse evidence after Xfce starts; modeset's first black frame
+     * is expected, while the actual desktop paints many seconds later. */
+    const bool audit=audited_frames<12U ||
+        (audited_frames<2000U && (audited_frames%25U)==0U);
+    audited_frames++;
     uint8_t seen[256]={0};
     unsigned colors=0,nonblack=0,samples=0;
     uint64_t checksum=UINT64_C(1469598103934665603);
@@ -756,13 +760,9 @@ static int kms_live_gpu_scanout_refresh(void) {
     if(!fb || !fb->gpu_bo_handle)return 0;
     const uint64_t now=nas_arch_monotonic_ns();
     if(now<next_refresh_ns)return 0;
-    const struct nas_virtio_gpu_scanout_state state={
-        0
-    };
-    /* The GPU driver's present callback has just drained its previous
-     * submission. A live File pin and settled KMS front buffer are still
-     * verified by the shared scanout_copy implementation below. */
-    (void)state;
+    /* The GPU present service has just drained its previous command.
+     * A live File pin and settled KMS front buffer are verified by
+     * scanout_copy. No second display or non-original driver is created. */
     next_refresh_ns=now+UINT64_C(100000000); /* <=10 real frames/s */
     int rc=scanout_copy(fb);
     if(refresh_count++<16U) {
