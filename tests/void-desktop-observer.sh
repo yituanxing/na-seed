@@ -36,7 +36,6 @@ while [ "$n" -lt 32 ]; do
     fi
     sleep 1
 done
-echo VOID_DESKTOP_OBSERVER_FAIL_REAL_XFCE_PROCESSES
 echo VOID_DESKTOP_OBSERVER_SERVICE_STATE
 ps -ef
 sv status lightdm
@@ -49,4 +48,9 @@ for f in /var/log/lightdm/lightdm.log /var/log/lightdm/x-0.log /var/log/Xorg.0.l
         tail -120 "$f"
     fi
 done
+# This MUST be the last marker: the host tears down QEMU on receipt.
+# Earlier versions emitted FAIL before logs and lost the only useful
+# LightDM/Xorg evidence during host shutdown.
+echo VOID_DESKTOP_OBSERVER_DIAGNOSTICS_COMPLETE
+echo VOID_DESKTOP_OBSERVER_FAIL_REAL_XFCE_PROCESSES
 exit 1
