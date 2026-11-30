@@ -3,6 +3,7 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <sys/user.h>
+#include <stdint.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,10 +42,10 @@ int main(int argc,char **argv) {
                 long word=ptrace(PTRACE_PEEKDATA,(pid_t)pid,
                                  (void *)(uintptr_t)regs.rdi,NULL);
                 if(word==-1 && errno)
-                    printf("VOID_FUTEX_WORD_ERROR pid=%ld addr=0x%llx errno=%d\\n",
+                    printf("VOID_FUTEX_WORD_ERROR pid=%ld addr=0x%llx errno=%d\n",
                            pid,(unsigned long long)regs.rdi,errno);
                 else
-                    printf("VOID_FUTEX_WORD pid=%ld addr=0x%llx expected=0x%x actual=0x%x\\n",
+                    printf("VOID_FUTEX_WORD pid=%ld addr=0x%llx expected=0x%x actual=0x%x\n",
                            pid,(unsigned long long)regs.rdi,(unsigned)regs.rdx,
                            (unsigned)word);
             }
@@ -56,7 +57,7 @@ int main(int argc,char **argv) {
                 long value=ptrace(PTRACE_PEEKDATA,(pid_t)pid,
                                   (void *)(uintptr_t)addr,NULL);
                 if(value==-1 && errno)break;
-                printf("VOID_STACK_WORD pid=%ld slot=%d addr=0x%llx value=0x%llx\\n",
+                printf("VOID_STACK_WORD pid=%ld slot=%d addr=0x%llx value=0x%llx\n",
                        pid,k,addr,(unsigned long long)value);
             }
         }
