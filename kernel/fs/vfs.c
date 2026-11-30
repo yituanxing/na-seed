@@ -1138,6 +1138,16 @@ int nas_vfs_path_root(struct nas_vfs_path *out) {
     *out=(struct nas_vfs_path){node.mount,node.mount_id,d};
     return 0;
 }
+bool nas_vfs_path_beneath(const struct nas_vfs_path *path,
+                         const struct nas_vfs_path *root) {
+    if(!path || !path->dentry || !root || !root->dentry)return false;
+    /* Real parent-identity graph, including cross-mount Dentries.
+     * Comparing printable paths would let renamed or bind-mounted links
+     * bypass a process root during procfd magic traversal. */
+    for(const struct nas_vfs_dentry *d=path->dentry;d;d=d->parent)
+        if(d==root->dentry)return true;
+    return false;
+}
 int nas_vfs_path_parent(const struct nas_vfs_path *current,
                         const struct nas_vfs_path *root_clamp,
                         struct nas_vfs_path *out) {
