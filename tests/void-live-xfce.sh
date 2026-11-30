@@ -149,6 +149,28 @@ if [ "${VOID_DIAGNOSTIC_ISOLATE_SERVICE_STORM:-0}" = "1" ]; then
     echo "VOID_DIAGNOSTIC_SERVICE_STORM_ISOLATED: chronyd and NetworkManager only, desktop pixel gate unchanged"
 fi
 
+# Capture actual daemon stderr WITHOUT replacing or disabling either
+# publisher service. The original runit log/run scripts call Void's vlogger,
+# whose documented -s option mirrors logged lines to stderr while still
+# forwarding to syslog. Redirect only that copy to the real guest console.
+# This disposable-image diagnostic does not alter chronyd, NetworkManager,
+# their run scripts, args, libraries or startup state.
+if [ "${VOID_DIAGNOSTIC_ISOLATE_SERVICE_STORM:-0}" != "1" ]; then
+    for svc in chronyd NetworkManager; do
+        logrun="$root/etc/sv/$svc/log/run"
+        if sudo test -f "$logrun" &&
+           sudo grep -q 'vlogger ' "$logrun"; then
+            sudo sed -i '/vlogger / {
+                s/vlogger /vlogger -s /
+                s|$| 2>/dev/console|
+            }' "$logrun"
+            echo "VOID_SERVICE_ORIGINAL_VLOGGER_SERIAL_MIRROR name=$svc"
+        else
+            echo "VOID_SERVICE_LOG_SCRIPT_UNEXPECTED name=$svc path=$logrun"
+        fi
+    done
+fi
+
 # Add only a diagnostic serial getty (original Void agetty) so the guest can
 # reveal real runit/LightDM errors. Never replace init or session services.
 agetty=/sbin/agetty
