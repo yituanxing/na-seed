@@ -54,6 +54,24 @@ while [ "$n" -lt 160 ]; do
             echo VOID_REAL_X11_INSPECTOR_ABSENT
         fi
         echo VOID_REAL_X11_WINDOWS_END
+        # A live PID is not an X11 drawing proof. Stock Void may lack
+        # xwininfo/xprop, but xdpyinfo or xrandr can still distinguish an
+        # authenticated, responsive original Xorg from a blocked X11 client.
+        # Queries are read-only and cannot draw artificial acceptance pixels.
+        echo VOID_REAL_X11_SESSION_QUERY_BEGIN
+        for tool in xwininfo xprop xdpyinfo xrandr; do
+            if command -v "$tool" >/dev/null 2>&1; then
+                echo "VOID_REAL_X11_QUERY_TOOL=$tool"
+            fi
+        done
+        if command -v xdpyinfo >/dev/null 2>&1; then
+            su -s /bin/sh anon -c 'DISPLAY=:0 XAUTHORITY=/home/anon/.Xauthority timeout 10 xdpyinfo -display :0' 2>&1 || echo VOID_REAL_X11_QUERY_FAILED
+        elif command -v xrandr >/dev/null 2>&1; then
+            su -s /bin/sh anon -c 'DISPLAY=:0 XAUTHORITY=/home/anon/.Xauthority timeout 10 xrandr --current' 2>&1 || echo VOID_REAL_X11_QUERY_FAILED
+        else
+            echo VOID_REAL_X11_QUERY_TOOL_ABSENT
+        fi
+        echo VOID_REAL_X11_SESSION_QUERY_END
         if [ -e /home/anon/.xsession-errors ]; then
             echo VOID_XFCE_POST_STARTUP_ERRORS
             tail -80 /home/anon/.xsession-errors 2>&1
