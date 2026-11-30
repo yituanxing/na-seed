@@ -31,7 +31,10 @@
 struct nas_poll_watch {
     uint64_t original; /* original pollfd integer + requested events */
     uint16_t events;
-    uint8_t slot;
+    /* Global OpenFile identity is 0..511, not an 8-bit FD index.
+     * Truncation here made poll pin slot >=256, then incorrectly drop
+     * slot&255 on wake/exit, prematurely finalizing another live File. */
+    uint16_t slot;
     uint8_t kind;
     bool valid,bad_fd,pinned;
 };
@@ -41,6 +44,13 @@ struct nas_poll_snapshot {
     uint64_t readset,writeset,exceptset;
     struct nas_poll_watch watches[NAS_FD_LIMIT];
 };
+/* Poll snapshots must never narrow the same global description identity
+ * carried by task FDs. Keep this invariant if the File capacity grows. */
+_Static_assert(sizeof(((struct nas_poll_watch *)0)->slot) >=
+               sizeof(((struct nas_fd_entry *)0)->slot),
+               "poll watch slot narrower than shared File identity");
+_Static_assert(NAS_OPEN_FILE_LIMIT <= UINT16_MAX + 1U,
+               "poll watch requires a wider OpenFile slot");
 void nas_fs_poll_snapshot_release(struct nas_poll_snapshot *snap) {
     if(!snap)return;
     for(unsigned i=0;i<snap->count;i++)
