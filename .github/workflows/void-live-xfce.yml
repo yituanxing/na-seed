@@ -282,26 +282,26 @@ jobs:
           assert insertion!=-1 and function_end-insertion<300, (
               "virgl draw function exit changed; refusing unsafe patch")
           diag=r"""
-   static unsigned naseed_post_draw = 0;
-   unsigned ns_frame = ++naseed_post_draw;
-   if (ns_frame <= 24 || ns_frame % 16u == 0) {
-      GLint draw_fb = 0, current_program = 0;
-      GLint viewport[4] = {0}, scissor[4] = {0};
-      glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fb);
-      glGetIntegerv(GL_CURRENT_PROGRAM, &current_program);
-      glGetIntegerv(GL_VIEWPORT, viewport);
-      glGetIntegerv(GL_SCISSOR_BOX, scissor);
-      GLboolean scissor_on = glIsEnabled(GL_SCISSOR_TEST);
-      GLenum framebuffer_status = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
-      GLenum host_gl_error = glGetError();
-      fprintf(stderr, "NASEED_HOST_DRAW_STATE count=%u "
+             static unsigned naseed_post_draw = 0;
+             unsigned ns_frame = ++naseed_post_draw;
+             if (ns_frame <= 24 || ns_frame % 16u == 0) {
+                GLint draw_fb = 0, current_program = 0;
+                GLint viewport[4] = {0}, scissor[4] = {0};
+                glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fb);
+                glGetIntegerv(GL_CURRENT_PROGRAM, &current_program);
+                glGetIntegerv(GL_VIEWPORT, viewport);
+                glGetIntegerv(GL_SCISSOR_BOX, scissor);
+                GLboolean scissor_on = glIsEnabled(GL_SCISSOR_TEST);
+                GLenum framebuffer_status = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
+                GLenum host_gl_error = glGetError();
+                fprintf(stderr, "NASEED_HOST_DRAW_STATE count=%u "
           "draw_fb=%d program=%d status=0x%x error=0x%x "
           "viewport=%d,%d,%d,%d scissor_on=%d scissor=%d,%d,%d,%d\n",
           ns_frame, draw_fb, current_program, framebuffer_status,
           host_gl_error, viewport[0],viewport[1],viewport[2],viewport[3],
           scissor_on,scissor[0],scissor[1],scissor[2],scissor[3]);
-      fflush(stderr);
-   }
+                fflush(stderr);
+             }
           """
           render=render[:insertion]+diag+render[insertion:]
           render_source.write_text("#include <stdio.h>\n"+render)
