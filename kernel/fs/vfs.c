@@ -2212,7 +2212,23 @@ int nas_vfs_chmod(const struct nas_fs_node *node,uint64_t mode) {
     status=nas_dac_owner(node);
     if(status)return status;
     if(nas_dac_nonroot() && (mode&06000U))return -EPERM;
-    if(node->filesystem->read_only || (node->mount && node->mount->read_only))return -EROFS;
+    if(node->filesystem->read_only || (node->mount && node->mount->read_only)) {
+        /* Original Void install -d reports EROFS for .ICE-unix while
+         * a later independent tmpfs chmod succeeds. Identify the actual
+         * provider/mount reached by this failing chmod; never hard-code
+         * X11 paths or pretend a read-only mount is writable. */
+        static unsigned ro_chmod_reports;
+        if(ro_chmod_reports++<12) {
+            extern void nas_print(const char *);
+            nas_print("[VFS CHMOD RO] fs=");
+            nas_print(node->filesystem->name ? node->filesystem->name : "?");
+            nas_print(" mount=");
+            nas_print(node->mount && node->mount->mountpoint ?
+                      node->mount->mountpoint : "?");
+            nas_print("\n");
+        }
+        return -EROFS;
+    }
     if(!node->filesystem->chmod)return -EOPNOTSUPP;
     int rc=node->filesystem->chmod(node,mode);
     if(!rc)inotify_emit_inode_and_parents(node,NAS_IN_ATTRIB);

@@ -213,7 +213,11 @@ void nas_fs_description_final_close(unsigned slot) {
      * Check that one identified slot only to avoid slowing normal QEMU
      * File release. A live FD must own a File reference, even if several
      * threads share the same Files table. No healing or silent drops. */
-    if(slot==0) {
+    /* The reproducible failure migrated from slot 0 (pipe) to slot 2
+     * (regular file) with identical symptom. Audit EVERY actual final
+     * close, not one hardcoded slot. This is the earliest truthful point
+     * to catch a File refcount/FD owner mismatch. */
+    {
         for(unsigned i=0;i<NAS_TASK_LIMIT;i++) {
             const struct nas_task *owner=nas_task_at(i);
             if(!owner || owner->state==NAS_TASK_FREE || !owner->fds)continue;
