@@ -794,6 +794,14 @@ static uint64_t page_flip(unsigned slot,uint64_t arg) {
     if(!fb || fb->owner_slot!=slot)return (uint64_t)-ENOENT;
     if((req.flags&KMS_PAGE_FLIP_EVENT) &&
        event_fifo[slot].count>=KMS_MAX_EVENTS)return (uint64_t)-EBUSY;
+    static unsigned flip_requests;
+    if(flip_requests++<24U) {
+        nas_print("[KMS PAGE FLIP REQUEST] slot=");nas_dec(slot);
+        nas_print(" fb=");nas_dec(req.fb_id);
+        nas_print(" gpu=");nas_dec(fb->gpu_bo_handle?1U:0U);
+        nas_print(" event=");nas_dec((req.flags&KMS_PAGE_FLIP_EVENT)?1U:0U);
+        nas_print("\n");
+    }
     /* Accept only one outstanding flip on the single real CRTC. The
      * staging copy and GPU submit are deferred until previous flushes
      * retire, never performed against an in-flight DMA transfer. */
@@ -863,6 +871,35 @@ static int kms_live_gpu_scanout_refresh(void) {
 }
 int nas_drm_kms_deferred_step(void) {
     if(!flip.pending)return kms_live_gpu_scanout_refresh();
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+    /* Original TGOSKits VirGL owns the host GPU when the target KMS FB is
+     * a real 3D resource. The old software VirtIO-2D driver has no pending
+     * epoch for this frame: checking its state.ready/dirty_serial here can
+     * permanently strand Linux PAGE_FLIP and starve Xorg's present loop.
+     * Retire a VirGL flip only after TGOSKits' real SET_SCANOUT/FLUSH fence.
+     * Preserve the 2D deferred serial protocol for dumb GEM framebuffers. */
+    struct kms_framebuffer *target=find_fb(flip.fb_id);
+    if(!target || target->owner_slot!=flip.owner_slot)return -EIO;
+    if(target->gpu_bo_handle) {
+        int rc=scanout_copy(target);
+        if(rc)return rc;
+        current_fb=flip.fb_id;
+        crtc_enabled=true;
+        const unsigned owner=flip.owner_slot;
+        const uint64_t data=flip.user_data;
+        const bool event=flip.want_event;
+        flip.pending=false;
+        flip.staged=false;
+        static unsigned gpu_flip_completions;
+        if(gpu_flip_completions++<24U) {
+            nas_print("[KMS VIRGL FLIP COMPLETE] fb=");nas_dec(current_fb);
+            nas_print(" event=");nas_dec(event?1U:0U);
+            nas_print("\n");
+        }
+        if(event)emit_flip_event(owner,data);
+        return 0;
+    }
+#endif
     struct nas_virtio_gpu_scanout_state state={0};
     nas_virtio_gpu_get_scanout_state(&state);
     if(!state.ready)return -ENODEV;
