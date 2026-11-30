@@ -454,10 +454,20 @@ static uint64_t add_fb(unsigned slot,uint64_t arg,bool modern) {
     uint32_t image_width=0,image_height=0;
     if(nas_drm_gem_tgos_image_info(slot,handle,
                                     &image_width,&image_height)==0) {
-        if(!modern || image_width!=KMS_WIDTH || image_height!=KMS_HEIGHT) {
+        /* DRM_MODE_ADDFB is a legitimate Linux X11 modesetting path for
+         * single-plane 32bpp/24depth XRGB8888, not only ADDFB2.  The legacy
+         * branch above already validates exact mode, pitch and bit depth.
+         * Rejecting every GPU-backed buffer simply because !modern broke
+         * original Alpine Xorg once glamor started using a VirGL image BO.
+         * Keep genuine image size/ownership checks, host readback and pins. */
+        if(image_width!=KMS_WIDTH || image_height!=KMS_HEIGHT) {
+            if(trace)nas_print("[KMS ADDFB REJECT] GPU image dimensions\n");
             backing->put(backing->context);
             return (uint64_t)-EINVAL;
         }
+        if(trace)nas_print(modern?
+            "[KMS ADDFB2] genuine GPU image\n":
+            "[KMS ADDFB] genuine GPU image legacy-XRGB8888\n");
         gpu_bo_handle=handle;
         rc=nas_drm_gem_tgos_image_source(slot,handle,
                                          &gpu_source_slot,&gpu_source_handle);
