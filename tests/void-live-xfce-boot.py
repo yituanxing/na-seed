@@ -73,7 +73,7 @@ def qemu_viewport(tree):
     # and a larger actual display; take the largest valid QEMU rectangle.
     candidates = []
     for match in re.finditer(
-            r'(?m)^\\s*0x[0-9a-fA-F]+\\s+"QEMU":.*?\\s+(\\d+)x(\\d+)\\+(\\d+)\\+(\\d+)',
+            r'(?m)^\s*0x[0-9a-fA-F]+\s+"QEMU":.*?\s+(\d+)x(\d+)\+(\d+)\+(\d+)',
             tree):
         w, h, x, y = map(int, match.groups())
         if w > 0 and h > 0 and x >= 0 and y >= 0 and x + w <= 1280 and y + h <= 800:
