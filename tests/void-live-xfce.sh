@@ -102,6 +102,25 @@ for vt in 1 2 3 4 5 6; do
     sudo rm -f "$root/etc/runit/runsvdir/default/agetty-tty$vt"
 done
 echo "VOID_GRAPHICAL_SEAT_CONFIG_PASS: stock LightDM owns the virtual terminals"
+# Controlled A/B diagnostic only. Earlier unchanged-vendor-service CI
+# observed chronyd exit/restart 221 times and NetworkManager 63 times in
+# approximately six minutes. These do not own the graphical seat.
+# Remove only enabled runsvdir links on the disposable TEST disk; preserve
+# every original Void package, executable and service directory. This
+# run cannot claim coverage of these two production services.
+if [ "${VOID_DIAGNOSTIC_ISOLATE_SERVICE_STORM:-0}" = "1" ]; then
+    for svc in chronyd NetworkManager; do
+        test -L "$root/etc/runit/runsvdir/default/$svc" || {
+            echo "FAIL: original Void enabled service absent: $svc"; exit 1;
+        }
+        test -x "$root/etc/sv/$svc/run" || {
+            echo "FAIL: original Void service executable absent: $svc"; exit 1;
+        }
+        sudo rm "$root/etc/runit/runsvdir/default/$svc"
+    done
+    echo "VOID_DIAGNOSTIC_SERVICE_STORM_ISOLATED: chronyd and NetworkManager only, desktop pixel gate unchanged"
+fi
+
 # Add only a diagnostic serial getty (original Void agetty) so the guest can
 # reveal real runit/LightDM errors. Never replace init or session services.
 agetty=/sbin/agetty

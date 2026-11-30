@@ -399,6 +399,9 @@ jobs:
           # A QEMU SUBMIT_3D fence can report OK even if virglrenderer
           # rejected a command. Capture real host renderer errors separately
           # from kernel/guest logs without changing guest programs or pixels.
+          # Temporary causal A/B: stock service-exit storm vs Xfce startup.
+          # This run does NOT certify the two non-graphical services.
+          VOID_DIAGNOSTIC_ISOLATE_SERVICE_STORM: "1"
           VREND_DEBUG: cmd,khr
           VIRGL_LOG_FILE: ${{ github.workspace }}/build/void-xfce/x86_64/virgl-host.log
         shell: bash
