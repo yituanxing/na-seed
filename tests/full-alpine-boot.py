@@ -213,8 +213,15 @@ with log.open("w") as output:
                     "if pidof xfce4-session >/dev/null && "
                     "pidof xfwm4 >/dev/null && "
                     "pidof xfdesktop >/dev/null && "
-                    "pidof xfce4-panel >/dev/null; then break; fi; sleep 1; done; "
-                    "pidof xfce4-session && pidof xfwm4 && "
+                    "pidof xfce4-panel >/dev/null; then break; fi; "
+                    # Early observation of an actual upstream session exit is
+                    # more informative than polling four absent processes for
+                    # another 90 seconds. Only the developer lane short-circuits.
+                    + ("if grep -Eq 'Session pid=[0-9]+: Exited with return value [1-9]' "
+                       "/var/log/lightdm/lightdm.log; then "
+                       "echo FAST_XFCE_AUTLOGIN_FAILED; break; fi; "
+                       if fast_desktop else "")
+                    + "sleep 1; done; pidof xfce4-session && pidof xfwm4 && "
                     "pidof xfdesktop && pidof xfce4-panel",
                     "STOCK_XFCE_SESSION", 180 if fast_desktop else 400,
                     required=False)
@@ -225,6 +232,30 @@ with log.open("w") as output:
                         "/var/log/lightdm/x-0.log /var/log/Xorg.0.log "
                         "/home/desktop/.xsession-errors 2>/dev/null; true",
                         "STOCK_XFCE_DIAG", 100, required=False)
+                    if fast_desktop:
+                        # LightDM has already authenticated and launched its
+                        # original session wrapper. Capture the REAL user
+                        # session error and wrapper script as-is. Do not
+                        # substitute a fake session or suppress failure.
+                        run(
+                            "echo XFCE_DEBUG_ACCOUNT; getent passwd desktop; "
+                            "id desktop; ls -ld /home/desktop; ls -la /home/desktop; "
+                            "echo XFCE_DEBUG_WRAPPERS; "
+                            "for f in /usr/bin/lightdm-session /etc/lightdm/Xsession "
+                            "/usr/bin/startxfce4; do "
+                            "if test -f \"$f\"; then ls -l \"$f\"; "
+                            "head -65 \"$f\"; fi; done; "
+                            "echo XFCE_DEBUG_USER_LOGS; "
+                            "find /home/desktop /var/log/lightdm -maxdepth 3 "
+                            "-type f -name '*session*' -o -name '*error*' "
+                            "2>/dev/null; "
+                            "for f in /home/desktop/.xsession-errors "
+                            "/home/desktop/.cache/lightdm/log/xsession-errors "
+                            "/var/log/lightdm/seat0-greeter.log; do "
+                            "if test -f \"$f\"; then "
+                            "echo XFCE_FILE=\"$f\"; tail -160 \"$f\"; fi; "
+                            "done; echo XFCE_DEBUG_END; true",
+                            "FAST_XFCE_USER_SESSION_DIAG", 110, required=False)
                     raise RuntimeError("original Alpine LightDM/Xfce session did not start")
                 run("su desktop -c 'DISPLAY=:0 XAUTHORITY=/home/desktop/.Xauthority "
                     "xprop -root _NET_SUPPORTING_WM_CHECK' >/root/xfce-wm.log 2>&1 "
