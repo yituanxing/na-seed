@@ -9,7 +9,7 @@
 #include <stddef.h>
 
 enum { DEV_ROOT_INO=1, DEV_INPUT_INO=2, DEV_PTS_INO=3,
-       DEV_DRI_INO=4, DEV_CHAR_INO=5, DEV_DIR_COUNT=5 };
+       DEV_DRI_INO=4, DEV_CHAR_INO=5, DEV_SHM_INO=6, DEV_DIR_COUNT=6 };
 static const char directory_tags[DEV_DIR_COUNT];
 
 /* Writable devtmpfs symlinks are actual VFS inodes, independently owned by
@@ -118,6 +118,10 @@ static int lookup_child(const struct nas_fs_node *parent,const char *name,
     if(dir==0U && !strcmp(name,"pts")) {dir_inode(2,out);return 0;}
     if(dir==0U && !strcmp(name,"dri")) {dir_inode(DEV_DRI_INO-1U,out);return 0;}
     if(dir==0U && !strcmp(name,"char")) {dir_inode(DEV_CHAR_INO-1U,out);return 0;}
+    /* Linux devtmpfs contains the established /dev/shm mountpoint so the
+     * distro can attach a REAL tmpfs superblock rather than failing mkdir
+     * on an immutable class registry. It is a directory, not fake memory. */
+    if(dir==0U && !strcmp(name,"shm")) {dir_inode(DEV_SHM_INO-1U,out);return 0;}
     for(unsigned i=0;;i++) {
         struct nas_chrdev_node *node=nas_chrdev_node_at(i);
         if(!node)break;
@@ -272,7 +276,8 @@ static int entry_at(unsigned directory,uint64_t cursor,
         if(cursor==1U)return dirent(out,"pts",DEV_PTS_INO,4U);
         if(cursor==2U)return dirent(out,"dri",DEV_DRI_INO,4U);
         if(cursor==3U)return dirent(out,"char",DEV_CHAR_INO,4U);
-        cursor-=4U;
+        if(cursor==4U)return dirent(out,"shm",DEV_SHM_INO,4U);
+        cursor-=5U;
     }
     for(unsigned i=0;;i++) {
         struct nas_chrdev_node *node=nas_chrdev_node_at(i);
