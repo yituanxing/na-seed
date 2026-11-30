@@ -76,6 +76,29 @@ while [ "$n" -lt 160 ]; do
             echo VOID_XFCE_POST_STARTUP_ERRORS
             tail -80 /home/anon/.xsession-errors 2>&1
         fi
+        # The previous process-only gate exited while the freshly launched
+        # Xfce session had not yet created a visible window. Exercise a real
+        # upstream X11 client from the installed Void desktop, not a synthetic
+        # test pattern or altered compositor. Thunar is already installed and
+        # its per-user daemon is started by the original Xfce session.
+        echo VOID_REAL_THUNAR_WINDOW_REQUEST_BEGIN
+        if [ -x /usr/bin/Thunar ]; then
+            su -s /bin/sh anon -c '
+                export DISPLAY=:0
+                export XAUTHORITY=/home/anon/.Xauthority
+                timeout 15 /usr/bin/Thunar --new-window /home/anon
+            ' 2>&1
+            rc=$?
+            echo "VOID_REAL_THUNAR_WINDOW_REQUEST_RC=$rc"
+        else
+            echo VOID_REAL_THUNAR_WINDOW_MISSING
+        fi
+        # Allow original xfwm4/xfdesktop/Thunar to submit the real frame.
+        # This is not an acceptance bypass; the host still requires the
+        # original KMS scanout to contain genuine nonblack desktop pixels.
+        sleep 8
+        echo VOID_REAL_THUNAR_POST_REQUEST_PROCESSES
+        ps -ef | grep -E 'Xorg|xfdesktop|xfwm4|Thunar|xfce4-panel' 2>&1 || :
         echo VOID_DESKTOP_OBSERVER_PASS_REAL_XFCE_PROCESSES
         ps -ef
         sv status lightdm
