@@ -1,0 +1,67 @@
+name: Fast original Alpine Xfce graphical feedback (x86_64)
+on:
+  push:
+    branches:
+      - experiment/alpine-xfce-fast-feedback-20261130
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  NAS_FULL_XFCE: "1"
+  NAS_FAST_DESKTOP: "1"
+concurrency:
+  group: alpine-fast-xfce-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  original-alpine-xfce-fast:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install x86 QEMU, Xvfb, real VirGL and compiler tools
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends git clang lld make binutils curl \
+            python3 python3-pexpect cpio xorriso qemu-system-x86 qemu-system-gui \
+            ipxe-qemu ovmf dosfstools mtools e2fsprogs fdisk openssl \
+            libvirglrenderer1 libegl1 libgl1-mesa-dri libgl1 xvfb xauth x11-apps imagemagick
+          rustup toolchain install nightly-2026-11-13 --profile minimal \
+            --component rust-src --target x86_64-unknown-none
+      - name: Restore immutable upstream-installed Alpine Xfce filesystem
+        id: alpine-root-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: build/full-alpine-xfce/x86_64/installed-root.tar
+          key: naseed-upstream-alpine-3.23.7-x86-xfce-${{ hashFiles('tests/full-alpine-install.sh') }}
+      - name: Validate the actual scripts (no ignored errors)
+        run: |
+          sh -n tests/full-alpine-rootfs.sh
+          sh -n tests/full-alpine-install.sh
+          python3 -m py_compile tests/full-alpine-boot.py
+          cc -O2 -Wall -Wextra -Werror -c tests/full-alpine-siginfo-probe.c -o /tmp/alpine-siginfo-probe.o
+      - name: Boot genuine Alpine LightDM/Xorg/Xfce with VirGL and open Thunar
+        run: sh tests/full-alpine-rootfs.sh x86_64
+      - name: Check whether genuine install export is available for next run
+        if: always()
+        id: new-cache-file
+        run: |
+          if test -s build/full-alpine-xfce/x86_64/installed-root.tar; then
+            echo "available=yes" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Save upstream-installed Alpine once for future source edits
+        if: always() && steps.alpine-root-cache.outputs.cache-hit != 'true' && steps.new-cache-file.outputs.available == 'yes'
+        uses: actions/cache/save@v4
+        with:
+          path: build/full-alpine-xfce/x86_64/installed-root.tar
+          key: naseed-upstream-alpine-3.23.7-x86-xfce-${{ hashFiles('tests/full-alpine-install.sh') }}
+      - name: Preserve real Xorg/LightDM/Xfce/Thunar logs and host screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fast-original-alpine-xfce-x86
+          path: |
+            build/full-alpine-xfce/x86_64/packages.txt
+            build/full-alpine-xfce/x86_64/apk-world.txt
+            build/full-alpine-xfce/x86_64/*-serial.log
+            build/full-alpine-xfce/x86_64/*.xwd
+          if-no-files-found: ignore
