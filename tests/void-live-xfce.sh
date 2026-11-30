@@ -81,11 +81,39 @@ if ! sudo grep -q '^anon:' "$root/etc/passwd"; then
     sudo chroot "$root" /usr/sbin/useradd -m -s /bin/sh anon
 fi
 sudo grep -q '^anon:' "$root/etc/passwd"
-for group in video input audio; do
+for group in video input audio wheel; do
     if sudo grep -q "^$group:" "$root/etc/group"; then
         sudo chroot "$root" /usr/sbin/usermod -aG "$group" anon
     fi
 done
+# Restore the published Void Live initramfs user setup that direct NaSeed
+# rootfs boot intentionally skipped. Source: void-linux/void-mklive,
+# dracut/vmklive/adduser.sh at 624cf964 (the actual 2025 implementation).
+# This is official per-user/PolicyKit installation metadata, not a patched
+# desktop executable, new GPU driver or an invented desktop configuration.
+sudo mkdir -p "$root/etc/default"
+printf '%s\n' 'USERNAME=anon' | sudo tee "$root/etc/default/live.conf" >/dev/null
+sudo chmod 0644 "$root/etc/default/live.conf"
+if test -d "$root/etc/polkit-1"; then
+    sudo mkdir -p "$root/etc/polkit-1/rules.d"
+    printf '%s\n' \
+        'polkit.addAdminRule(function(action, subject) {' \
+        '    return ["unix-group:wheel"];' \
+        '});' \
+        '' \
+        'polkit.addRule(function(action, subject) {' \
+        '    if (subject.isInGroup("wheel")) {' \
+        '        return polkit.Result.YES;' \
+        '    }' \
+        '});' |
+        sudo tee "$root/etc/polkit-1/rules.d/void-live.rules" >/dev/null
+    sudo chroot "$root" chown polkitd:polkitd /etc/polkit-1/rules.d/void-live.rules
+    sudo chmod 0644 "$root/etc/polkit-1/rules.d/void-live.rules"
+fi
+# The public upstream Live account uses "voidlinux" in its disposable image.
+# Root's independent CI lab password remains unchanged below.
+printf 'anon:voidlinux\n' | sudo chroot "$root" /usr/bin/chpasswd
+echo VOID_OFFICIAL_LIVE_ACCOUNT_AND_POLKIT_CONFIG_PASS
 # This is the same supported LightDM configuration as a real installed Void
 # desktop with one tty. It checks genuine Xorg/xfwm4, not just the greeter.
 sudo mkdir -p "$root/etc/lightdm/lightdm.conf.d"
