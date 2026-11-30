@@ -17,12 +17,13 @@ struct nas_chrdev_node;
  * the old 128 shared descriptions. Keep the process-local 64-FD ABI and
  * every existing File refcount/final-close contract unchanged.
  *
- * All shared File slot owners (fd entries, epoll/poll watches) currently
- * encode the slot in uint8_t, so 256 is the MAXIMUM safe capacity without
- * widening every one of those consumers. Never silently truncate a slot. */
-#define NAS_OPEN_FILE_LIMIT 256
+ * Real Void/Xfce exhausted 256 Files across 41 live FD tables and
+ * 378 task descriptors, with only one File lacking a user FD owner.
+ * All File slot owners (FD table, epoll, SCM_RIGHTS, DRM/VirGL) therefore
+ * carry a widened 16-bit identity. Never silently truncate a slot. */
+#define NAS_OPEN_FILE_LIMIT 512
 #define NAS_FD_LIMIT 64
-_Static_assert(NAS_OPEN_FILE_LIMIT <= UINT8_MAX + 1U,
+_Static_assert(NAS_OPEN_FILE_LIMIT <= UINT16_MAX + 1U,
                "OpenFile slot needs a wider index before raising limit");
 _Static_assert(NAS_FD_LIMIT <= 64U,
                "pending FD reservation mask must cover each process FD");
@@ -40,11 +41,11 @@ enum { FD_CLOSED = 0, FD_UART = 1, FD_NULL = 2, FD_ZERO = 3,
 /* Descriptor-local entry. The open-file description is a separate
  * refcounted object: dup/fork share its offset, not the CLOEXEC bit. */
 struct nas_fd_entry {
+    uint16_t slot;
     uint8_t kind;
-    uint8_t slot;
     uint8_t cloexec;
 };
-_Static_assert(sizeof(struct nas_fd_entry) == 3, "FD entry must be 3 bytes");
+_Static_assert(sizeof(struct nas_fd_entry) == 4, "FD entry must be 4 bytes");
 struct nas_fd_table {
     struct nas_fd_entry entries[NAS_FD_LIMIT];
 };

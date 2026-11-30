@@ -210,7 +210,7 @@ bool nas_fd_attach_owned(struct nas_task *task, unsigned fd, unsigned slot,
        !nas_open_files[slot].refcount ||
        nas_open_files[slot].lease_token) return false;
     task->fds->entries[fd]=(struct nas_fd_entry){
-        .kind=kind,.slot=(uint8_t)slot,.cloexec=cloexec ? 1U : 0U
+        .kind=kind,.slot=(uint16_t)slot,.cloexec=cloexec ? 1U : 0U
     };
     return true;
 }

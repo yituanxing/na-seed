@@ -36,7 +36,7 @@
 
 struct ep_watch {
     bool used,disabled;
-    uint8_t slot;
+    uint16_t slot;
     uint8_t kind;
     uint16_t fd;
     uint16_t last_ready;
@@ -187,7 +187,7 @@ uint64_t nas_epoll_ctl(uint64_t epfd,uint64_t op,uint64_t fd,uint64_t event){
         *free_watch=(struct ep_watch){0};
         free_watch->used=true;
         free_watch->fd=(uint16_t)fd;
-        free_watch->slot=(uint8_t)target_slot;
+        free_watch->slot=(uint16_t)target_slot;
         free_watch->kind=target->kind;
         /* The complete graph, including ancestors of this epoll, must
          * stay within Linux's bounded nesting limit. Roll back atomically. */

@@ -20,7 +20,8 @@ enum { SOCK_FREE=0,SOCK_NEW,SOCK_BOUND,SOCK_LISTEN,SOCK_CONNECTED };
 struct socket_rights {
     unsigned count;
     bool reserved;
-    uint8_t kinds[NAS_UNIX_MAX_RIGHTS],slots[NAS_UNIX_MAX_RIGHTS];
+    uint8_t kinds[NAS_UNIX_MAX_RIGHTS];
+    uint16_t slots[NAS_UNIX_MAX_RIGHTS];
 };
 struct local_socket {
     unsigned state;
@@ -52,7 +53,7 @@ static int socket_alloc(unsigned slot,struct local_socket **out) {
     return 0;
 }
 int nas_unix_rights_prepare(unsigned sender,const uint8_t *kinds,
-                            const uint8_t *slots,unsigned count,
+                            const uint16_t *slots,unsigned count,
                             struct nas_unix_rights_transfer *transfer) {
     if(!transfer || !count || count>NAS_UNIX_MAX_RIGHTS || !kinds || !slots)
         return -EINVAL;
@@ -85,7 +86,7 @@ int nas_unix_rights_prepare(unsigned sender,const uint8_t *kinds,
             nas_unix_rights_cancel(transfer);
             return -ENFILE;
         }
-        transfer->kinds[i]=kinds[i];transfer->slots[i]=(uint8_t)slot;
+        transfer->kinds[i]=kinds[i];transfer->slots[i]=(uint16_t)slot;
         transfer->count++;
     }
     receiver->rights.reserved=true;
@@ -122,7 +123,7 @@ unsigned nas_unix_rights_count(unsigned receiver) {
     return s ? s->rights.count : 0;
 }
 unsigned nas_unix_rights_receive(unsigned receiver,uint8_t *kinds,
-                                 uint8_t *slots,unsigned max_count) {
+                                 uint16_t *slots,unsigned max_count) {
     struct local_socket *s=socket_at(receiver);
     if(!s)return 0;
     struct socket_rights *r=&s->rights;

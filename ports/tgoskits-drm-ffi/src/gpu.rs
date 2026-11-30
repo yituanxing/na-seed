@@ -298,10 +298,10 @@ pub extern "C" fn nas_tgos_original_gpu_scanout_present() -> i32 {
 // context but intentionally does not pretend that GEM/BO/Fence FD exist.
 // The context's kernel-owned ID is disjoint from the probe's temporary ID.
 // NaSeed's shared OpenFile table (kernel/fd.h NAS_OPEN_FILE_LIMIT) has
-// 256 slots. A primary or render DRM File can occupy ANY of them, even when
+// 512 slots. A primary or render DRM File can occupy ANY of them, even when
 // dozens of distro services are alive. Using only 128 returned -EINVAL for
 // otherwise valid card0 opens in full Void/Xorg sessions.
-const RENDER_SLOTS: usize = 256;
+const RENDER_SLOTS: usize = 512;
 static RENDER_CONTEXTS: [AtomicBool; RENDER_SLOTS] =
     [const { AtomicBool::new(false) }; RENDER_SLOTS];
 // This is a bounded *transitional* NaSeed File -> original GPU resource

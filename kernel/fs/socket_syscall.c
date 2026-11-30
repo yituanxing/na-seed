@@ -1441,7 +1441,8 @@ static uint64_t sys_unix_sendmsg(uint64_t fd,uint64_t address,uint64_t flags) {
         return (uint64_t)-EFAULT;
     if(msg.name)return (uint64_t)-EISCONN;
     if(msg.iovlen>32)return (uint64_t)-EMSGSIZE;
-    uint8_t kinds[NAS_UNIX_MAX_RIGHTS],slots[NAS_UNIX_MAX_RIGHTS];
+    uint8_t kinds[NAS_UNIX_MAX_RIGHTS];
+        uint16_t slots[NAS_UNIX_MAX_RIGHTS];
     unsigned rights_count=0;
     if(msg.controllen) {
         uint8_t control[16+NAS_UNIX_MAX_RIGHTS*4];
@@ -1539,7 +1540,8 @@ static uint64_t unix_recvmsg_pinned(uint64_t fd,uint64_t address,
     unsigned installed[NAS_UNIX_MAX_RIGHTS];
     unsigned installed_count=0;
     if(deliver && received) {
-        uint8_t kinds[NAS_UNIX_MAX_RIGHTS],slots[NAS_UNIX_MAX_RIGHTS];
+        uint8_t kinds[NAS_UNIX_MAX_RIGHTS];
+        uint16_t slots[NAS_UNIX_MAX_RIGHTS];
         unsigned count=nas_unix_rights_receive(receiver_slot,kinds,slots,deliver);
         uint8_t control[16+NAS_UNIX_MAX_RIGHTS*4]={0};
         uint64_t clen=16+(uint64_t)count*4;

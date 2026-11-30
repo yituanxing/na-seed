@@ -34,14 +34,15 @@ int nas_unix_socket_peercred(unsigned slot,uint32_t credentials[3]);
 struct nas_unix_rights_transfer {
     unsigned sender,receiver,count;
     bool active;
-    uint8_t kinds[NAS_UNIX_MAX_RIGHTS],slots[NAS_UNIX_MAX_RIGHTS];
+    uint8_t kinds[NAS_UNIX_MAX_RIGHTS];
+    uint16_t slots[NAS_UNIX_MAX_RIGHTS];
 };
 int nas_unix_rights_prepare(unsigned sender,const uint8_t *kinds,
-                            const uint8_t *slots,unsigned count,
+                            const uint16_t *slots,unsigned count,
                             struct nas_unix_rights_transfer *transfer);
 void nas_unix_rights_commit(struct nas_unix_rights_transfer *transfer);
 void nas_unix_rights_cancel(struct nas_unix_rights_transfer *transfer);
 unsigned nas_unix_rights_count(unsigned receiver);
 unsigned nas_unix_rights_receive(unsigned receiver,uint8_t *kinds,
-                                  uint8_t *slots,unsigned max_count);
+                                  uint16_t *slots,unsigned max_count);
 #endif
