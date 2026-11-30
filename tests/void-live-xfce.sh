@@ -36,11 +36,14 @@ trap cleanup EXIT
 sudo mount -o loop,rw "$work/original-rootfs.img" "$root"
 mounted=1
 # Reject incomplete or base-only images. Original Void binaries stay intact.
-for binary in sbin/init usr/bin/startxfce4 usr/sbin/lightdm; do
-    if ! test -e "$root/$binary"; then
+for binary in sbin/init usr/bin/startxfce4; do
+    if ! test -e "$root/$binary" && ! test -L "$root/$binary"; then
         echo "VOID_VENDOR_DESKTOP_MISSING: $binary"; exit 1
     fi
 done
+if ! test -e "$root/usr/sbin/lightdm" && ! test -e "$root/usr/bin/lightdm"; then
+    echo "VOID_VENDOR_DESKTOP_MISSING: genuine LightDM"; exit 1
+fi
 test -d "$root/etc/sv" && test -d "$root/etc/runit"
 test -f "$root/etc/passwd"
 # Add only a diagnostic serial getty (original Void agetty) so the guest can
