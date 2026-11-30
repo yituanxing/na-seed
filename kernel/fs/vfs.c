@@ -2233,16 +2233,20 @@ int64_t nas_vfs_getxattr(const struct nas_fs_node *node,const char *name,
                          uint8_t *value,uint64_t capacity) {
     int rc=vfs_node_status(node);
     if(rc)return rc;
-    if(nas_dac_nonroot())return -EACCES; /* xattr read policy pending */
+    /* Lack of a filesystem xattr provider is ENOTSUP for every identity.
+     * In particular, report capability absence before the conservative
+     * nonroot policy: GNU ls must not mistake unsupported ext4 xattrs for
+     * a genuine permission denial on a user-owned directory. */
     if(!node->filesystem->getxattr)return -EOPNOTSUPP;
+    if(nas_dac_nonroot())return -EACCES; /* xattr read policy pending */
     return node->filesystem->getxattr(node,name,value,capacity);
 }
 int64_t nas_vfs_listxattr(const struct nas_fs_node *node,
                           uint8_t *names,uint64_t capacity) {
     int rc=vfs_node_status(node);
     if(rc)return rc;
-    if(nas_dac_nonroot())return -EACCES;
     if(!node->filesystem->listxattr)return -EOPNOTSUPP;
+    if(nas_dac_nonroot())return -EACCES;
     return node->filesystem->listxattr(node,names,capacity);
 }
 int nas_vfs_removexattr(const struct nas_fs_node *node,const char *name) {
