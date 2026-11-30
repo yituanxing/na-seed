@@ -241,8 +241,22 @@ unsigned nas_fd_close(struct nas_task *task, unsigned fd) {
     if (!task || !task->fds || fd>=NAS_FD_LIMIT ||
         !task->fds->entries[fd].kind) return NAS_OPEN_FILE_LIMIT;
     const unsigned slot=task->fds->entries[fd].slot;
-    if (slot>=NAS_OPEN_FILE_LIMIT || !nas_open_files[slot].refcount)
+    if (slot>=NAS_OPEN_FILE_LIMIT || !nas_open_files[slot].refcount) {
+        /* Fail closed, but retain the actual identity which caused a
+         * full Void Xfce crash after widening the global File table.
+         * A naked panic leaves no way to distinguish a stale FD mapping,
+         * a File lifetime bug, or a stale 8-bit downstream slot index. */
+        nas_print("[FD DANGLING CLOSE] pid=");nas_dec(task->pid);
+        nas_print(" tgid=");nas_dec(task->tgid);
+        nas_print(" fd=");nas_dec(fd);
+        nas_print(" slot=");nas_dec(slot);
+        nas_print(" kind=");nas_dec(task->fds->entries[fd].kind);
+        nas_print(" files_refs=");nas_dec(task->files ? task->files->refs : 0);
+        nas_print(" open_refs=");nas_dec(
+            slot<NAS_OPEN_FILE_LIMIT ? nas_open_files[slot].refcount : 0);
+        nas_print("\\n");
         nas_fail("close of dangling open description");
+    }
     nas_open_files[slot].refcount--;
     bool last=nas_open_files[slot].refcount==0;
     task->fds->entries[fd]=(struct nas_fd_entry){0};
