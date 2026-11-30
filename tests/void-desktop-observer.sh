@@ -31,6 +31,8 @@ while [ "$n" -lt 160 ]; do
         echo "VOID_DESKTOP_OBSERVER_PROGRESS iteration=$n"
         sv status lightdm 2>&1
         ps -ef | grep -E 'lightdm|Xorg|xfce|dbus|elogind|udev' 2>&1
+        echo VOID_TMPFS_LIVE_MODES
+        stat -c 'mode=%a uid=%u gid=%g path=%n' /tmp /tmp/.ICE-unix /tmp/.X11-unix /run /dev/shm 2>&1
         echo VOID_DESKTOP_OBSERVER_HOME_PERMISSIONS
         ls -ld /home /home/anon /home/anon/.config /home/anon/.cache 2>&1
         ls -la /home/anon 2>&1

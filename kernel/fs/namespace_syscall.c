@@ -460,7 +460,10 @@ static int parse_scaled_number(const char *text,uint64_t *value) {
 }
 static int parse_tmpfs_options(const char *data,uint32_t *mode,
                                 uint64_t *max_pages,uint64_t *max_inodes) {
-    *mode=0755U;
+    /* Linux shmem_fill_super defaults to S_IRWXUGO | S_ISVTX (01777).
+     * /tmp and X11 ICE sockets need sticky, globally traversable tmpfs
+     * roots unless the distribution explicitly requests mode=... . */
+    *mode=01777U;
     uint64_t frames=nas_managed_frames();
     if(!frames)return -ENOMEM;
     *max_pages=frames/2ULL ? frames/2ULL : 1;
