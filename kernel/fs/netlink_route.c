@@ -82,7 +82,7 @@ struct netlink_reply {
 };
 struct netlink_socket {
     struct nas_nl_endpoint ep;
-    bool overrun;
+    bool overrun,passcred;
     uint8_t protocol;
     uint32_t groups;
     struct netlink_reply replies[NETLINK_REPLY_QUEUE];
@@ -147,6 +147,36 @@ int nas_netlink_route_set_rcvbuf(unsigned slot,uint32_t requested) {
 int nas_netlink_route_get_rcvbuf(unsigned slot,uint32_t *bytes) {
     struct netlink_socket *s=live(slot);
     return nas_nl_get_quota(s?&s->ep:NULL,true,bytes);
+}
+int nas_netlink_route_set_passcred(unsigned slot,bool enabled) {
+    struct netlink_socket *s=live(slot);
+    if(!s)return -EBADF;
+    if(s->protocol!=NETLINK_ROUTE_LINUX)return -ENOPROTOOPT;
+    s->passcred=enabled;
+    return 0;
+}
+int nas_netlink_route_get_passcred(unsigned slot,bool *enabled) {
+    struct netlink_socket *s=live(slot);
+    if(!s)return -EBADF;
+    if(s->protocol!=NETLINK_ROUTE_LINUX)return -ENOPROTOOPT;
+    if(!enabled)return -EINVAL;
+    *enabled=s->passcred;
+    return 0;
+}
+int nas_netlink_route_add_membership(unsigned slot,uint32_t group) {
+    struct netlink_socket *s=live(slot);
+    if(!s)return -EBADF;
+    if(s->protocol!=NETLINK_ROUTE_LINUX)return -ENOPROTOOPT;
+    /* Linux rtnetlink groups used by original NetworkManager. Only
+     * genuine lwIP link/IPv4 address changes currently have producers.
+     * An absent IPv6/routing/TC subsystem cannot generate messages:
+     * retaining its subscription changes no kernel state or fake events. */
+    switch(group) {
+    case 1: case 4: case 5: case 7: case 8: case 9: case 11: case 19:
+        s->groups|=UINT32_C(1)<<(group-1U);
+        return 0;
+    default:return -ENOENT;
+    }
 }
 
 static bool port_used(uint32_t pid,unsigned protocol) {

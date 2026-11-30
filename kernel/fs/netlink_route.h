@@ -32,6 +32,9 @@ int nas_netlink_route_get_sndbuf(unsigned slot,uint32_t *bytes);
  * Reservations account the entire fixed slot, not the encoded payload. */
 int nas_netlink_route_set_rcvbuf(unsigned slot,uint32_t requested);
 int nas_netlink_route_get_rcvbuf(unsigned slot,uint32_t *bytes);
+int nas_netlink_route_set_passcred(unsigned slot,bool enabled);
+int nas_netlink_route_get_passcred(unsigned slot,bool *enabled);
+int nas_netlink_route_add_membership(unsigned slot,uint32_t group);
 int64_t nas_netlink_route_sendto(unsigned slot,const uint8_t *bytes,
                                 unsigned length,const uint8_t *destination,
                                 unsigned destination_length);

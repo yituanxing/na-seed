@@ -28,6 +28,7 @@
 #include "netlink_core.h"
 #include "netlink_kobject.h"
 #include "netlink_generic.h"
+#include "netlink_route.h"
 #include "packet_socket.h"
 #define TASK (*nas_current_task)
 
@@ -1088,12 +1089,14 @@ static int netlink_passcred_get(unsigned slot,bool *enabled) {
     int proto=nas_netlink_core_protocol(slot);
     if(proto==15)return nas_netlink_kobject_get_passcred(slot,enabled);
     if(proto==16)return nas_netlink_generic_get_passcred(slot,enabled);
+    if(proto==0)return nas_netlink_route_get_passcred(slot,enabled);
     return -ENOPROTOOPT;
 }
 static int netlink_passcred_set(unsigned slot,bool enabled) {
     int proto=nas_netlink_core_protocol(slot);
     if(proto==15)return nas_netlink_kobject_set_passcred(slot,enabled);
     if(proto==16)return nas_netlink_generic_set_passcred(slot,enabled);
+    if(proto==0)return nas_netlink_route_set_passcred(slot,enabled);
     return -ENOPROTOOPT;
 }
 static uint64_t netlink_rx_import(struct nas_netlink_rx_snapshot *p,
@@ -1136,7 +1139,7 @@ static uint64_t netlink_rx_import(struct nas_netlink_rx_snapshot *p,
         /* Preflight genuine kernel Netlink ancillary credentials before
          * dequeuing the record. KOBJECT and GENERIC have real providers. */
         int proto=nas_netlink_core_protocol(p->slot);
-        if((proto==15 || proto==16) &&
+        if((proto==0 || proto==15 || proto==16) &&
            p->msg.control && p->msg.controllen>=32U) {
             bool subscribed=false;
             int credential_rc=netlink_passcred_get(p->slot,&subscribed);
@@ -1196,17 +1199,19 @@ static uint64_t netlink_rx_execute(const struct nas_netlink_rx_snapshot *p) {
          * by sockaddr_nl pid=0/group=1. Only those genuine records carry
          * ucred(pid=0,uid=0,gid=0); no userspace NETLINK_ROUTE record may
          * acquire kernel credentials by opting into a socket option. */
-        if(nas_netlink_core_protocol(p->slot)==16 &&
+        int rx_protocol=nas_netlink_core_protocol(p->slot);
+        if((rx_protocol==0 || rx_protocol==16) &&
            source_length>=NAS_NETLINK_SOCKADDR_SIZE) {
             /* Only the actual kernel nlctrl provider generates GENERIC
              * reply records: authenticated source port/group must be zero. */
             bool subscribed=false;
-            int rc=nas_netlink_generic_get_passcred(p->slot,&subscribed);
+            int rc=netlink_passcred_get(p->slot,&subscribed);
             if(rc)return (uint64_t)(int64_t)rc;
             uint32_t source_pid=UINT32_MAX,source_group=UINT32_MAX;
             memcpy(&source_pid,source+4,4);
             memcpy(&source_group,source+8,4);
-            if(subscribed && source_pid==0 && source_group==0) {
+            if(subscribed && source_pid==0 &&
+               (rx_protocol==0 || source_group==0)) {
                 if(p->msg.control && p->msg.controllen>=32U) {
                     uint8_t cmsg[32]={0};
                     const uint64_t cmsg_len=28ULL;
@@ -1401,9 +1406,12 @@ static uint64_t sys_netlink_setsockopt(uint64_t fd,uint64_t level,
     if(requested<0)return (uint64_t)-EINVAL;
     unsigned slot=TASK.fds->entries[fd].slot;
     if(membership) {
-        if(nas_netlink_core_protocol(slot)!=16)return (uint64_t)-ENOPROTOOPT;
-        return (uint64_t)(int64_t)nas_netlink_generic_add_membership(
+        int proto=nas_netlink_core_protocol(slot);
+        if(proto==16)return (uint64_t)(int64_t)nas_netlink_generic_add_membership(
             slot,(uint32_t)requested);
+        if(proto==0)return (uint64_t)(int64_t)nas_netlink_route_add_membership(
+            slot,(uint32_t)requested);
+        return (uint64_t)-ENOPROTOOPT;
     }
     int rc=option==7 ? nas_netlink_core_set_sndbuf(slot,(uint32_t)requested) :
            option==8 ? nas_netlink_core_set_rcvbuf(slot,(uint32_t)requested) :
