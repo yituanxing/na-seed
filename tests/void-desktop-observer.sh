@@ -20,6 +20,22 @@ while [ "$n" -lt 160 ]; do
         stable=0
     fi
     if [ "$stable" -ge 3 ]; then
+        # Process existence is NOT proof that X11 clients created any actual
+        # mapped windows. Inspect the original Xorg root and the real Xfce
+        # session's diagnostic output before handing the visual gate to CI.
+        echo VOID_REAL_X11_WINDOWS_BEGIN
+        if command -v xwininfo >/dev/null 2>&1; then
+            su -s /bin/sh anon -c 'DISPLAY=:0 XAUTHORITY=/home/anon/.Xauthority timeout 5 xwininfo -root -tree' 2>&1 || :
+        elif command -v xprop >/dev/null 2>&1; then
+            su -s /bin/sh anon -c 'DISPLAY=:0 XAUTHORITY=/home/anon/.Xauthority timeout 5 xprop -root' 2>&1 || :
+        else
+            echo VOID_REAL_X11_INSPECTOR_ABSENT
+        fi
+        echo VOID_REAL_X11_WINDOWS_END
+        if [ -e /home/anon/.xsession-errors ]; then
+            echo VOID_XFCE_POST_STARTUP_ERRORS
+            tail -80 /home/anon/.xsession-errors 2>&1
+        fi
         echo VOID_DESKTOP_OBSERVER_PASS_REAL_XFCE_PROCESSES
         ps -ef
         sv status lightdm
