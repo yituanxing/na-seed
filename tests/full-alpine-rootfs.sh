@@ -61,6 +61,7 @@ sudo install -m 0755 tests/full-alpine-dac-probe.py "$root/root/naseed-dac-probe
 sudo install -m 0755 tests/full-alpine-unix-probe.py "$root/root/naseed-unix-probe.py"
 sudo install -m 0755 tests/full-alpine-pidfd-probe.py "$root/root/naseed-pidfd-probe.py"
 sudo install -m 0755 tests/full-alpine-drm-cap-probe.py "$root/root/naseed-drm-cap-probe.py"
+sudo install -m 0755 tests/full-alpine-auxv-probe.py "$root/root/naseed-auxv-probe.py"
 sudo install -m 0755 tests/full-alpine-devtmpfs-probe.py "$root/root/naseed-devtmpfs-probe.py"
 sudo install -m 0755 tests/full-alpine-kobject-probe.py "$root/root/naseed-kobject-probe.py"
 printf 'naseed-alpine\n' | sudo tee "$root/etc/hostname" >/dev/null
