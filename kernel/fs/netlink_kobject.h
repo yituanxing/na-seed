@@ -32,4 +32,8 @@ int64_t nas_netlink_kobject_recvmsg(unsigned slot,uint8_t *destination,
  * this publisher: the live input core identity is checked by the owner. */
 int nas_netlink_kobject_emit_input(unsigned index,bool event_node,
                                   const char *action);
+/* Re-announce a verified, live DRM sysfs device through trusted kernel
+ * multicast group 1; the sysfs provider supplies its real bus DEVPATH. */
+int nas_netlink_kobject_emit_drm(const char *devpath,bool render,
+                                const char *action);
 #endif
