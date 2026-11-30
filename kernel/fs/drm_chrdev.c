@@ -39,10 +39,8 @@ extern int nas_tgos_drm_check_original_abi(void);
 #define NAS_DRM_IOCTL_VIRTGPU_EXECBUFFER UINT32_C(0xc0406442)
 #define NAS_DRM_IOCTL_VIRTGPU_WAIT UINT32_C(0xc0086448)
 #define NAS_TGOS_MAX_RENDER_COMMAND (1024U*1024U)
-/* Bound real Mesa EXECBUFFER handles to the same TGOS per-File table. */
-/* Must match upstream GPU BO_PER_FILE (192): the u32 resource ID keeps
- * its per-File BO number in eight bits. GEM dumb handles start at 193. */
-#define NAS_TGOS_MAX_RENDER_BOS 192U
+/* The genuine TGOS per-File BO count is shared with GEM (drm_gem.h).
+ * BO handles 1..512 map to distinct 16-bit low host-resource IDs. */
 #define NAS_DRM_IOCTL_VIRTGPU_RESOURCE_CREATE UINT32_C(0xc0386444)
 #define NAS_DRM_IOCTL_VIRTGPU_RESOURCE_INFO UINT32_C(0xc0106445)
 #define NAS_DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST UINT32_C(0xc02c6446)
