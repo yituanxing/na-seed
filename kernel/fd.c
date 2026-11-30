@@ -254,7 +254,7 @@ unsigned nas_fd_close(struct nas_task *task, unsigned fd) {
         nas_print(" files_refs=");nas_dec(task->files ? task->files->refs : 0);
         nas_print(" open_refs=");nas_dec(
             slot<NAS_OPEN_FILE_LIMIT ? nas_open_files[slot].refcount : 0);
-        nas_print("\\n");
+        nas_print("\n");
         nas_fail("close of dangling open description");
     }
     nas_open_files[slot].refcount--;
