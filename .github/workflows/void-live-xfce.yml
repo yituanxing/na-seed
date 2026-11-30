@@ -3,13 +3,10 @@ on:
   pull_request:
     branches:
       - experiment/alpine-xfce-service-order-20261130
-    paths:
-      - .github/workflows/void-live-xfce.yml
-      - tests/void-live-xfce.sh
-      - tests/void-live-xfce-boot.py
   workflow_dispatch:
 permissions:
   contents: read
+  pull-requests: write
 concurrency:
   group: original-void-xfce-${{ github.ref }}
   cancel-in-progress: true
@@ -42,7 +39,12 @@ jobs:
           python3 -m py_compile tests/void-live-xfce-boot.py
           git diff --check
       - name: Boot publisher-built Void musl Xfce with real NaSeed and VirGL
-        run: bash tests/void-live-xfce.sh x86_64
+        id: real-void-boot
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p build/void-xfce/x86_64
+          bash tests/void-live-xfce.sh x86_64 2>&1 | tee build/void-xfce/x86_64/ci.log
       - name: Verify official ISO checksum before saving immutable cache
         id: verified-iso
         if: always()
@@ -72,6 +74,29 @@ jobs:
           name: actual-void-xfce-x86
           path: |
             build/void-xfce/x86_64/void-serial.log
+            build/void-xfce/x86_64/ci.log
             build/void-xfce/x86_64/*.xwd
             build/void-xfce/x86_64/sha256sum.txt
           if-no-files-found: ignore
+      - name: Report actual Void QEMU outcome to the existing PR
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        env:
+          VOID_BOOT_OUTCOME: ${{ steps.real-void-boot.outcome }}
+        with:
+          script: |
+            const fs = require('fs');
+            const path = 'build/void-xfce/x86_64/ci.log';
+            const raw = fs.existsSync(path) ? fs.readFileSync(path, 'utf8') : 'No boot log was generated (check workflow setup steps).';
+            const signals = raw.split(/\r?\n/).filter(x => /VOID_|FAIL:|Error:|error:|Traceback|unsupported|fatal:|not found|permission denied|No such file|command not found|e2fsck/i.test(x)).slice(-45).map(x => x.slice(0, 230));
+            const outcome = process.env.VOID_BOOT_OUTCOME || 'not-started';
+            const run = process.env.GITHUB_SERVER_URL + '/' + process.env.GITHUB_REPOSITORY + '/actions/runs/' + process.env.GITHUB_RUN_ID;
+            const marker = '<!-- naseed-void-xfce-real-ci -->';
+            const lines = signals.length ? signals.join('\n') : raw.slice(-2300);
+            const body = marker + '\n**Void original Xfce exact-run:** `' + outcome + '` on `' + context.sha.slice(0,12) + '`\n\n' +
+              '**Actions:** ' + run + '\n\n**Selected real boot evidence:**\n```text\n' + lines + '\n```';
+            const issue_number = context.issue.number;
+            const {data: comments} = await github.rest.issues.listComments({owner: context.repo.owner, repo: context.repo.repo, issue_number, per_page: 100});
+            const old = comments.find(c => c.body && c.body.includes(marker) && c.user && c.user.type === 'Bot');
+            if (old) await github.rest.issues.updateComment({owner: context.repo.owner, repo: context.repo.repo, comment_id: old.id, body});
+            else await github.rest.issues.createComment({owner: context.repo.owner, repo: context.repo.repo, issue_number, body});
