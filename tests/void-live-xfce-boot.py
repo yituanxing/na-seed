@@ -7,6 +7,21 @@ import subprocess
 import sys
 import time
 
+# Preserve every byte of the real guest console in the artifact while
+# forwarding it to the live Actions log. Prior feedback came only after
+# QEMU exited, hiding a failed Xorg for several minutes.
+class LiveSerial:
+    def __init__(self, archive):
+        self.archive = archive
+    def write(self, data):
+        self.archive.write(data)
+        sys.stdout.write(data)
+        sys.stdout.flush()
+        return len(data)
+    def flush(self):
+        self.archive.flush()
+        sys.stdout.flush()
+
 work = Path(sys.argv[1]).resolve()
 def screenshot(stage):
     path = work / (stage + ".xwd")
@@ -20,8 +35,14 @@ before = screenshot("before")
 firmware = next(Path(p) for p in
                 ["/usr/share/OVMF/OVMF_CODE_4M.fd",
                  "/usr/share/OVMF/OVMF_CODE.fd"] if Path(p).is_file())
+# GitHub x86 Linux runners may expose nested hardware virtualization.
+# Use KVM when usable; QEMU itself falls back to TCG if its KVM init
+# fails. An unavailable /dev/kvm must not make correctness CI fail.
+accel = "kvm:tcg" if Path("/dev/kvm").exists() and os.access(
+    "/dev/kvm", os.R_OK | os.W_OK) else "tcg"
+print(f"VOID_QEMU_ACCEL_POLICY={accel}", flush=True)
 args = [
-    "-m", "3072M", "-smp", "1", "-M", "q35", "-cpu", "qemu64",
+    "-m", "3072M", "-smp", "1", "-M", f"q35,accel={accel}", "-cpu", "qemu64",
     "-display", "sdl,gl=on", "-monitor", "none",
     "-serial", "stdio", "-no-reboot", "-no-shutdown", "-nic", "none",
     "-vga", "none",
@@ -42,10 +63,12 @@ def sample_changed(after):
     return colors, changed
 
 errors = []
+qemu_started = time.monotonic()
+print("VOID_QEMU_START", flush=True)
 with (work / "void-serial.log").open("w") as log:
     guest = pexpect.spawn("qemu-system-x86_64", args, encoding="utf-8",
                           codec_errors="replace", timeout=120)
-    guest.logfile_read = log
+    guest.logfile_read = LiveSerial(log)
     try:
         # Real Xfce is the first acceptance goal. Do not block its
         # observation on a *different* tty/login/PAM bug. The guest-side
@@ -77,6 +100,7 @@ with (work / "void-serial.log").open("w") as log:
     except Exception as exc:
         errors.append(str(exc))
         print(f"VOID_ORIGINAL_XFCE_FAIL: {exc}", flush=True)
+        print(f"VOID_QEMU_TIME_TO_ERROR_SECONDS={time.monotonic()-qemu_started:.1f}", flush=True)
     finally:
         # The disk under test is disposable and is never cached.
         # An unrelated broken tty cannot block job teardown for two minutes.
@@ -85,4 +109,5 @@ with (work / "void-serial.log").open("w") as log:
         guest.close()
 if errors:
     raise SystemExit("VOID_ORIGINAL_XFCE_FINAL_FAIL: " + "; ".join(errors))
+print(f"VOID_QEMU_TOTAL_SECONDS={time.monotonic()-qemu_started:.1f}", flush=True)
 print("VOID_ORIGINAL_XFCE_FULL_DESKTOP_PASS", flush=True)
