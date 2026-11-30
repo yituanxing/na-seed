@@ -82,12 +82,20 @@ with (work / "void-serial.log").open("w") as log:
         outcome = guest.expect([
             "VOID_DESKTOP_OBSERVER_PASS_REAL_XFCE_PROCESSES",
             "VOID_DESKTOP_OBSERVER_FAIL_REAL_XFCE_PROCESSES",
+            # A real kernel assertion stops all guest forward progress.
+            # Fail the QEMU run immediately instead of waiting 600 seconds
+            # to mislabel a known dangling-File panic as desktop timeout.
+            r"\\[FAIL\\] M1 close of dangling open description",
+            r"\\[FAIL\\] M1 ",
             "Cannot continue due to errors above",
             pexpect.EOF, pexpect.TIMEOUT
         ], timeout=600)
         if outcome != 0:
-            labels = ("desktop process failure", "runit emergency shell",
-                      "QEMU serial EOF", "guest desktop timeout")
+            labels = ("desktop process failure",
+                      "kernel dangling OpenFile panic",
+                      "kernel M1 fatal assertion",
+                      "runit emergency shell", "QEMU serial EOF",
+                      "guest desktop timeout")
             raise RuntimeError(labels[outcome-1])
         print("VOID_ORIGINAL_XFCE_PROCESS_GATE_PASS", flush=True)
 
