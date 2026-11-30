@@ -560,24 +560,69 @@ static uint64_t rm_fb(unsigned slot,uint64_t arg) {
 static uint64_t set_crtc(unsigned slot,uint64_t arg) {
     struct kms_crtc c;int rc=copyin(&c,arg,sizeof(c));
     if(rc)return (uint64_t)(int64_t)rc;
-    if(c.crtc_id!=KMS_CRTC)return (uint64_t)-ENOENT;
-    if(master_slot!=slot)return (uint64_t)-EACCES;
-    if(flip.pending)return (uint64_t)-EBUSY;
+    /* Real Xorg may initialize the KMS device and reach xfce4-session
+     * without any pixels reaching the physical VirtIO scanout. Observe
+     * exactly where its real SETCRTC path stops; never forge success. */
+    static unsigned trace_count;
+    bool trace=trace_count++<24U;
+    if(trace) {
+        nas_print("[KMS SETCRTC] slot=");nas_dec(slot);
+        nas_print(" master=");nas_dec(master_slot);
+        nas_print(" fb=");nas_dec(c.fb_id);
+        nas_print(" conn=");nas_dec(c.count_connectors);
+        nas_print(" valid=");nas_dec(c.mode_valid);
+        nas_print(" size=");nas_dec(c.mode.hdisplay);
+        nas_print("x");nas_dec(c.mode.vdisplay);
+        nas_print("\n");
+    }
+    if(c.crtc_id!=KMS_CRTC) {
+        if(trace)nas_print("[KMS SETCRTC REJECT] invalid CRTC\n");
+        return (uint64_t)-ENOENT;
+    }
+    if(master_slot!=slot) {
+        if(trace)nas_print("[KMS SETCRTC REJECT] not master\n");
+        return (uint64_t)-EACCES;
+    }
+    if(flip.pending) {
+        if(trace)nas_print("[KMS SETCRTC REJECT] pending flip\n");
+        return (uint64_t)-EBUSY;
+    }
     if(!c.fb_id) {
         if(c.count_connectors || c.mode_valid)return (uint64_t)-EINVAL;
-        current_fb=0;crtc_enabled=false;return 0;
+        current_fb=0;crtc_enabled=false;
+        if(trace)nas_print("[KMS SETCRTC] disabled\n");
+        return 0;
     }
     if(c.x || c.y || c.count_connectors!=1U ||
-       !c.connectors || !c.mode_valid || !valid_mode(&c.mode))
+       !c.connectors || !c.mode_valid || !valid_mode(&c.mode)) {
+        if(trace)nas_print("[KMS SETCRTC REJECT] invalid mode/connector\n");
         return (uint64_t)-EINVAL;
+    }
     uint32_t connector=0;rc=copyin(&connector,c.connectors,sizeof(connector));
     if(rc)return (uint64_t)(int64_t)rc;
-    if(connector!=KMS_CONNECTOR)return (uint64_t)-EINVAL;
+    if(connector!=KMS_CONNECTOR) {
+        if(trace)nas_print("[KMS SETCRTC REJECT] wrong connector ID\n");
+        return (uint64_t)-EINVAL;
+    }
     struct kms_framebuffer *fb=find_fb(c.fb_id);
-    if(!fb || fb->owner_slot!=slot)return (uint64_t)-ENOENT;
+    if(!fb || fb->owner_slot!=slot) {
+        if(trace)nas_print("[KMS SETCRTC REJECT] missing/foreign framebuffer\n");
+        return (uint64_t)-ENOENT;
+    }
     rc=scanout_copy(fb);
-    if(rc)return (uint64_t)(int64_t)rc;
+    if(rc) {
+        if(trace) {
+            nas_print("[KMS SETCRTC REJECT] scanout rc=");
+            nas_dec((uint64_t)(unsigned)(-rc));
+            nas_print(" (negative)\n");
+        }
+        return (uint64_t)(int64_t)rc;
+    }
     current_fb=fb->id;crtc_enabled=true;
+    if(trace) {
+        nas_print("[KMS SETCRTC PASS] current_fb=");nas_dec(current_fb);
+        nas_print("\n");
+    }
     return 0;
 }
 static uint64_t dirty_fb(unsigned slot,uint64_t arg) {
