@@ -163,6 +163,36 @@ static int walk_path_at(const struct nas_vfs_path *start,
                 (void)nas_vfs_path_put(&next);
                 rc=-ELOOP;goto done;
             }
+            if(node.filesystem && node.filesystem->follow_magic) {
+                struct nas_vfs_path magic={0};
+                int followed=node.filesystem->follow_magic(&node,&magic);
+                if(followed!=-EOPNOTSUPP) {
+                    int dropped=nas_vfs_path_put(&next);
+                    if(dropped) {
+                        if(magic.dentry)(void)nas_vfs_path_put(&magic);
+                        rc=dropped;goto done;
+                    }
+                    if(followed) {rc=followed;goto done;}
+                    if(!magic.dentry || (root_clamp && root_clamp->dentry &&
+                       !nas_vfs_path_beneath(&magic,root_clamp))) {
+                        if(magic.dentry)(void)nas_vfs_path_put(&magic);
+                        rc=-EXDEV;goto done;
+                    }
+                    /* An already open FD pins the original dentry, so a
+                     * procfd magic link follows the actual inode even if
+                     * it has been renamed; never re-open its readlink text.
+                     * Keep remaining '/child' path components intact. */
+                    if(current.dentry) {
+                        dropped=nas_vfs_path_put(&current);
+                        if(dropped) {
+                            (void)nas_vfs_path_put(&magic);
+                            rc=dropped;goto done;
+                        }
+                    }
+                    current=magic;
+                    continue;
+                }
+            }
             char target[256];
             int n=nas_vfs_readlink(&node,target);
             (void)nas_vfs_path_put(&next);
