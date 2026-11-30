@@ -463,6 +463,39 @@ static uint64_t render_execbuffer(unsigned slot,uint64_t arg) {
         if(!nas_heap_free(command))__builtin_trap();
         return (uint64_t)-EFAULT;
     }
+    /* Parse only the upstream VirGL command HEADER (opcode:8, object:8,
+     * payload dwords:16) to distinguish missing actual Xorg drawing from
+     * failed GPU presentation. The original command bytes are untouched and
+     * are still submitted verbatim to the original TGOSKits GPU owner.
+     * Never decode/render/modify the actual commands in NaSeed. */
+    static unsigned command_stream_audits;
+    if(command_stream_audits++<32U) {
+        unsigned count=0,clear=0,draw=0,fb_state=0,blit=0,copy=0,bad=0;
+        for(uint32_t pos=0;pos<req.size;) {
+            uint32_t header=0;
+            memcpy(&header,command+pos,sizeof(header));
+            const uint32_t words=(header>>16)+1U;
+            if(words>(req.size-pos)/4U) {bad=1;break;}
+            const unsigned op=header&255U;
+            ++count;
+            if(op==7U)++clear;          /* VIRGL_CCMD_CLEAR */
+            if(op==8U)++draw;           /* VIRGL_CCMD_DRAW_VBO */
+            if(op==5U)++fb_state;       /* VIRGL_CCMD_SET_FRAMEBUFFER_STATE */
+            if(op==16U)++blit;          /* VIRGL_CCMD_BLIT */
+            if(op==17U)++copy;          /* VIRGL_CCMD_RESOURCE_COPY_REGION */
+            pos+=words*4U;
+        }
+        nas_print("[TGOS VIRGL COMMAND REALITY] slot=");nas_dec(slot);
+        nas_print(" bytes=");nas_dec(req.size);
+        nas_print(" cmds=");nas_dec(count);
+        nas_print(" clear=");nas_dec(clear);
+        nas_print(" draw=");nas_dec(draw);
+        nas_print(" fb_bind=");nas_dec(fb_state);
+        nas_print(" blit=");nas_dec(blit);
+        nas_print(" copy=");nas_dec(copy);
+        nas_print(" malformed_header=");nas_dec(bad);
+        nas_print("\n");
+    }
     int rc=nas_tgos_original_gpu_render_exec((uint32_t)slot,
                 command,req.size,bo_handles,req.num_bo_handles);
     if(rc)render_ioctl_reject(NAS_DRM_IOCTL_VIRTGPU_EXECBUFFER,rc);
