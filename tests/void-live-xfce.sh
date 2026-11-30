@@ -156,6 +156,18 @@ fi
 # This disposable-image diagnostic does not alter chronyd, NetworkManager,
 # their run scripts, args, libraries or startup state.
 if [ "${VOID_DIAGNOSTIC_ISOLATE_SERVICE_STORM:-0}" != "1" ]; then
+    # Void upstream's NetworkManager run script discards stdout/stderr:
+    #   exec NetworkManager -n >/dev/null 2>&1
+    # For this disposable diagnostic disk ONLY, mirror that same unmodified
+    # command's output to console. No command-line flag, ordering, executable,
+    # runtime file or daemon service status is changed.
+    nmrun="$root/etc/sv/NetworkManager/run"
+    if sudo grep -Fq 'exec NetworkManager -n >/dev/null 2>&1' "$nmrun"; then
+        sudo sed -i 's|exec NetworkManager -n >/dev/null 2>\&1|exec NetworkManager -n >/dev/console 2>\&1|' "$nmrun"
+        echo "VOID_DIAGNOSTIC_NM_STDERR_SERIAL_MIRROR=1"
+    else
+        echo "VOID_DIAGNOSTIC_NM_RUN_REDIRECT_UNKNOWN"
+    fi
     for svc in chronyd NetworkManager; do
         logrun="$root/etc/sv/$svc/log/run"
         if sudo test -f "$logrun" &&
