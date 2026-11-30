@@ -25,6 +25,8 @@ void nas_tty_session_leader_exit(uint64_t sid);
 int nas_tty_chrdev_init(void);
 bool nas_tty_controlling(void);
 bool nas_tty_enabled(void);
+/* Genuine Linux session-leader open(2) controlling-TTY acquisition. */
+void nas_tty_open_session(uint64_t rdev,uint64_t flags);
 /* TTY access policy for explicit /dev/tty open-file descriptions only;
  * preserve the diagnostic raw boot serial contract. */
 bool nas_tty_background_fd(uint64_t fd);
