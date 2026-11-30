@@ -86,7 +86,21 @@ while [ "$n" -lt 160 ]; do
             for name in xfwm4 xfdesktop xfce4-panel; do
                 for taskpid in $(pidof "$name" 2>/dev/null); do
                     echo "VOID_PROCESS_SNAPSHOT_BEFORE_TASK name=$name pid=$taskpid"
-                    /usr/local/bin/naseed-stall-snapshot "$taskpid" 2>&1
+                    # A pthread's process leader may wait on a legitimate
+                    # private futex. Observe every live TID in the same group
+                    # before attributing the uncompleted Xfwm4 startup to an
+                    # incorrect kernel wake. Original processes are unchanged.
+                    if [ -d "/proc/$taskpid/task" ]; then
+                        for tid_path in "/proc/$taskpid/task/"*; do
+                            [ -d "$tid_path" ] || continue
+                            tid=${tid_path##*/}
+                            echo "VOID_PROCESS_SNAPSHOT_THREAD name=$name tgid=$taskpid tid=$tid"
+                            grep -E '^(Name|State|Tgid|Pid|PPid|Threads):' "$tid_path/status" 2>&1 || :
+                            /usr/local/bin/naseed-stall-snapshot "$tid" 2>&1
+                        done
+                    else
+                        /usr/local/bin/naseed-stall-snapshot "$taskpid" 2>&1
+                    fi
                     if [ -r "/proc/$taskpid/maps" ]; then
                         grep -E '/(xfwm4|libX11|libxcb|libgdk|libglib|libc\.so)' "/proc/$taskpid/maps" | head -16 || :
                     fi
@@ -126,7 +140,21 @@ while [ "$n" -lt 160 ]; do
             for name in xfwm4 xfdesktop xfce4-panel; do
                 for taskpid in $(pidof "$name" 2>/dev/null); do
                     echo "VOID_PROCESS_SNAPSHOT_AFTER_TASK name=$name pid=$taskpid"
-                    /usr/local/bin/naseed-stall-snapshot "$taskpid" 2>&1
+                    # A pthread's process leader may wait on a legitimate
+                    # private futex. Observe every live TID in the same group
+                    # before attributing the uncompleted Xfwm4 startup to an
+                    # incorrect kernel wake. Original processes are unchanged.
+                    if [ -d "/proc/$taskpid/task" ]; then
+                        for tid_path in "/proc/$taskpid/task/"*; do
+                            [ -d "$tid_path" ] || continue
+                            tid=${tid_path##*/}
+                            echo "VOID_PROCESS_SNAPSHOT_THREAD name=$name tgid=$taskpid tid=$tid"
+                            grep -E '^(Name|State|Tgid|Pid|PPid|Threads):' "$tid_path/status" 2>&1 || :
+                            /usr/local/bin/naseed-stall-snapshot "$tid" 2>&1
+                        done
+                    else
+                        /usr/local/bin/naseed-stall-snapshot "$taskpid" 2>&1
+                    fi
                     if [ -r "/proc/$taskpid/maps" ]; then
                         grep -E '/(xfwm4|libX11|libxcb|libgdk|libglib|libc\.so)' "/proc/$taskpid/maps" | head -16 || :
                     fi
