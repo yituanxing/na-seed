@@ -23,7 +23,11 @@ jobs:
       - name: Install original QEMU VirGL and ISO/rootfs extraction dependencies
         run: |
           sudo apt-get update -o Acquire::Retries=3
+          # Hosted runner mirrors intermittently drop Ubuntu .deb requests.
+          # Retry transport failures before declaring this guest test broken.
           sudo apt-get install -y --no-install-recommends \
+            -o Acquire::Retries=5 -o Acquire::http::Timeout=20 \
+            -o Acquire::https::Timeout=20 \
             git clang lld make binutils curl python3 python3-pexpect cpio \
             xorriso squashfs-tools busybox-static qemu-system-x86 qemu-system-gui \
             ipxe-qemu ovmf dosfstools mtools e2fsprogs fdisk \
@@ -157,6 +161,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -p build/void-xfce/x86_64
           cd build/void-xfce/x86_64
           iso=void-live-x86_64-musl-20250202-xfce.iso
           expected=eaf73fabc4256af9f048dd440ae3b707776aebf601d282d2d66a26c50f2bc802
