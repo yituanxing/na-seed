@@ -88,13 +88,19 @@ while [ "$n" -lt 160 ]; do
         echo VOID_X11_TREE_BEFORE_THUNAR_END
         echo VOID_REAL_THUNAR_WINDOW_REQUEST_BEGIN
         if [ -x /usr/bin/Thunar ]; then
+            # Do not put a GUI app in foreground under timeout: when the
+            # Thunar window owns its GTK loop, timeout(1) kills the *actual*
+            # window before the host can observe any pixels. Keep the vendor
+            # user application alive and independently query X11 thereafter.
             su -s /bin/sh anon -c '
                 export DISPLAY=:0
                 export XAUTHORITY=/home/anon/.Xauthority
-                timeout 15 /usr/bin/Thunar --new-window /home/anon
+                /usr/bin/Thunar --new-window /home/anon </dev/null \
+                    >/tmp/naseed-thunar-window.log 2>&1 &
+                echo "VOID_REAL_THUNAR_LAUNCHED_PID=$!"
             ' 2>&1
             rc=$?
-            echo "VOID_REAL_THUNAR_WINDOW_REQUEST_RC=$rc"
+            echo "VOID_REAL_THUNAR_LAUNCH_RC=$rc"
         else
             echo VOID_REAL_THUNAR_WINDOW_MISSING
         fi
@@ -107,6 +113,10 @@ while [ "$n" -lt 160 ]; do
             su -s /bin/sh anon -c 'DISPLAY=:0 XAUTHORITY=/home/anon/.Xauthority timeout 12 /usr/local/bin/naseed-x11-window-probe' 2>&1 || echo VOID_X11_TREE_AFTER_THUNAR_ERROR
         fi
         echo VOID_X11_TREE_AFTER_THUNAR_END
+        echo VOID_REAL_THUNAR_LAUNCH_LOG
+        if [ -e /tmp/naseed-thunar-window.log ]; then
+            tail -40 /tmp/naseed-thunar-window.log
+        fi
         echo VOID_REAL_THUNAR_POST_REQUEST_PROCESSES
         ps -ef | grep -E 'Xorg|xfdesktop|xfwm4|Thunar|xfce4-panel' 2>&1 || :
         echo VOID_DESKTOP_OBSERVER_PASS_REAL_XFCE_PROCESSES
