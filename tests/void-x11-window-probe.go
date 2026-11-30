@@ -90,27 +90,52 @@ func run()error {
   for i:=range ids {ids[i]=binary.LittleEndian.Uint32(b[i*4:])}
   return ids,nil
  }
- attributes:=func(window uint32)(byte,error){
+ attributes:=func(window uint32)(byte,uint32,error){
   q:=make([]byte,8);q[0]=3
   binary.LittleEndian.PutUint16(q[2:],2)
   binary.LittleEndian.PutUint32(q[4:],window)
-  if err:=send(conn,q);err!=nil{return 0,err}
+  if err:=send(conn,q);err!=nil{return 0,0,err}
   h:=make([]byte,32)
-  if _,err:=io.ReadFull(conn,h);err!=nil{return 0,err}
-  if h[0]!=1{return 0,fmt.Errorf("GetWindowAttributes status=%d code=%d",h[0],h[1])}
+  if _,err:=io.ReadFull(conn,h);err!=nil{return 0,0,err}
+  if h[0]!=1{return 0,0,fmt.Errorf("GetWindowAttributes status=%d code=%d",h[0],h[1])}
   extra:=int(binary.LittleEndian.Uint32(h[4:8]))*4
-  if extra>128{return 0,errors.New("GetWindowAttributes reply too long")}
-  if _,err:=io.CopyN(io.Discard,conn,int64(extra));err!=nil{return 0,err}
-  return h[26],nil // X11 map_state: 0 Unmapped, 1 Unviewable, 2 Viewable.
+  if extra>128{return 0,0,errors.New("GetWindowAttributes reply too long")}
+  more:=make([]byte,extra)
+  if _,err:=io.ReadFull(conn,more);err!=nil{return 0,0,err}
+  var allMasks uint32
+  if len(more)>=4 {allMasks=binary.LittleEndian.Uint32(more[:4])}
+  return h[26],allMasks,nil // map_state 0 unmapped,1 unviewable,2 viewable
  }
+ geometry:=func(window uint32)(uint16,uint16,error){
+  q:=make([]byte,8);q[0]=14
+  binary.LittleEndian.PutUint16(q[2:],2)
+  binary.LittleEndian.PutUint32(q[4:],window)
+  if err:=send(conn,q);err!=nil{return 0,0,err}
+  h:=make([]byte,32)
+  if _,err:=io.ReadFull(conn,h);err!=nil{return 0,0,err}
+  if h[0]!=1{return 0,0,fmt.Errorf("GetGeometry status=%d code=%d",h[0],h[1])}
+  return binary.LittleEndian.Uint16(h[16:18]),
+         binary.LittleEndian.Uint16(h[18:20]),nil
+ }
+ rootState,rootMask,err:=attributes(root)
+ if err!=nil{return fmt.Errorf("root attributes: %w",err)}
+ fmt.Printf("VOID_X11_ROOT_EVENT_MASK map_state=%d all_events=0x%x substructure_redirect=%d\n",
+  rootState,rootMask,(rootMask>>20)&1)
  children,err:=query(root);if err!=nil{return err}
  mapped,viewable:=0,0
  checked:=len(children);if checked>160{checked=160}
  for i:=0;i<checked;i++{
-  state,e:=attributes(children[i])
+  state,_,e:=attributes(children[i])
   if e!=nil{fmt.Printf("VOID_X11_CHILD_QUERY_ERROR id=0x%x err=%v\n",children[i],e);continue}
   if state!=0{mapped++};if state==2{viewable++}
-  if i<48{fmt.Printf("VOID_X11_CHILD index=%d id=0x%x map_state=%d\n",i,children[i],state)}
+  if i<48{
+   w,h,geoErr:=geometry(children[i])
+   if geoErr!=nil {
+    fmt.Printf("VOID_X11_CHILD index=%d id=0x%x map_state=%d geometry_error=%v\n",i,children[i],state,geoErr)
+   } else {
+    fmt.Printf("VOID_X11_CHILD index=%d id=0x%x map_state=%d size=%dx%d\n",i,children[i],state,w,h)
+   }
+  }
  }
  fmt.Printf("VOID_X11_QUERY_TREE_PASS root=0x%x children=%d mapped=%d viewable=%d checked=%d\n",
   root,len(children),mapped,viewable,checked)
