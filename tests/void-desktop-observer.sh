@@ -35,6 +35,25 @@ while [ "$n" -lt 160 ]; do
         ls -ld /home /home/anon /home/anon/.config /home/anon/.cache 2>&1
         ls -la /home/anon 2>&1
         id anon 2>&1
+        # This is a read-only diagnostic except for one disposable dot-dir.
+        # Xdg-user-dirs reports "Can't create dir" without errno, so check
+        # real nonroot mkdir and disk capacity before attributing it to Xfce.
+        if [ "$n" = 48 ] || [ "$n" = 80 ]; then
+            echo VOID_HOME_FILESYSTEM_DIAGNOSTICS
+            df -h / /home/anon 2>&1
+            df -i / /home/anon 2>&1
+            echo VOID_HOME_MKDIR_AS_ANON_BEGIN
+            su -s /bin/sh anon -c '
+                mkdir /home/anon/.naseed-mkdir-probe 2>&1
+                result=$?
+                echo "VOID_HOME_MKDIR_AS_ANON_RESULT=$result"
+                if [ "$result" = 0 ]; then
+                    ls -ld /home/anon/.naseed-mkdir-probe
+                    rmdir /home/anon/.naseed-mkdir-probe
+                fi
+            ' 2>&1
+            echo VOID_HOME_MKDIR_AS_ANON_END
+        fi
         echo VOID_GPU_UDEV_STATE
         ls -ld /dev/dri /sys/class/drm 2>&1
         ls -l /dev/dri/card0 /dev/dri/renderD128 /run/udev/data/c226:0 /run/udev/data/c226:128 2>&1
