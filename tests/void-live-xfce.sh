@@ -36,9 +36,11 @@ unsquashfs -ll "$work/squashfs.img" | head -80
 echo "VOID_VENDOR_SQUASHFS_LIST_END"
 rm -rf "$work/extracted-squashfs"
 unsquashfs -processors 2 -d "$work/extracted-squashfs" "$work/squashfs.img"
-rootfs_source=$(find "$work/extracted-squashfs" -type f -name rootfs.img -print -quit)
+# The pinned 20250202 official image calls it LiveOS/ext3fs.img.
+# Keep rootfs.img as a future publisher-compatible fallback.
+rootfs_source=$(find "$work/extracted-squashfs" -type f \( -name ext3fs.img -o -name rootfs.img \) -print -quit)
 if test -z "$rootfs_source"; then
-    echo "FAIL: official Void SquashFS contains no rootfs.img" >&2
+    echo "FAIL: official Void SquashFS contains no ext3fs.img or rootfs.img" >&2
     find "$work/extracted-squashfs" -maxdepth 5 -type f -print | head -80 >&2
     exit 1
 fi
