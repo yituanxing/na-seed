@@ -15,6 +15,8 @@
 #include "../uts.h"
 #include "../ipc/sysv.h"
 #include "../drivers/core/irq.h"
+#include "../drivers/core/chrdev.h"
+#include "../block/device.h"
 #ifdef NAS_ENABLE_LWIP
 #include "../../ports/lwip/network_boot.h"
 #include "../drivers/port/net.h"
@@ -73,6 +75,9 @@ bool nas_proc_lookup(const char *path,struct nas_proc_node *out) {
     if(!strcmp(path,"/proc/vmstat")) {out->kind=NAS_PROC_VMSTAT;return true;}
     if(!strcmp(path,"/proc/mounts")) {out->kind=NAS_PROC_MOUNTS;return true;}
     if(!strcmp(path,"/proc/filesystems")) {out->kind=NAS_PROC_FILESYSTEMS;return true;}
+    if(!strcmp(path,"/proc/cmdline")) {out->kind=NAS_PROC_CMDLINE;return true;}
+    if(!strcmp(path,"/proc/devices")) {out->kind=NAS_PROC_DEVICES;return true;}
+    if(!strcmp(path,"/proc/partitions")) {out->kind=NAS_PROC_PARTITIONS;return true;}
     if(!strcmp(path,"/proc/locks")) {out->kind=NAS_PROC_LOCKS;return true;}
     if(!strcmp(path,"/proc/slabinfo")) {out->kind=NAS_PROC_SLABINFO;return true;}
     if(!strcmp(path,"/proc/sysvipc")) {out->kind=NAS_PROC_SYSVIPC_DIR;return true;}
@@ -169,7 +174,8 @@ bool nas_proc_node_from_ino(uint64_t ino,struct nas_proc_node *out) {
         case NAS_PROC_ROOT:case NAS_PROC_MEMINFO:case NAS_PROC_UPTIME:
         case NAS_PROC_VERSION:case NAS_PROC_CPUINFO:case NAS_PROC_STAT:
         case NAS_PROC_LOADAVG:case NAS_PROC_VMSTAT:case NAS_PROC_MOUNTS:
-        case NAS_PROC_FILESYSTEMS:
+        case NAS_PROC_FILESYSTEMS:case NAS_PROC_CMDLINE:
+        case NAS_PROC_DEVICES:case NAS_PROC_PARTITIONS:
         case NAS_PROC_SYS_DIR:case NAS_PROC_SYS_KERNEL_DIR:
         case NAS_PROC_SYS_HOSTNAME:case NAS_PROC_LOCKS:case NAS_PROC_SLABINFO:
         case NAS_PROC_SYSVIPC_DIR:case NAS_PROC_SYSVIPC_SHM:
@@ -328,7 +334,8 @@ uint64_t nas_proc_ino(struct nas_proc_node node) {
 bool nas_proc_child(struct nas_proc_node directory,unsigned index,
                     char name[32],struct nas_proc_node *node) {
     static const char *const root[]={"self","meminfo","uptime","version","cpuinfo","stat","loadavg","vmstat",
-                                    "mounts","filesystems","sys","locks","slabinfo","sysvipc","net"};
+                                    "mounts","filesystems","cmdline","devices",
+                                    "partitions","sys","locks","slabinfo","sysvipc","net"};
     static const char *const process[]={"stat","status","comm","cmdline","statm","task","fd","fdinfo","maps","mounts","cwd"};
     if(!name || !node)return false;
     if(directory.kind==NAS_PROC_ROOT) {
@@ -689,6 +696,63 @@ static void mount_decimal(struct nas_mount_stream *s,uint64_t n) {
     while(n && count<sizeof(digits));
     while(count)mount_ch(s,digits[--count]);
 }
+/* The kernel device registries are authoritative for /proc/devices and
+ * /proc/partitions. No static Linux major-number fiction: only registered,
+ * currently present character and block devices are published. Stream
+ * by byte offset so arbitrary procfs read sizes cannot truncate results. */
+static int64_t proc_devices_read(uint64_t offset,uint8_t *output,unsigned size) {
+    struct nas_mount_stream s={.skip=offset,.output=output,.capacity=size};
+    if(!size)return 0;
+    mount_word(&s,"Character devices:\n");
+    for(unsigned i=0;;i++) {
+        const struct nas_chrdev_node *node=nas_chrdev_node_at(i);
+        if(!node)break;
+        uint64_t major=node->info.rdev>>8;
+        bool duplicate=false;
+        for(unsigned prev=0;prev<i;prev++) {
+            const struct nas_chrdev_node *old=nas_chrdev_node_at(prev);
+            if(old && (old->info.rdev>>8)==major) {duplicate=true;break;}
+        }
+        if(duplicate)continue;
+        mount_decimal(&s,major);mount_ch(&s,' ');
+        const char *name=node->provider && node->provider->name ?
+                          node->provider->name : node->path;
+        const char *leaf=strrchr(name,'/');
+        mount_word(&s,leaf?leaf+1:name);mount_ch(&s,'\n');
+    }
+    mount_word(&s,"\nBlock devices:\n");
+    for(unsigned i=0;;i++) {
+        const struct nas_block_device *block=nas_block_at(i);
+        if(!block)break;
+        uint64_t major=block->rdev>>8;
+        bool duplicate=false;
+        for(unsigned prev=0;prev<i;prev++) {
+            const struct nas_block_device *old=nas_block_at(prev);
+            if(old && (old->rdev>>8)==major) {duplicate=true;break;}
+        }
+        if(duplicate)continue;
+        mount_decimal(&s,major);mount_ch(&s,' ');
+        mount_word(&s,block->name);mount_ch(&s,'\n');
+    }
+    return (int64_t)s.produced;
+}
+static int64_t proc_partitions_read(uint64_t offset,uint8_t *output,unsigned size) {
+    struct nas_mount_stream s={.skip=offset,.output=output,.capacity=size};
+    if(!size)return 0;
+    mount_word(&s,"   major minor  #blocks  name\n\n");
+    for(unsigned i=0;;i++) {
+        const struct nas_block_device *b=nas_block_at(i);
+        if(!b)break;
+        uint64_t blocks=(b->sectors/1024U)*b->sector_bytes+
+                        ((b->sectors%1024U)*b->sector_bytes)/1024U;
+        mount_word(&s,"   ");
+        mount_decimal(&s,b->rdev>>8);mount_ch(&s,' ');
+        mount_decimal(&s,b->rdev&255U);mount_ch(&s,' ');
+        mount_decimal(&s,blocks);mount_ch(&s,' ');
+        mount_word(&s,b->name);mount_ch(&s,'\n');
+    }
+    return (int64_t)s.produced;
+}
 static void mount_hex_counter(struct nas_mount_stream *s,uint64_t value) {
     static const char hex[]="0123456789abcdef";
     /* iproute2 lnstat consumes the kernel's /proc/net/stat values as
@@ -826,6 +890,10 @@ int64_t nas_proc_read(struct nas_proc_node node,uint64_t offset,
         return proc_maps_read(t,offset,output,size);
     if(node.kind==NAS_PROC_MOUNTS)
         return proc_mounts_read(offset,output,size);
+    if(node.kind==NAS_PROC_DEVICES)
+        return proc_devices_read(offset,output,size);
+    if(node.kind==NAS_PROC_PARTITIONS)
+        return proc_partitions_read(offset,output,size);
     if(node.kind==NAS_PROC_LOCKS)
         return proc_locks_read(offset,output,size);
     if(node.kind==NAS_PROC_NET_DEV)
@@ -854,6 +922,13 @@ int64_t nas_proc_read(struct nas_proc_node node,uint64_t offset,
         goto done;
     }
     switch(node.kind) {
+    case NAS_PROC_CMDLINE: {
+        extern const char *nas_cmdline(void);
+        const char *cmdline=nas_cmdline();
+        if(cmdline)word(&w,cmdline);
+        ch(&w,'\n');
+        break;
+    }
     case NAS_PROC_SYSVIPC_SHM: ipc_columns(&w,NAS_SYSVIPC_SHM);break;
     case NAS_PROC_SYSVIPC_SEM: ipc_columns(&w,NAS_SYSVIPC_SEM);break;
     case NAS_PROC_SYSVIPC_MSG: ipc_columns(&w,NAS_SYSVIPC_MSG);break;
