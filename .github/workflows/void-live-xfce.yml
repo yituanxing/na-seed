@@ -7,12 +7,12 @@ on:
 permissions:
   contents: read
   pull-requests: write
-# Preserve the one real 600-second QEMU boot already in progress.
-# Another ABI patch on the SAME experimental PR must not cancel it minutes
-# into startup. GitHub still serializes this group and keeps at most one
-# pending run; obsolete pending heads may be replaced with the newest.
+# A long real desktop boot MUST finish, even if other agents push
+# additional ABI fixes on the same experimental PR. Scope concurrency to
+# the exact immutable commit, not a shared PR ref that repeatedly cancels
+# or blocks QEMU half-way through the original Xfce session.
 concurrency:
-  group: original-void-xfce-${{ github.ref }}
+  group: original-void-xfce-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: false
 jobs:
   void-xfce-vendor-rootfs:
