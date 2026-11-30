@@ -537,6 +537,7 @@ static uint64_t render_execbuffer(unsigned slot,uint64_t arg) {
     if(rc)render_ioctl_reject(NAS_DRM_IOCTL_VIRTGPU_EXECBUFFER,rc);
     if(!nas_heap_free(command))__builtin_trap();
     if(rc)return (uint64_t)(int64_t)rc;
+    nas_drm_kms_note_gpu_submit(slot);
     /* The original Mesa command stream is opaque. Do not decode or edit
      * its VirGL opcodes. Instead audit whether its actual referenced BOs
      * include the original source held by the KMS front framebuffer.

@@ -179,6 +179,10 @@ static bool file_authenticated[NAS_OPEN_FILE_LIMIT];
 static uint32_t magic_sequence;
 static uint32_t current_fb;
 static bool crtc_enabled,universal_planes[NAS_OPEN_FILE_LIMIT];
+/* A change of true VirGL command state should trigger one KMS refresh;
+ * idle frames are also sampled at a slower watchdog interval to preserve
+ * userspace CPU-mapped front buffers without explicit DIRTYFB. */
+static uint64_t gpu_submit_epoch,gpu_presented_epoch;
 /* Linux event records belong to a shared OpenFile, so dup/fork receive the
  * same queue. The scheduler owns completion; usercopy happens only in read. */
 struct kms_event_fifo {
@@ -835,33 +839,57 @@ static void emit_flip_event(unsigned slot,uint64_t user_data) {
  * TGOSKits VirtIO 2D scanout; unlike a real zero-copy KMS plane the displayed
  * host resource does NOT alias the guest GEM/3D resource. Upstream Xorg's
  * glamor front buffer can change without a subsequent DIRTYFB or PAGE_FLIP.
- * Refresh that actual source periodically, from a safe scheduler boundary.
+ * Refresh on real completed Mesa GPU submissions from a safe scheduler
+ * boundary. Also retain a 1-second idle watchdog for direct CPU mappings.
  * Never synthesize content, never bypass GEM/DRM ownership, and never run
  * the 3D readback in an IRQ or userspace C continuation.
  * This is deliberately limited to 3D-backed scanout, not ordinary dumb
  * buffer KMS users which retain their event-driven presentation.
  */
+void nas_drm_kms_note_gpu_submit(unsigned slot) {
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+    if(!crtc_enabled || !current_fb)return;
+    struct kms_framebuffer *fb=find_fb(current_fb);
+    if(fb && fb->gpu_bo_handle && fb->gpu_source_slot==slot)
+        ++gpu_submit_epoch;
+#else
+    (void)slot;
+#endif
+}
 static int kms_live_gpu_scanout_refresh(void) {
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
-    static uint64_t next_refresh_ns;
+    static uint64_t next_refresh_ns,next_watchdog_ns;
     static unsigned refresh_count;
     if(!crtc_enabled || !current_fb || flip.pending) {
         next_refresh_ns=0;
+        next_watchdog_ns=0;
         return 0;
     }
     struct kms_framebuffer *fb=find_fb(current_fb);
     if(!fb || !fb->gpu_bo_handle)return 0;
     const uint64_t now=nas_arch_monotonic_ns();
     if(now<next_refresh_ns)return 0;
+    /* Never synchronously flush and read back an idle 1.9 MiB front texture
+     * at 10 Hz. This was taking scheduler CPU from real Xorg/Xfce work
+     * while there had been no new Mesa submit or DRM damage/flip.
+     * The watchdog handles legitimate CPU-mapped updates with no submit. */
+    if(gpu_submit_epoch==gpu_presented_epoch && now<next_watchdog_ns)
+        return 0;
     /* The GPU present service has just drained its previous command.
      * A live File pin and settled KMS front buffer are verified by
      * scanout_copy. No second display or non-original driver is created. */
     next_refresh_ns=now+UINT64_C(100000000); /* <=10 real frames/s */
+    const uint64_t seen_epoch=gpu_submit_epoch;
     int rc=scanout_copy(fb);
+    if(!rc) {
+        gpu_presented_epoch=seen_epoch;
+        next_watchdog_ns=now+UINT64_C(1000000000);
+    }
     if(refresh_count++<16U) {
         nas_print("[KMS LIVE REFRESH] fb=");nas_dec(fb->id);
         nas_print(" rc=");nas_dec(rc==0?0U:(unsigned)(-rc));
         nas_print(" refresh=");nas_dec(refresh_count);
+        nas_print(" submit_epoch=");nas_dec(seen_epoch);
         nas_print("\n");
     }
     return rc;
