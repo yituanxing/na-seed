@@ -287,6 +287,8 @@ static int scanout_copy(struct kms_framebuffer *fb) {
         nas_print(" nonblack=");nas_dec(nonblack);
         nas_print(" checksum=");nas_dec(checksum);
         nas_print(" present_ok=");nas_dec(present_rc==0?1U:0U);
+        nas_print(" source_slot=");nas_dec(fb->gpu_source_slot);
+        nas_print(" source_bo=");nas_dec(fb->gpu_source_handle);
         nas_print("\n");
     }
     return present_rc;
