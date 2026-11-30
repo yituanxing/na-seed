@@ -34,6 +34,8 @@ unsafe extern "C" {
     fn nas_tgos_gpu_vt_write(t: *const c_void, off: u32, src: *const c_void, len: u32) -> i32;
     fn nas_tgos_gpu_vt_irq_ack(t: *const c_void) -> u32;
     fn nas_arch_monotonic_ns() -> u64;
+    fn nas_print(message: *const core::ffi::c_char);
+    fn nas_dec(value: u64);
     // Existing NaSeed GEM supplies reference-counted PMM pages and VMA pins.
     // The Rust GPU owner must retire host DMA BEFORE the GEM handle is dropped.
     fn nas_drm_gem_tgos_backing_create(slot: u32, handle: u32, bytes: u32) -> i32;
@@ -325,6 +327,10 @@ static RENDER_BO_WIDTH: [AtomicU32; RENDER_SLOTS * BO_PER_FILE] =
     [const { AtomicU32::new(0) }; RENDER_SLOTS * BO_PER_FILE];
 static RENDER_BO_HEIGHT: [AtomicU32; RENDER_SLOTS * BO_PER_FILE] =
     [const { AtomicU32::new(0) }; RENDER_SLOTS * BO_PER_FILE];
+/* A full per-File handle table is distinct from ENOSPC returned by the
+ * global GEM object pool. Record which one is actually exhausted before
+ * adjusting resource lifetime/size; never silently recycle host BO IDs. */
+static BO_FULL_REPORTS: AtomicU32 = AtomicU32::new(0);
 #[repr(C)]
 pub struct GuestResource3d {
     target: u32, format: u32, bind: u32, width: u32, height: u32,
@@ -569,7 +575,16 @@ pub extern "C" fn nas_tgos_original_gpu_render_resource_create(
             }
             return Ok(());
         }
-        Err(-28) // ENOSPC
+        if BO_FULL_REPORTS.fetch_add(1, Ordering::Relaxed) < 12 {
+            unsafe {
+                nas_print(b"[TGOS FILE BO FULL] slot=\0".as_ptr().cast());
+                nas_dec(slot as u64);
+                nas_print(b" limit=\0".as_ptr().cast());
+                nas_dec(BO_PER_FILE as u64);
+                nas_print(b"\n\0".as_ptr().cast());
+            }
+        }
+        Err(-28) // per-file handle table genuinely full; no ID aliasing
     }) {
         Ok(()) => 0,
         Err(e) => e,
