@@ -68,6 +68,10 @@ extern int nas_tgos_original_gpu_render_readback_fb(uint32_t slot,
 #define KMS_OBJ_CRTC UINT32_C(0xcccccccc)
 #define KMS_OBJ_CONNECTOR UINT32_C(0xc0c0c0c0)
 #define KMS_OBJ_PLANE UINT32_C(0xeeeeeeee)
+/* DRM core authenticates a DRI2 client's primary File only after the
+ * active KMS master presents that File's per-open magic cookie. */
+#define KMS_IOCTL_GET_MAGIC UINT32_C(0x80046402)
+#define KMS_IOCTL_AUTH_MAGIC UINT32_C(0x40046411)
 #define KMS_IOCTL_SET_MASTER UINT32_C(0x641e)
 #define KMS_IOCTL_DROP_MASTER UINT32_C(0x641f)
 struct kms_modeinfo {
@@ -164,6 +168,12 @@ struct kms_framebuffer {
 static struct kms_framebuffer fbs[KMS_FB_MAX];
 static uint32_t next_fb_id=64U;
 static unsigned master_slot=KMS_INVALID_SLOT;
+/* Primary DRM authentication is attached to the kernel OpenFile identity,
+ * never the process FD: dup, fork and SCM_RIGHTS preserve it, while final
+ * release revokes the cookie before the File slot can be reused. */
+static uint32_t file_magic[NAS_OPEN_FILE_LIMIT];
+static bool file_authenticated[NAS_OPEN_FILE_LIMIT];
+static uint32_t magic_sequence;
 static uint32_t current_fb;
 static bool crtc_enabled,universal_planes[NAS_OPEN_FILE_LIMIT];
 /* Linux event records belong to a shared OpenFile, so dup/fork receive the
@@ -713,6 +723,8 @@ uint16_t nas_drm_kms_poll(unsigned slot,uint16_t requested) {
 }
 int nas_drm_kms_open(unsigned slot) {
     if(slot>=NAS_OPEN_FILE_LIMIT)return -EINVAL;
+    file_magic[slot]=0;
+    file_authenticated[slot]=false;
     universal_planes[slot]=false;
     event_fifo[slot]=(struct kms_event_fifo){0};
     if(master_slot==KMS_INVALID_SLOT)master_slot=slot;
@@ -720,6 +732,8 @@ int nas_drm_kms_open(unsigned slot) {
 }
 void nas_drm_kms_release(unsigned slot) {
     if(slot>=NAS_OPEN_FILE_LIMIT)return;
+    file_magic[slot]=0;
+    file_authenticated[slot]=false;
     if(flip.pending && flip.owner_slot==slot)flip.pending=false;
     event_fifo[slot]=(struct kms_event_fifo){0};
     for(unsigned i=0;i<KMS_FB_MAX;i++)
@@ -728,9 +742,46 @@ void nas_drm_kms_release(unsigned slot) {
     if(master_slot==slot)master_slot=KMS_INVALID_SLOT;
     universal_planes[slot]=false;
 }
+/* A cookie is stable for a live OpenFile and never shared with another live
+ * File. Reuse of an extinct integer is not an accepted authentication event. */
+static uint32_t new_magic(void) {
+    for(unsigned attempts=0;attempts<NAS_OPEN_FILE_LIMIT+1U;attempts++) {
+        ++magic_sequence;
+        if(!magic_sequence)++magic_sequence;
+        bool used=false;
+        for(unsigned slot=0;slot<NAS_OPEN_FILE_LIMIT;slot++) {
+            if(file_magic[slot]==magic_sequence){used=true;break;}
+        }
+        if(!used)return magic_sequence;
+    }
+    return 0;
+}
 uint64_t nas_drm_kms_ioctl(unsigned slot,uint32_t cmd,uint64_t arg) {
     if(!kms_available())return (uint64_t)-ENODEV;
     if(slot>=NAS_OPEN_FILE_LIMIT)return (uint64_t)-EBADF;
+    if(cmd==KMS_IOCTL_GET_MAGIC) {
+        uint32_t cookie=file_magic[slot];
+        if(!cookie) {
+            cookie=new_magic();
+            if(!cookie)return (uint64_t)-EOVERFLOW;
+            file_magic[slot]=cookie;
+        }
+        int rc=copyout(arg,&cookie,sizeof(cookie));
+        return rc?(uint64_t)(int64_t)rc:0;
+    }
+    if(cmd==KMS_IOCTL_AUTH_MAGIC) {
+        if(master_slot!=slot)return (uint64_t)-EACCES;
+        uint32_t cookie=0;
+        int rc=copyin(&cookie,arg,sizeof(cookie));
+        if(rc)return (uint64_t)(int64_t)rc;
+        for(unsigned peer=0;peer<NAS_OPEN_FILE_LIMIT;peer++) {
+            if(cookie && file_magic[peer]==cookie) {
+                file_authenticated[peer]=true;
+                return 0;
+            }
+        }
+        return (uint64_t)-EINVAL;
+    }
     if(cmd==KMS_IOCTL_SET_MASTER) {
         if(master_slot!=KMS_INVALID_SLOT && master_slot!=slot)
             return (uint64_t)-EBUSY;
