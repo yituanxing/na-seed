@@ -25,7 +25,11 @@
 /* The existing 2D driver keeps its 32-slot quota; only the experimental
  * original TGOSKits VirGL multi-application profile uses a larger pool. */
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
-#define GEM_MAX_OBJECTS 128U
+/* Full original Xfce starts multiple independent Mesa DRM Files, with
+ * hundreds of live, individually refcounted GEM BOs. The old 128-object
+ * pool returned ENOSPC for real 4 KiB glyph textures. Preserve the same
+ * per-object pages/VMA ownership while expanding only the object ledger. */
+#define GEM_MAX_OBJECTS 512U
 #else
 #define GEM_MAX_OBJECTS 32U
 #endif
@@ -64,11 +68,11 @@ static struct gem_import *find_import(unsigned slot,uint32_t handle) {
 }
 #endif
 /* In the opt-in TGOS GPU owner, original VirGL's per-file BO slots
- * occupy handles 1..64. Reserve that range before allocating dumb GEM
+ * occupy handles 1..192. Reserve that range before allocating dumb GEM
  * objects on card0 so Mesa GBM and KMS can share one file without two
  * independent allocators accidentally assigning the same handle. */
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
-static uint32_t next_handle=65U;
+static uint32_t next_handle=193U;
 #else
 static uint32_t next_handle=1U;
 #endif
