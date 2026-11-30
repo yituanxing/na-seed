@@ -266,6 +266,31 @@ static int scanout_copy(struct kms_framebuffer *fb) {
          * Keep the original host RESOURCE_FLUSH above on every refresh;
          * audit frames still transfer genuine host pixels into GEM. */
         if(!audit)return 0;
+        /* Before TRANSFER_FROM_HOST_3D writes into the same mapped GEM,
+         * sample the real guest-side pixels. This distinguishes an Xorg
+         * CPU-written front buffer from an offscreen-only GPU render; the
+         * sample changes no data and does not create acceptance pixels. */
+        {
+            uint8_t sample[KMS_PAGE];
+            unsigned cpu_nonblack=0,cpu_samples=0;
+            for(uint64_t at=0;at<(uint64_t)KMS_PITCH*KMS_HEIGHT;
+                at+=(uint64_t)KMS_PAGE*8U) {
+                uint64_t n=(uint64_t)KMS_PITCH*KMS_HEIGHT-at;
+                if(n>KMS_PAGE)n=KMS_PAGE;
+                int sr=nas_drm_gem_copy_from(fb->backing,at,sample,n);
+                if(sr)return sr;
+                for(unsigned i=0;i+3U<n;i+=31U*4U) {
+                    if(sample[i] || sample[i+1U] || sample[i+2U])
+                        cpu_nonblack++;
+                    cpu_samples++;
+                }
+            }
+            nas_print("[KMS PRE-READBACK CPU PIXELS] fb=");
+            nas_dec(fb->id);
+            nas_print(" samples=");nas_dec(cpu_samples);
+            nas_print(" nonblack=");nas_dec(cpu_nonblack);
+            nas_print("\n");
+        }
         /* Retain sampled evidence of genuine host pixels.
          * This diagnostic copy is NOT the display presentation, and a
          * readback limitation must not turn a successful host plane bind
