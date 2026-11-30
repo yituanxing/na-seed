@@ -49,8 +49,13 @@ jobs:
           Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
           SOURCES
           sudo apt-get update -o Acquire::Retries=3
-          sudo apt-get build-dep -y virglrenderer
-          sudo apt-get install -y --no-install-recommends meson ninja-build pkg-config
+          # Restrict packages to the dependencies actually required by
+          # upstream Meson (libdrm, epoxy, GBM, X11). Debian packaging's
+          # broad build-dep set pulls dh-exec from security.ubuntu.com,
+          # which returns 503 on GitHub's hosted runner and blocks QEMU.
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=5 \
+            meson ninja-build pkg-config libdrm-dev libepoxy-dev \
+            libgbm-dev libx11-dev libegl-dev
           mkdir -p build/void-xfce/x86_64/virgl-debug
           cd build/void-xfce/x86_64/virgl-debug
           apt-get source virglrenderer
