@@ -27,9 +27,24 @@ echo "VOID_VENDOR_ISO_SHA256_PASS: $iso"
 # Only its published root is used; no package manager provisioning.
 rm -f "$work/squashfs.img" "$work/original-rootfs.img"
 xorriso -osirrox on -indev "$work/$iso" -extract /LiveOS/squashfs.img "$work/squashfs.img"
-unsquashfs -cat "$work/squashfs.img" LiveOS/rootfs.img |
-    dd of="$work/original-rootfs.img" bs=1M conv=sparse,fsync status=none
-rm "$work/squashfs.img"
+# Inspect the real publisher image, rather than guessing a squashfs -cat
+# glob. The first CI proved the ISO is authentic but reported:
+# "cat: no matches for /LiveOS/rootfs.img". Extract the complete squashfs
+# tree once, then locate the exact original ext3 filesystem file by name.
+echo "VOID_VENDOR_SQUASHFS_LIST_BEGIN"
+unsquashfs -ll "$work/squashfs.img" | head -80
+echo "VOID_VENDOR_SQUASHFS_LIST_END"
+rm -rf "$work/extracted-squashfs"
+unsquashfs -processors 2 -d "$work/extracted-squashfs" "$work/squashfs.img"
+rootfs_source=$(find "$work/extracted-squashfs" -type f -name rootfs.img -print -quit)
+if test -z "$rootfs_source"; then
+    echo "FAIL: official Void SquashFS contains no rootfs.img" >&2
+    find "$work/extracted-squashfs" -maxdepth 5 -type f -print | head -80 >&2
+    exit 1
+fi
+echo "VOID_VENDOR_SQUASHFS_ROOTFS_FOUND: ${rootfs_source#"$work/extracted-squashfs"/}"
+mv "$rootfs_source" "$work/original-rootfs.img"
+rm -rf "$work/extracted-squashfs" "$work/squashfs.img"
 test -s "$work/original-rootfs.img"
 sudo e2fsck -fy "$work/original-rootfs.img" || test "$?" = 1
 root="$work/mounted-root"
