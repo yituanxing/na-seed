@@ -107,6 +107,7 @@ jobs:
             build/void-xfce/x86_64/void-serial.log
             build/void-xfce/x86_64/ci.log
             build/void-xfce/x86_64/*.xwd
+            build/void-xfce/x86_64/*.ppm
             build/void-xfce/x86_64/sha256sum.txt
           if-no-files-found: ignore
       - name: Report actual Void QEMU outcome to the existing PR
