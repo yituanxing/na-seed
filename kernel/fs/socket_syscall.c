@@ -1388,7 +1388,10 @@ static uint64_t sys_netlink_setsockopt(uint64_t fd,uint64_t level,
                                       uint64_t option,uint64_t value,
                                       uint64_t length) {
     if(!netlink_fd(fd))return (uint64_t)-EBADF;
-    if(level!=1 || (option!=7 && option!=8 && option!=16))
+    /* NETLINK_ADD_MEMBERSHIP=1 at SOL_NETLINK=270 is distinct
+     * from SOL_SOCKET. The nlctrl group has real per-socket membership. */
+    bool membership=level==270U && option==1U;
+    if(!membership && (level!=1 || (option!=7 && option!=8 && option!=16)))
         return (uint64_t)-ENOPROTOOPT;
     if(length<4)return (uint64_t)-EINVAL;
     if(!value)return (uint64_t)-EFAULT;
@@ -1397,6 +1400,11 @@ static uint64_t sys_netlink_setsockopt(uint64_t fd,uint64_t level,
         return (uint64_t)-EFAULT;
     if(requested<0)return (uint64_t)-EINVAL;
     unsigned slot=TASK.fds->entries[fd].slot;
+    if(membership) {
+        if(nas_netlink_core_protocol(slot)!=16)return (uint64_t)-ENOPROTOOPT;
+        return (uint64_t)(int64_t)nas_netlink_generic_add_membership(
+            slot,(uint32_t)requested);
+    }
     int rc=option==7 ? nas_netlink_core_set_sndbuf(slot,(uint32_t)requested) :
            option==8 ? nas_netlink_core_set_rcvbuf(slot,(uint32_t)requested) :
                        netlink_passcred_set(slot,requested!=0);

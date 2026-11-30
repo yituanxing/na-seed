@@ -45,7 +45,7 @@
 struct genl_reply { uint16_t length; uint8_t data[GENL_REPLY_BYTES]; };
 struct genl_socket {
     struct nas_nl_endpoint ep;
-    bool passcred;
+    bool passcred,ctrl_notify_member;
     struct genl_reply replies[GENL_REPLY_LIMIT];
 };
 static const struct nas_file_ops ops;
@@ -125,6 +125,17 @@ int nas_netlink_generic_get_passcred(unsigned slot,bool *enabled) {
     if(!s)return -EBADF;
     if(!enabled)return -EINVAL;
     *enabled=s->passcred;
+    return 0;
+}
+int nas_netlink_generic_add_membership(unsigned slot,uint32_t group) {
+    struct genl_socket *s=live(slot);
+    if(!s)return -EBADF;
+    /* Linux nlctrl notify group is ID 16. This platform has a static,
+     * immutable controller family table: membership succeeds, but no
+     * family-registration changes exist to generate notifications.
+     * Unknown groups are rejected, never subscribed fictitiously. */
+    if(group!=16U)return -ENOENT;
+    s->ctrl_notify_member=true;
     return 0;
 }
 
