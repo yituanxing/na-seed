@@ -33,6 +33,9 @@
 extern int nas_tgos_original_gpu_render_readback_fb(uint32_t slot,
                   uint32_t handle,uint32_t width,uint32_t height,
                   uint32_t pitch);
+extern int nas_tgos_original_gpu_render_present_scanout(uint32_t slot,
+                  uint32_t handle,uint32_t width,uint32_t height);
+extern int nas_tgos_original_gpu_render_restore_scanout(void);
 #endif
 #define KMS_CRTC 42U
 #define KMS_ENCODER 43U
@@ -237,13 +240,37 @@ static int copyin(void *dest,uint64_t src,size_t count) {
 }
 static int scanout_copy(struct kms_framebuffer *fb) {
     if(!kms_available() || !fb || !fb->backing)return -ENODEV;
+    bool direct_gpu=false;
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
     if(fb->gpu_bo_handle) {
-        /* A real, fenced GPU-to-GEM transfer. KMS then uses the existing
-         * proven asynchronous 2D output path, not an unproven 3D scanout. */
-        int rc=nas_tgos_original_gpu_render_readback_fb(
+        /* Direct host scanout of the actual original VirGL resource.
+         * The KMS framebuffer independently pins its GEM and source File;
+         * no CPU-built stand-in image is allowed to overwrite the 3D plane.
+         * Original TGOSKits waits for SET_SCANOUT/RESOURCE_FLUSH completion. */
+        int rc=nas_tgos_original_gpu_render_present_scanout(
+            fb->gpu_source_slot,fb->gpu_source_handle,
+            KMS_WIDTH,KMS_HEIGHT);
+        if(rc)return rc;
+        direct_gpu=true;
+        /* Retain read-only sampled evidence of genuine host pixels.
+         * This diagnostic copy is NOT the display presentation, and a
+         * readback limitation must not turn a successful host plane bind
+         * into a fake KMS failure. */
+        rc=nas_tgos_original_gpu_render_readback_fb(
             fb->gpu_source_slot,fb->gpu_source_handle,
             KMS_WIDTH,KMS_HEIGHT,KMS_PITCH);
+        if(rc) {
+            static unsigned readback_failures;
+            if(readback_failures++<8U) {
+                nas_print("[KMS 3D READBACK UNAVAILABLE] errno=");
+                nas_dec((unsigned)(-rc));nas_print("\n");
+            }
+            return 0;
+        }
+    } else {
+        /* A CPU dumb BO must see the original stable 2D scanout, not a
+         * previous GPU image whose host resource may subsequently retire. */
+        int rc=nas_tgos_original_gpu_render_restore_scanout();
         if(rc)return rc;
     }
 #endif
@@ -278,10 +305,13 @@ static int scanout_copy(struct kms_framebuffer *fb) {
             checksum*=UINT64_C(1099511628211);
             samples++;
         }
-        if(nas_display_write_at(pos,scratch,bytes)!=bytes)return -EIO;
+        if(!direct_gpu && nas_display_write_at(pos,scratch,bytes)!=bytes)
+            return -EIO;
         pos+=bytes;
     }
-    int present_rc=nas_display_present();
+    /* The direct plane was already FLUSHed by original TGOSKits; a
+     * subsequent 2D present would incorrectly replace its live pixels. */
+    int present_rc=direct_gpu?0:nas_display_present();
     if(audit) {
         nas_print("[KMS ACTUAL FRAME] fb=");nas_dec(fb->id);
         nas_print(" samples=");nas_dec(samples);
@@ -571,7 +601,17 @@ bool nas_drm_kms_gpu_bo_pinned(unsigned slot,uint32_t handle) {
 }
 static int release_fb(struct kms_framebuffer *fb) {
     if(!fb || !fb->backing)return -ENOENT;
-    if(current_fb==fb->id) {current_fb=0;crtc_enabled=false;}
+    if(current_fb==fb->id) {
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+        /* Never let QEMU scan out a texture after its GEM/File pin drops.
+         * Rebind original 2D scanout and await real host completion first. */
+        if(fb->gpu_bo_handle) {
+            int rc=nas_tgos_original_gpu_render_restore_scanout();
+            if(rc)return rc;
+        }
+#endif
+        current_fb=0;crtc_enabled=false;
+    }
     struct nas_vm_device *backing=fb->backing;
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
     unsigned source=fb->gpu_source_slot;
@@ -626,6 +666,12 @@ static uint64_t set_crtc(unsigned slot,uint64_t arg) {
     }
     if(!c.fb_id) {
         if(c.count_connectors || c.mode_valid)return (uint64_t)-EINVAL;
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+        /* A disabled CRTC may still own a previous GPU host scanout.
+         * Restore before Xorg closes or reuses its resource identity. */
+        int rc=nas_tgos_original_gpu_render_restore_scanout();
+        if(rc)return (uint64_t)(int64_t)rc;
+#endif
         current_fb=0;crtc_enabled=false;
         if(trace)nas_print("[KMS SETCRTC] disabled\n");
         return 0;
@@ -857,8 +903,14 @@ void nas_drm_kms_release(unsigned slot) {
     if(flip.pending && flip.owner_slot==slot)flip.pending=false;
     event_fifo[slot]=(struct kms_event_fifo){0};
     for(unsigned i=0;i<KMS_FB_MAX;i++)
-        if(fbs[i].backing && fbs[i].owner_slot==slot)
-            (void)release_fb(&fbs[i]);
+        if(fbs[i].backing && fbs[i].owner_slot==slot) {
+            /* Final File close MUST NOT silently release a BO still under
+             * real host scanout if the mandatory restore fails. */
+            if(release_fb(&fbs[i])!=0) {
+                nas_print("[KMS FATAL] cannot detach GPU scanout before File close\n");
+                __builtin_trap();
+            }
+        }
     if(master_slot==slot)master_slot=KMS_INVALID_SLOT;
     universal_planes[slot]=false;
 }
