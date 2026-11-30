@@ -112,7 +112,7 @@ def monitor_screen(sock, stage):
     pixels = raw[match.end():]
     if maximum != 255 or len(pixels) != width * height * 3:
         raise RuntimeError(f"invalid QEMU RGB frame: {width}x{height}, {len(pixels)} bytes")
-    return pixels
+    return pixels, width, height
 
 def sample_changed(reference, current):
     # Sample complete pixels. A mode switch must not turn a blank image into
@@ -121,6 +121,31 @@ def sample_changed(reference, current):
     colors = len({current[i:i+3] for i in indices})
     changed = sum(reference[i:i+3] != current[i:i+3] for i in indices)
     return colors, changed
+
+def desktop_area(rgb, width, height):
+    """A colored error popup on an otherwise black screen is not Xfce."""
+    if len(rgb) != width * height * 3:
+        raise ValueError("invalid framebuffer dimensions")
+    filled, total = [0] * 24, [0] * 24
+    colored, count = 0, 0
+    for y in range(0, height, 8):
+        for x in range(0, width, 8):
+            i = (y * width + x) * 3
+            t = min(3, y * 4 // height) * 6 + min(5, x * 6 // width)
+            total[t] += 1
+            count += 1
+            if rgb[i] > 24 or rgb[i + 1] > 24 or rgb[i + 2] > 24:
+                colored += 1
+                filled[t] += 1
+    coverage = colored / max(1, count)
+    regions = sum(1 for n, d in zip(filled, total) if d and n / d >= 0.08)
+    return coverage, regions
+
+def full_desktop_visible(rgb, width, height):
+    coverage, regions = desktop_area(rgb, width, height)
+    # A 380x142 PolicyKit warning against black had >80 colors and falsely
+    # passed. Demand content in >=15% of pixels and >=6 screen regions.
+    return coverage >= 0.15 and regions >= 6
 
 errors = []
 qemu_started = time.monotonic()
@@ -136,7 +161,7 @@ with (work / "void-serial.log").open("w") as log:
         # sets the first mode. This is diagnostic only, not a precondition
         # for capturing the fully booted Xfce display.
         try:
-            initial_guest_frame = monitor_screen(monitor, "void-before-guest")
+            initial_guest_frame, _, _ = monitor_screen(monitor, "void-before-guest")
             print(f"VOID_QEMU_CONSOLE_BASELINE bytes={len(initial_guest_frame)}", flush=True)
         except RuntimeError as exc:
             print(f"VOID_QEMU_CONSOLE_BASELINE_UNAVAILABLE: {exc}", flush=True)
@@ -200,12 +225,15 @@ with (work / "void-serial.log").open("w") as log:
         for attempt in range(60):
             if guest_capture_supported and attempt == 0:
                 try:
-                    guest_frame = monitor_screen(monitor, "void-desktop-guest")
+                    guest_frame, guest_w, guest_h = monitor_screen(monitor, "void-desktop-guest")
                     guest_colors, guest_changed = sample_changed(
                         initial_guest_frame, guest_frame)
-                    print(f"VOID_QEMU_SCANOUT colors={guest_colors} changed={guest_changed}",
-                          flush=True)
-                    if guest_colors >= 80 and guest_changed >= 300:
+                    guest_area, guest_regions = desktop_area(
+                        guest_frame, guest_w, guest_h)
+                    print(f"VOID_QEMU_SCANOUT colors={guest_colors} changed={guest_changed} "
+                          f"area={guest_area:.3f} regions={guest_regions}", flush=True)
+                    if (guest_colors >= 80 and guest_changed >= 300 and
+                            full_desktop_visible(guest_frame, guest_w, guest_h)):
                         print(f"VOID_ORIGINAL_XFCE_VIRGL_PIXELS_PASS method=qemu-console colors={guest_colors} changed={guest_changed}",
                               flush=True)
                         break
