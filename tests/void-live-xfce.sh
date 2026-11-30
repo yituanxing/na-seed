@@ -162,8 +162,18 @@ if [ "${VOID_DIAGNOSTIC_ISOLATE_SERVICE_STORM:-0}" != "1" ]; then
     # command's output to console. No command-line flag, ordering, executable,
     # runtime file or daemon service status is changed.
     nmrun="$root/etc/sv/NetworkManager/run"
-    if sudo grep -Fq 'exec NetworkManager -n >/dev/null 2>&1' "$nmrun"; then
-        sudo sed -i 's|exec NetworkManager -n >/dev/null 2>\&1|exec NetworkManager -n >/dev/console 2>\&1|' "$nmrun"
+    echo "VOID_DIAGNOSTIC_NM_STOCK_RUN_SCRIPT_BEGIN"
+    sudo sed -n '1,30p' "$nmrun"
+    echo "VOID_DIAGNOSTIC_NM_STOCK_RUN_SCRIPT_END"
+    # The pinned Void ISO may differ from upstream's current package.
+    # Detect the actual existing command, not one hardcoded whitespace
+    # representation. Preserve its exact executable and all arguments.
+    if sudo grep -Eq '^[[:space:]]*exec[[:space:]]+.*NetworkManager.*>/dev/null' "$nmrun"; then
+        sudo sed -i '/^[[:space:]]*exec[[:space:]]\+.*NetworkManager/ s#>/dev/null#>/dev/console#g' "$nmrun"
+        sudo grep -Eq '^[[:space:]]*exec[[:space:]]+.*NetworkManager.*>/dev/console' "$nmrun" || {
+            echo "FAIL: NM stderr diagnostic redirection was not installed"
+            exit 1
+        }
         echo "VOID_DIAGNOSTIC_NM_STDERR_SERIAL_MIRROR=1"
     else
         echo "VOID_DIAGNOSTIC_NM_RUN_REDIRECT_UNKNOWN"

@@ -391,8 +391,14 @@ static uint64_t sys_uname_naseed(uint64_t buffer) {
         char sysname[65], node[65], release[65], version[65];
         char machine[65], domain[65];
     };
+    /* This is the Linux UTS ABI, not NaSeed's own project version.
+     * A bare "0.1" is parsed by real Linux daemons (e.g. chronyd) as
+     * Linux kernel 0.1 and makes them reject even the supported ABI.
+     * Advertise the conservative Linux 2.6.39 compatibility baseline;
+     * keep the true NaSeed 0.1 project version in uts.version. This
+     * does not assert any unimplemented clock discipline syscall works. */
     struct uts data = {
-        "Linux", "", "0.1", "NaSeed experimental",
+        "Linux", "", "2.6.39-naseed", "NaSeed 0.1 experimental",
         NAS_UTS_MACHINE, "localdomain"
     };
     nas_uts_copy_hostname(data.node);
