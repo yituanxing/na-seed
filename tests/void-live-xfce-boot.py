@@ -3,6 +3,8 @@
 from pathlib import Path
 import os
 import pexpect
+import re
+import socket
 import subprocess
 import sys
 import time
@@ -32,6 +34,10 @@ def screenshot(stage):
     return rgb
 
 before = screenshot("before")
+# Xvfb's XWD root can be solid black even when the SDL/OpenGL guest window
+# is alive. The QEMU monitor reads the *actual emulated GPU scanout*.
+monitor_path = work / "void-qemu-monitor.sock"
+monitor_path.unlink(missing_ok=True)
 firmware = next(Path(p) for p in
                 ["/usr/share/OVMF/OVMF_CODE_4M.fd",
                  "/usr/share/OVMF/OVMF_CODE.fd"] if Path(p).is_file())
@@ -43,7 +49,7 @@ accel = "kvm:tcg" if Path("/dev/kvm").exists() and os.access(
 print(f"VOID_QEMU_ACCEL_POLICY={accel}", flush=True)
 args = [
     "-m", "3072M", "-smp", "1", "-M", f"q35,accel={accel}", "-cpu", "qemu64",
-    "-display", "sdl,gl=on", "-monitor", "none",
+    "-display", "sdl,gl=on", "-monitor", f"unix:{monitor_path},server,nowait",
     "-serial", "stdio", "-no-reboot", "-no-shutdown", "-nic", "none",
     "-vga", "none",
     "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
@@ -56,10 +62,58 @@ args = [
     "-device", "virtio-mouse-pci,disable-legacy=on",
 ]
 
-def sample_changed(after):
-    indices = range(0, len(after), 3 * 37)
-    colors = len({after[i:i+3] for i in indices})
-    changed = sum(before[i:i+3] != after[i:i+3] for i in indices)
+def monitor_read_prompt(sock):
+    result = b""
+    while len(result) < 65536:
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise RuntimeError("QEMU HMP monitor disconnected")
+        result += chunk
+        if result.rstrip().endswith(b"(qemu)"):
+            return result
+    raise RuntimeError("QEMU HMP monitor prompt not received")
+
+def monitor_connect():
+    deadline = time.monotonic() + 20
+    last_error = None
+    while time.monotonic() < deadline:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(5)
+        try:
+            sock.connect(str(monitor_path))
+            monitor_read_prompt(sock)
+            return sock
+        except (OSError, TimeoutError) as exc:
+            last_error = exc
+            sock.close()
+            time.sleep(0.2)
+    raise RuntimeError(f"QEMU HMP monitor unavailable: {last_error}")
+
+def monitor_screen(sock, stage):
+    """Read genuine QEMU GPU console pixels, not the host Xvfb root."""
+    path = work / (stage + ".ppm")
+    path.unlink(missing_ok=True)
+    sock.sendall(f"screendump {path}\n".encode("ascii"))
+    output = monitor_read_prompt(sock)
+    if not path.is_file():
+        raise RuntimeError("QEMU guest screendump unavailable: " +
+                           output.decode("utf-8", "replace")[-1200:])
+    raw = path.read_bytes()
+    match = re.match(rb"P6\s+(\d+)\s+(\d+)\s+(\d+)\s", raw)
+    if not match:
+        raise RuntimeError(f"unexpected QEMU screendump format: {raw[:48]!r}")
+    width, height, maximum = (int(v) for v in match.groups())
+    pixels = raw[match.end():]
+    if maximum != 255 or len(pixels) != width * height * 3:
+        raise RuntimeError(f"invalid QEMU RGB frame: {width}x{height}, {len(pixels)} bytes")
+    return pixels
+
+def sample_changed(reference, current):
+    # Sample complete pixels. A mode switch must not turn a blank image into
+    # a pass: the resulting guest image still needs genuine color diversity.
+    indices = range(0, len(current), 3 * 37)
+    colors = len({current[i:i+3] for i in indices})
+    changed = sum(reference[i:i+3] != current[i:i+3] for i in indices)
     return colors, changed
 
 errors = []
@@ -69,7 +123,11 @@ with (work / "void-serial.log").open("w") as log:
     guest = pexpect.spawn("qemu-system-x86_64", args, encoding="utf-8",
                           codec_errors="replace", timeout=120)
     guest.logfile_read = LiveSerial(log)
+    monitor = None
     try:
+        monitor = monitor_connect()
+        initial_guest_frame = monitor_screen(monitor, "void-before-guest")
+        print(f"VOID_QEMU_CONSOLE_BASELINE bytes={len(initial_guest_frame)}", flush=True)
         # Real Xfce is the first acceptance goal. Do not block its
         # observation on a *different* tty/login/PAM bug. The guest-side
         # Full original Void Xfce starts xfwm4/xfdesktop after 200+ host
@@ -101,15 +159,24 @@ with (work / "void-serial.log").open("w") as log:
             raise RuntimeError(labels[outcome-1])
         print("VOID_ORIGINAL_XFCE_PROCESS_GATE_PASS", flush=True)
 
-        # Real host framebuffer pixel changes are mandatory in addition
-        # to the five genuine original Xfce process names.
+        # Preserve the host screenshot as a diagnostic, but DO NOT use it
+        # as the acceptance oracle: Xvfb xwd -root was all zeros even while
+        # stock Xorg/xfwm4/xfdesktop/xfce4-panel were really running.
+        host_frame = screenshot("void-desktop")
+        print(f"VOID_XVFB_CAPTURE_DEBUG_ONLY nonzero={any(host_frame)}", flush=True)
+        # HMP screendump observes QEMU's own VirtIO-GPU scanout. Keep the
+        # original strict five-process gate, color diversity and pixel delta.
         for attempt in range(30):
             time.sleep(2)
-            colors, changed = sample_changed(screenshot("void-desktop"))
+            guest_frame = monitor_screen(monitor, "void-desktop-guest")
+            colors, changed = sample_changed(initial_guest_frame, guest_frame)
+            if attempt in (0, 5, 10, 20, 29):
+                print(f"VOID_GUEST_SCANOUT_SAMPLE attempt={attempt} colors={colors} changed={changed} bytes={len(guest_frame)}",
+                      flush=True)
             if colors >= 80 and changed >= 300:
                 break
         else:
-            raise RuntimeError("genuine QEMU VirGL desktop pixels not observed")
+            raise RuntimeError(f"genuine QEMU VirGL desktop pixels not observed: colors={colors} changed={changed}")
         print(f"VOID_ORIGINAL_XFCE_VIRGL_PIXELS_PASS colors={colors} changed={changed}",
               flush=True)
     except Exception as exc:
@@ -117,6 +184,8 @@ with (work / "void-serial.log").open("w") as log:
         print(f"VOID_ORIGINAL_XFCE_FAIL: {exc}", flush=True)
         print(f"VOID_QEMU_TIME_TO_ERROR_SECONDS={time.monotonic()-qemu_started:.1f}", flush=True)
     finally:
+        if monitor is not None:
+            monitor.close()
         # The disk under test is disposable and is never cached.
         # An unrelated broken tty cannot block job teardown for two minutes.
         if guest.isalive():
