@@ -470,6 +470,30 @@ static uint64_t render_execbuffer(unsigned slot,uint64_t arg) {
     if(rc)render_ioctl_reject(NAS_DRM_IOCTL_VIRTGPU_EXECBUFFER,rc);
     if(!nas_heap_free(command))__builtin_trap();
     if(rc)return (uint64_t)(int64_t)rc;
+    /* The original Mesa command stream is opaque. Do not decode or edit
+     * its VirGL opcodes. Instead audit whether its actual referenced BOs
+     * include the original source held by the KMS front framebuffer.
+     * A successful Execbuffer that never targets the front BO explains
+     * why real GPU scanout readback can remain black after Xfce starts. */
+    static uint64_t render_exec_count,front_exec_count;
+    bool touches_kms_image=false;
+    for(uint32_t i=0;i<req.num_bo_handles;i++)
+        if(nas_drm_kms_gpu_bo_pinned(slot,bo_handles[i])) {
+            touches_kms_image=true;
+            break;
+        }
+    ++render_exec_count;
+    if(touches_kms_image)++front_exec_count;
+    if(render_exec_count<=24U || (touches_kms_image && front_exec_count<=32U) ||
+       (render_exec_count%256U)==0U) {
+        nas_print("[TGOS EXEC GPU BO AUDIT] slot=");nas_dec(slot);
+        nas_print(" bytes=");nas_dec(req.size);
+        nas_print(" bos=");nas_dec(req.num_bo_handles);
+        nas_print(" kms_image_ref=");nas_dec(touches_kms_image?1U:0U);
+        nas_print(" submits=");nas_dec(render_exec_count);
+        nas_print(" kms_submits=");nas_dec(front_exec_count);
+        nas_print("\n");
+    }
     if(req.flags & 2U) {
         /* Original VirtIoGpu::wait_fence already proved QEMU completion.
          * The eventfd is an honest already-signaled pollable *compatibility*
