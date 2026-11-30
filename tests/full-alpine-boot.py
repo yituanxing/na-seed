@@ -9,6 +9,9 @@ import pexpect
 
 arch, work, phase = sys.argv[1:]
 xfce_mode = os.environ.get("NAS_FULL_XFCE") == "1"
+fast_desktop = os.environ.get("NAS_FAST_DESKTOP") == "1"
+if fast_desktop and (not xfce_mode or arch != "x86_64"):
+    raise SystemExit("FAST_DESKTOP requires x86_64 + original Alpine XFCE")
 work = Path(work).resolve()
 assert phase in ("install", "reboot")
 def fw(*paths):
@@ -77,99 +80,130 @@ with log.open("w") as output:
             print(f"PASS: {arch}/{phase} {name}", flush=True)
             return True
 
-        run("cat /etc/alpine-release && test -s /etc/apk/world && "
-            "test -x /usr/bin/startxfce4 && apk info -e alpine-base openrc xfce4", "ROOTFS")
-        if os.environ.get("NAS_ENABLE_M253_PROBE") == "1":
-            run("python3 /root/naseed-dac-probe.py", "REAL_NONROOT_DAC", 120)
-        # OpenRC legitimately loads built-in AF_UNIX via stock modprobe;
-        # then assert actual Linux listen(0) and record boundaries, not
-        # merely a socket() success stub.
-        run("modprobe -q unix && test -s /lib/modules/$(uname -r)/modules.builtin",
-            "UNIX_BUILTIN")
-        run("python3 /root/naseed-unix-probe.py", "UNIX_REAL_ABI", 120)
-        run("python3 /root/naseed-pidfd-probe.py", "PIDFD_WAITID_ABI", 120)
-        run("python3 /root/naseed-drm-cap-probe.py", "DRM_CAPABILITIES", 120)
-        run("python3 /root/naseed-auxv-probe.py", "ELF_REAL_AUXV_CREDENTIALS", 120)
-        run("cc -O2 -Wall -Wextra -Werror /root/naseed-siginfo-probe.c "
-            "-o /root/naseed-siginfo-probe && /root/naseed-siginfo-probe",
-            "SIGUSR1_REAL_SENDER_PID", 180)
-        run("python3 /root/naseed-devtmpfs-probe.py", "DEVTMPFS_REAL_SYMLINK_RENAME", 120)
-        run("python3 /root/naseed-kobject-probe.py", "KOBJECT_UDEV_GROUP2", 120)
-        # A failed system daemon must not conceal independent distro
-        # capability results. The final verdict still fails closed.
-        # Real unmodified Alpine eudev must enumerate physical VirtIO input
-        # before Weston's input backend starts. Do not fake ID_INPUT or
-        # --continue-without-input to suppress missing device state.
-        udev_ok = run(
-            "rc-status -a; test -L /etc/runlevels/sysinit/udev && "
-            "test -L /etc/runlevels/sysinit/udev-trigger && "
-            "grep -Eq '^[[:space:]]*nodev[[:space:]]+devtmpfs$' /proc/filesystems && "
-            "awk '$2==\"/dev\" && $3==\"devtmpfs\" {ok=1} END {exit !ok}' /proc/mounts && "
-            "rc-service udev status && "
-            "test -f /run/udev/data/c13:64 && "
-            "test -f /run/udev/data/c13:65 && "
-            "grep -qx 'E:ID_INPUT=1' /run/udev/data/c13:64 && "
-            "grep -qx 'E:ID_INPUT=1' /run/udev/data/c13:65 && "
-            "udevadm info --query=property --name=/dev/input/event0 | grep -qx 'ID_INPUT=1' && "
-            "udevadm info --query=property --name=/dev/input/event1 | grep -qx 'ID_INPUT=1' && "
-            "test \"$(grep -l '^E:ID_INPUT_KEYBOARD=1$' /run/udev/data/c13:64 /run/udev/data/c13:65 | wc -l)\" -eq 1 && "
-            "test \"$(grep -l '^E:ID_INPUT_MOUSE=1$' /run/udev/data/c13:64 /run/udev/data/c13:65 | wc -l)\" -eq 1",
-            "UDEV_REAL_DEVICE", required=False)
-        if not udev_ok:
-            # Distinguish absent live udevd, control socket IPC, failed
-            # uevent dispatch, and rules not assigning ID_INPUT. The test
-            # remains FAILED: none of this is substituted for boot-time udev.
-            run("rc-service udev status; pidof udevd || :; "
-                "ls -la /run/udev /run/udev/control /run/udev/data 2>&1; "
-                "cat /sys/devices/virtual/input/input0/event0/uevent; "
-                "cat /sys/devices/virtual/input/input0/capabilities/ev; "
-                "cat /sys/devices/virtual/input/input0/capabilities/key; "
-                "cat /sys/devices/virtual/input/input1/capabilities/rel; "
-                "timeout 8 udevadm control --ping 2>&1; true",
-                "UDEV_LIVE_STATE", 80, required=False)
-            run("timeout 12 udevadm trigger --action=add "
-                "--subsystem-match=input --verbose 2>&1; "
-                "timeout 12 udevadm settle --timeout=8 2>&1; "
-                "udevadm info --query=property --name=/dev/input/event0; "
-                "udevadm info --query=property --name=/dev/input/event1; "
-                "ls -la /run/udev/data 2>&1; true",
-                "UDEV_REAL_TRIGGER_DIAG", 80, required=False)
-            run("timeout 12 udevadm test --action=add "
-                "/sys/devices/virtual/input/input0/event0 "
-                "> /root/naseed-udev-test.log 2>&1; "
-                "tail -100 /root/naseed-udev-test.log; true",
-                "UDEV_UPSTREAM_RULE_DIAG", 80, required=False)
-        seatd_ok = run("rc-status -a; rc-service seatd status", "SEATD", required=False)
-        system_dbus_ok = run("rc-service dbus status", "SYSTEM_DBUS", required=False)
-        if not system_dbus_ok:
-            # Genuine system-daemon stderr reveals whether failure comes from
-            # nonroot credential transitions, socket ABI or configuration.
-            # Never replace upstream D-Bus with a mock or run it as root.
-            guest.sendline("timeout 8 dbus-daemon --system --nofork --nopidfile "
-                           "--print-address=1 2>&1; echo FULL_DBUS_DIAG_END")
-            guest.expect(r"\r*\nFULL_DBUS_DIAG_END\r*\n", timeout=40)
-            guest.expect(r"# ", timeout=30)
-
-        if phase == "install":
-            run("! apk info -e tree && apk add --no-network /root/offline-apk/tree-*.apk "
-                "&& apk info -e tree && tree --version", "APK_INSTALL", 300)
-            run("mkdir -p /root/native-build && cd /root/native-build && "
-                "printf '%s\\n' '#include <stdio.h>' 'int main(void) { puts(\"native installed Alpine\"); }' > main.c "
-                "&& cc -O2 main.c -o app && ./app > /root/full-rootfs-result.txt "
-                "&& grep -Fx 'native installed Alpine' /root/full-rootfs-result.txt", "NATIVE_TOOLCHAIN", 300)
-            run("git init -q /root/native-repo && git -C /root/native-repo config user.name NaSeed "
-                "&& git -C /root/native-repo config user.email naseed@example.invalid "
-                "&& cp /root/full-rootfs-result.txt /root/native-repo/result "
-                "&& git -C /root/native-repo add result && git -C /root/native-repo commit -qm initial "
-                "&& sqlite3 /root/native.db 'create table t(x); insert into t values(42);' "
-                "&& python3 -c 'import sqlite3; assert sqlite3.connect(\"/root/native.db\").execute(\"select x from t\").fetchone()==(42,)'",
-                "REAL_USERLAND", 300)
+        # Fast developer acceptance: do NOT redo apk/git/sqlite or full ABI
+        # regression on every kernel edit. These stay in the untouched final
+        # three-ISA two-boot job. Still require stock init, LightDM, Xorg,
+        # real input services, sender PID and actual compositor pixels.
+        if fast_desktop:
+            print("FAST_DESKTOP: cached original Alpine, one real x86 GUI boot", flush=True)
+            run("test -s /etc/apk/world && test -x /usr/bin/startxfce4 && "
+                "apk info -e alpine-base openrc xfce4 lightdm xorg-server thunar",
+                "FAST_ORIGINAL_ALPINE_ROOTFS", 90)
+            run("cc -O2 -Wall -Wextra -Werror /root/naseed-siginfo-probe.c "
+                "-o /root/naseed-siginfo-probe && /root/naseed-siginfo-probe",
+                "SIGUSR1_REAL_SENDER_PID", 100)
+            udev_ok = run("rc-service udev status && "
+                          "test -f /run/udev/data/c13:64 && "
+                          "test -f /run/udev/data/c13:65",
+                          "FAST_STOCK_UDEV_INPUT", 100, required=False)
+            seatd_ok = run("rc-service seatd status", "FAST_STOCK_SEATD",
+                           80, required=False)
+            system_dbus_ok = run("rc-service dbus status", "FAST_STOCK_DBUS",
+                                 80, required=False)
+            elogind_ok = run("rc-service elogind status", "FAST_STOCK_ELOGIND",
+                             80, required=False)
+            polkit_ok = run("rc-service polkit status", "FAST_STOCK_POLKIT",
+                            80, required=False)
+            if not elogind_ok or not polkit_ok:
+                run("rc-status -a; rc-service elogind status; "
+                    "rc-service polkit status; "
+                    "cat /etc/pam.d/lightdm-autologin 2>/dev/null; "
+                    "tail -80 /var/log/messages 2>/dev/null; true",
+                    "FAST_REAL_SESSION_SERVICE_DIAG", 100, required=False)
         else:
-            run("apk info -e tree && tree --version && /root/native-build/app "
-                "&& git -C /root/native-repo fsck --full && "
-                "test \"$(sqlite3 /root/native.db 'select x from t')\" = 42 "
-                "&& grep -Fx 'native installed Alpine' /root/full-rootfs-result.txt", "PERSISTENCE", 180)
-
+            run("cat /etc/alpine-release && test -s /etc/apk/world && "
+                "test -x /usr/bin/startxfce4 && apk info -e alpine-base openrc xfce4", "ROOTFS")
+            if os.environ.get("NAS_ENABLE_M253_PROBE") == "1":
+                run("python3 /root/naseed-dac-probe.py", "REAL_NONROOT_DAC", 120)
+            # OpenRC legitimately loads built-in AF_UNIX via stock modprobe;
+            # then assert actual Linux listen(0) and record boundaries, not
+            # merely a socket() success stub.
+            run("modprobe -q unix && test -s /lib/modules/$(uname -r)/modules.builtin",
+                "UNIX_BUILTIN")
+            run("python3 /root/naseed-unix-probe.py", "UNIX_REAL_ABI", 120)
+            run("python3 /root/naseed-pidfd-probe.py", "PIDFD_WAITID_ABI", 120)
+            run("python3 /root/naseed-drm-cap-probe.py", "DRM_CAPABILITIES", 120)
+            run("python3 /root/naseed-auxv-probe.py", "ELF_REAL_AUXV_CREDENTIALS", 120)
+            run("cc -O2 -Wall -Wextra -Werror /root/naseed-siginfo-probe.c "
+                "-o /root/naseed-siginfo-probe && /root/naseed-siginfo-probe",
+                "SIGUSR1_REAL_SENDER_PID", 180)
+            run("python3 /root/naseed-devtmpfs-probe.py", "DEVTMPFS_REAL_SYMLINK_RENAME", 120)
+            run("python3 /root/naseed-kobject-probe.py", "KOBJECT_UDEV_GROUP2", 120)
+            # A failed system daemon must not conceal independent distro
+            # capability results. The final verdict still fails closed.
+            # Real unmodified Alpine eudev must enumerate physical VirtIO input
+            # before Weston's input backend starts. Do not fake ID_INPUT or
+            # --continue-without-input to suppress missing device state.
+            udev_ok = run(
+                "rc-status -a; test -L /etc/runlevels/sysinit/udev && "
+                "test -L /etc/runlevels/sysinit/udev-trigger && "
+                "grep -Eq '^[[:space:]]*nodev[[:space:]]+devtmpfs$' /proc/filesystems && "
+                "awk '$2==\"/dev\" && $3==\"devtmpfs\" {ok=1} END {exit !ok}' /proc/mounts && "
+                "rc-service udev status && "
+                "test -f /run/udev/data/c13:64 && "
+                "test -f /run/udev/data/c13:65 && "
+                "grep -qx 'E:ID_INPUT=1' /run/udev/data/c13:64 && "
+                "grep -qx 'E:ID_INPUT=1' /run/udev/data/c13:65 && "
+                "udevadm info --query=property --name=/dev/input/event0 | grep -qx 'ID_INPUT=1' && "
+                "udevadm info --query=property --name=/dev/input/event1 | grep -qx 'ID_INPUT=1' && "
+                "test \"$(grep -l '^E:ID_INPUT_KEYBOARD=1$' /run/udev/data/c13:64 /run/udev/data/c13:65 | wc -l)\" -eq 1 && "
+                "test \"$(grep -l '^E:ID_INPUT_MOUSE=1$' /run/udev/data/c13:64 /run/udev/data/c13:65 | wc -l)\" -eq 1",
+                "UDEV_REAL_DEVICE", required=False)
+            if not udev_ok:
+                # Distinguish absent live udevd, control socket IPC, failed
+                # uevent dispatch, and rules not assigning ID_INPUT. The test
+                # remains FAILED: none of this is substituted for boot-time udev.
+                run("rc-service udev status; pidof udevd || :; "
+                    "ls -la /run/udev /run/udev/control /run/udev/data 2>&1; "
+                    "cat /sys/devices/virtual/input/input0/event0/uevent; "
+                    "cat /sys/devices/virtual/input/input0/capabilities/ev; "
+                    "cat /sys/devices/virtual/input/input0/capabilities/key; "
+                    "cat /sys/devices/virtual/input/input1/capabilities/rel; "
+                    "timeout 8 udevadm control --ping 2>&1; true",
+                    "UDEV_LIVE_STATE", 80, required=False)
+                run("timeout 12 udevadm trigger --action=add "
+                    "--subsystem-match=input --verbose 2>&1; "
+                    "timeout 12 udevadm settle --timeout=8 2>&1; "
+                    "udevadm info --query=property --name=/dev/input/event0; "
+                    "udevadm info --query=property --name=/dev/input/event1; "
+                    "ls -la /run/udev/data 2>&1; true",
+                    "UDEV_REAL_TRIGGER_DIAG", 80, required=False)
+                run("timeout 12 udevadm test --action=add "
+                    "/sys/devices/virtual/input/input0/event0 "
+                    "> /root/naseed-udev-test.log 2>&1; "
+                    "tail -100 /root/naseed-udev-test.log; true",
+                    "UDEV_UPSTREAM_RULE_DIAG", 80, required=False)
+            seatd_ok = run("rc-status -a; rc-service seatd status", "SEATD", required=False)
+            system_dbus_ok = run("rc-service dbus status", "SYSTEM_DBUS", required=False)
+            if not system_dbus_ok:
+                # Genuine system-daemon stderr reveals whether failure comes from
+                # nonroot credential transitions, socket ABI or configuration.
+                # Never replace upstream D-Bus with a mock or run it as root.
+                guest.sendline("timeout 8 dbus-daemon --system --nofork --nopidfile "
+                               "--print-address=1 2>&1; echo FULL_DBUS_DIAG_END")
+                guest.expect(r"\r*\nFULL_DBUS_DIAG_END\r*\n", timeout=40)
+                guest.expect(r"# ", timeout=30)
+    
+            if phase == "install":
+                run("! apk info -e tree && apk add --no-network /root/offline-apk/tree-*.apk "
+                    "&& apk info -e tree && tree --version", "APK_INSTALL", 300)
+                run("mkdir -p /root/native-build && cd /root/native-build && "
+                    "printf '%s\\n' '#include <stdio.h>' 'int main(void) { puts(\"native installed Alpine\"); }' > main.c "
+                    "&& cc -O2 main.c -o app && ./app > /root/full-rootfs-result.txt "
+                    "&& grep -Fx 'native installed Alpine' /root/full-rootfs-result.txt", "NATIVE_TOOLCHAIN", 300)
+                run("git init -q /root/native-repo && git -C /root/native-repo config user.name NaSeed "
+                    "&& git -C /root/native-repo config user.email naseed@example.invalid "
+                    "&& cp /root/full-rootfs-result.txt /root/native-repo/result "
+                    "&& git -C /root/native-repo add result && git -C /root/native-repo commit -qm initial "
+                    "&& sqlite3 /root/native.db 'create table t(x); insert into t values(42);' "
+                    "&& python3 -c 'import sqlite3; assert sqlite3.connect(\"/root/native.db\").execute(\"select x from t\").fetchone()==(42,)'",
+                    "REAL_USERLAND", 300)
+            else:
+                run("apk info -e tree && tree --version && /root/native-build/app "
+                    "&& git -C /root/native-repo fsck --full && "
+                    "test \"$(sqlite3 /root/native.db 'select x from t')\" = 42 "
+                    "&& grep -Fx 'native installed Alpine' /root/full-rootfs-result.txt", "PERSISTENCE", 180)
+    
         # Full acceptance remains fail-closed, but a genuine compositor
         # failure must not suppress independent ext4 shutdown/reboot coverage.
         gui_failures = []
@@ -183,15 +217,24 @@ with log.open("w") as output:
                 run("test -f /usr/share/xsessions/xfce.desktop && "
                     "apk info -e xfce4 lightdm xorg-server && "
                     "test -x /usr/bin/startxfce4", "STOCK_XFCE_PACKAGES")
+                session_limit = 90 if fast_desktop else 180
                 session_ok = run(
-                    "for i in $(seq 1 180); do "
+                    f"for i in $(seq 1 {session_limit}); do "
                     "if pidof xfce4-session >/dev/null && "
                     "pidof xfwm4 >/dev/null && "
                     "pidof xfdesktop >/dev/null && "
-                    "pidof xfce4-panel >/dev/null; then break; fi; sleep 1; done; "
-                    "pidof xfce4-session && pidof xfwm4 && "
+                    "pidof xfce4-panel >/dev/null; then break; fi; "
+                    # Early observation of an actual upstream session exit is
+                    # more informative than polling four absent processes for
+                    # another 90 seconds. Only the developer lane short-circuits.
+                    + ("if grep -Eq 'Session pid=[0-9]+: Exited with return value [1-9]' "
+                       "/var/log/lightdm/lightdm.log; then "
+                       "echo FAST_XFCE_AUTLOGIN_FAILED; break; fi; "
+                       if fast_desktop else "")
+                    + "sleep 1; done; pidof xfce4-session && pidof xfwm4 && "
                     "pidof xfdesktop && pidof xfce4-panel",
-                    "STOCK_XFCE_SESSION", 400, required=False)
+                    "STOCK_XFCE_SESSION", 180 if fast_desktop else 400,
+                    required=False)
                 if not lightdm_ok or not session_ok:
                     run("rc-status -a; ps -ef | grep -E 'lightdm|Xorg|xfce' ; "
                         "ls -l /dev/tty0 /dev/tty1 /dev/tty7 /dev/dri/card0 2>&1; "
@@ -199,6 +242,40 @@ with log.open("w") as output:
                         "/var/log/lightdm/x-0.log /var/log/Xorg.0.log "
                         "/home/desktop/.xsession-errors 2>/dev/null; true",
                         "STOCK_XFCE_DIAG", 100, required=False)
+                    if fast_desktop:
+                        # LightDM has already authenticated and launched its
+                        # original session wrapper. Capture the REAL user
+                        # session error and wrapper script as-is. Do not
+                        # substitute a fake session or suppress failure.
+                        run(
+                            "echo XFCE_DEBUG_ACCOUNT; getent passwd desktop; "
+                            "echo XFCE_DEBUG_LOGIN_DAEMONS; "
+                            "rc-service elogind status; rc-service polkit status; "
+                            "cat /etc/pam.d/lightdm-autologin 2>/dev/null; "
+                            "id desktop; ls -ld /home/desktop; ls -la /home/desktop; "
+                            "echo XFCE_DEBUG_WRAPPERS; "
+                            "for f in /usr/bin/lightdm-session /etc/lightdm/Xsession "
+                            "/usr/bin/startxfce4; do "
+                            "if test -f \"$f\"; then ls -l \"$f\"; "
+                            "head -65 \"$f\"; fi; done; "
+                            "echo XFCE_DEBUG_USER_LOGS; "
+                            "find /home/desktop /var/log/lightdm -maxdepth 3 "
+                            "-type f -name '*session*' -o -name '*error*' "
+                            "2>/dev/null; "
+                            "for f in /home/desktop/.xsession-errors "
+                            "/home/desktop/.cache/lightdm/log/xsession-errors "
+                            "/var/log/lightdm/seat0-greeter.log; do "
+                            "if test -f \"$f\"; then "
+                            "echo XFCE_FILE=\"$f\"; tail -160 \"$f\"; fi; "
+                            "done; echo XFCE_DEBUG_END; true",
+                            "FAST_XFCE_USER_SESSION_DIAG", 110, required=False)
+                    if fast_desktop:
+                        # Always run the unchanged distro command as the real
+                        # desktop UID and preserve stderr; these are diagnostics
+                        # only and NEVER satisfy the GUI acceptance gate.
+                        run("sh /root/naseed-xfce-diagnose.sh",
+                            "FAST_REAL_XFCE_EXEC_DIAG", 140,
+                            required=False)
                     raise RuntimeError("original Alpine LightDM/Xfce session did not start")
                 run("su desktop -c 'DISPLAY=:0 XAUTHORITY=/home/desktop/.Xauthority "
                     "xprop -root _NET_SUPPORTING_WM_CHECK' >/root/xfce-wm.log 2>&1 "
@@ -208,11 +285,12 @@ with log.open("w") as output:
                     "su desktop -c 'DISPLAY=:0 XAUTHORITY=/home/desktop/.Xauthority "
                     "thunar /home/desktop' >/root/xfce-thunar.log 2>&1 &")
                 guest.expect(r"# ")
-                run("for i in $(seq 1 120); do pidof thunar >/dev/null "
+                thunar_limit = 60 if fast_desktop else 120
+                run(f"for i in $(seq 1 {thunar_limit}); do pidof thunar >/dev/null "
                     "&& break; sleep 1; done; pidof thunar",
-                    "STOCK_XFCE_THUNAR", 260)
-                for _ in range(120):
-                    time.sleep(1)
+                    "STOCK_XFCE_THUNAR", 135 if fast_desktop else 260)
+                for _ in range(45 if fast_desktop else 120):
+                    time.sleep(2 if fast_desktop else 1)
                     after = screenshot("xfce-desktop")
                     sample = range(0, len(after), 3*37)
                     colors = len({after[i:i+3] for i in sample})

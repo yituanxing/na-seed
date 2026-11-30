@@ -15,25 +15,33 @@ fi
 root="$work/root"
 mkdir -p "$work"
 version=3.23.7
-archive="alpine-minirootfs-$version-$arch.tar.gz"
-url="https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/$arch/$archive"
-curl -fLsS --retry 3 -o "$work/$archive" "$url"
-curl -fLsS --retry 3 -o "$work/$archive.sha256" "$url.sha256"
-(cd "$work" && sha256sum -c "$archive.sha256")
-# Execute Alpine's own apk and package hooks under a real Linux container
-# of the target ISA. No --no-scripts, patched packages or guest helper ELF.
-tag="naseed-full-alpine:$arch"
-docker import --platform "$platform" "$work/$archive" "$tag" >/dev/null
-if [ "${NAS_FULL_XFCE:-0}" = 1 ]; then
-    cid=$(docker create --platform "$platform" --env NAS_FULL_XFCE=1 "$tag" /bin/sh /root/install-profile.sh)
+# The fast feedback lane is the SAME unmodified upstream Alpine installed
+# with apk/setup-desktop xfce.  Cache only the pre-boot installed export keyed
+# by Alpine release, target ISA and install-profile hash in GitHub Actions.
+# Never cache a dirty post-boot disk, and never reuse the cached export in the
+# normal three-architecture final acceptance.
+if [ "${NAS_FAST_DESKTOP:-0}" = 1 ] && [ -s "$work/installed-root.tar" ]; then
+    echo "PASS: x86 fast desktop restoring original Alpine installed-root.tar"
 else
-    cid=$(docker create --platform "$platform" "$tag" /bin/sh /root/install-profile.sh)
+    archive="alpine-minirootfs-$version-$arch.tar.gz"
+    url="https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/$arch/$archive"
+    curl -fLsS --retry 3 -o "$work/$archive" "$url"
+    curl -fLsS --retry 3 -o "$work/$archive.sha256" "$url.sha256"
+    (cd "$work" && sha256sum -c "$archive.sha256")
+    # Execute Alpine's genuine APK hooks. No patched init, packages or shims.
+    tag="naseed-full-alpine:$arch"
+    docker import --platform "$platform" "$work/$archive" "$tag" >/dev/null
+    if [ "${NAS_FULL_XFCE:-0}" = 1 ]; then
+        cid=$(docker create --platform "$platform" --env NAS_FULL_XFCE=1 "$tag" /bin/sh /root/install-profile.sh)
+    else
+        cid=$(docker create --platform "$platform" "$tag" /bin/sh /root/install-profile.sh)
+    fi
+    trap 'docker rm -f "$cid" >/dev/null 2>&1 || :' EXIT
+    docker cp tests/full-alpine-install.sh "$cid:/root/install-profile.sh"
+    docker start -a "$cid"
+    test "$(docker inspect -f '{{.State.ExitCode}}' "$cid")" = 0
+    docker export "$cid" > "$work/installed-root.tar"
 fi
-trap 'docker rm -f "$cid" >/dev/null 2>&1 || :' EXIT
-docker cp tests/full-alpine-install.sh "$cid:/root/install-profile.sh"
-docker start -a "$cid"
-test "$(docker inspect -f '{{.State.ExitCode}}' "$cid")" = 0
-docker export "$cid" > "$work/installed-root.tar"
 sudo rm -rf "$root"
 mkdir -p "$root"
 sudo tar --numeric-owner -xf "$work/installed-root.tar" -C "$root"
@@ -63,6 +71,7 @@ sudo install -m 0755 tests/full-alpine-pidfd-probe.py "$root/root/naseed-pidfd-p
 sudo install -m 0755 tests/full-alpine-drm-cap-probe.py "$root/root/naseed-drm-cap-probe.py"
 sudo install -m 0755 tests/full-alpine-auxv-probe.py "$root/root/naseed-auxv-probe.py"
 sudo install -m 0644 tests/full-alpine-siginfo-probe.c "$root/root/naseed-siginfo-probe.c"
+sudo install -m 0755 tests/full-alpine-xfce-diagnose.sh "$root/root/naseed-xfce-diagnose.sh"
 sudo install -m 0755 tests/full-alpine-devtmpfs-probe.py "$root/root/naseed-devtmpfs-probe.py"
 sudo install -m 0755 tests/full-alpine-kobject-probe.py "$root/root/naseed-kobject-probe.py"
 printf 'naseed-alpine\n' | sudo tee "$root/etc/hostname" >/dev/null
@@ -71,7 +80,7 @@ printf 'naseed-alpine\n' | sudo tee "$root/etc/hostname" >/dev/null
 for entry in \
     sysinit/devfs sysinit/dmesg sysinit/udev sysinit/udev-trigger \
     sysinit/udev-settle boot/hostname boot/bootmisc boot/localmount \
-    default/seatd default/dbus; do
+    default/dbus default/elogind default/polkit default/seatd; do
     level=${entry%/*}
     service=${entry#*/}
     test -x "$root/etc/init.d/$service" || {
@@ -82,7 +91,13 @@ for entry in \
     sudo ln -sfn "/etc/init.d/$service" "$root/etc/runlevels/$entry"
     test -L "$root/etc/runlevels/$entry"
 done
-echo "PASS: original Alpine sysinit/boot/default service symlinks staged"
+# Start Alpine's unmodified elogind/polkit session daemons through real
+# OpenRC. Both packages are installed by the official setup-desktop profile;
+# without a running org.freedesktop.login1, LightDM PAM can't establish the
+# native nonroot desktop session (system-bus activation returns EPERM).
+test -L "$root/etc/runlevels/default/elogind"
+test -L "$root/etc/runlevels/default/polkit"
+echo "PASS: original Alpine OpenRC desktop session services staged"
 sudo cat "$root/root/installed-package-manifest.txt" > "$work/packages.txt"
 sudo cat "$root/etc/apk/world" > "$work/apk-world.txt"
 test "$(wc -l < "$work/packages.txt")" -gt 100
@@ -108,9 +123,12 @@ if [ "$arch" = x86_64 ]; then
     xorriso -as mkisofs -R -r -J --efi-boot boot/limine/limine-uefi-cd.bin \
         --efi-boot-part --efi-boot-image -o "$work/boot.iso" "$out/iso"
     # Match the proven M191 x86 partition layout.
+    # Must be a fresh sparse file. The following dd skips zero-filled blocks;
+    # retaining a previous disk would leave stale ext4 bytes behind the holes.
+    rm -f "$work/root.img"
     truncate -s 3074M "$work/root.img"
     printf 'label: dos\nunit: sectors\n\nstart=4096, type=83\n' | sfdisk "$work/root.img"
-    dd if="$disk" of="$work/root.img" bs=1M seek=2 conv=notrunc,fsync status=none
+    dd if="$disk" of="$work/root.img" bs=1M seek=2 conv=notrunc,sparse,fsync status=none
 else
     make ARCH="$arch" kernel
     sh tests/native-boot.sh "$arch"
@@ -124,6 +142,10 @@ else
     printf 'timeout: 0\n/NaSeed\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: naseed.realtime=%s naseed.argv=/sbin/init\n    module_path: boot():/boot/rescue.cpio\n    dtb_path: boot():/boot/qemu-virt.dtb\n' "$(date -u +%s)" > "$work/limine.conf"
     mcopy -o -i "$work/boot-efi.img" "$work/limine.conf" ::/boot/limine/limine.conf
 fi
+# The default full acceptance always performs both original Alpine boots.
+# NAS_FAST_DESKTOP=1 is a SEPARATE x86-only developer lane: it still boots
+# the genuine distro, checks real userland and desktop pixels, then ends
+# after a clean first shutdown; dirty-disk persistence is final-lane only.
 # Both original Alpine boots always run: a compositor failure on the first
 # boot cannot conceal APK/GCC/Git/SQLite persistence on the second.
 # Retain the failure verdict and never repair a dirty ext4 behind QEMU.
@@ -136,6 +158,12 @@ for phase in install reboot; do
     else
         echo "FAIL: $arch $phase full original Alpine guest acceptance" >&2
         failed=1
+    fi
+    if [ "${NAS_FAST_DESKTOP:-0}" = 1 ]; then
+        # The guest test has already required actual desktop+Thunar pixels,
+        # a real Alpine poweroff and ext4 unmount; no stale reboot checks.
+        echo "FAST_DESKTOP_RESULT: $arch $phase exit=$failed"
+        break
     fi
     if [ "$arch" = x86_64 ]; then
         dd if="$work/root.img" of="$disk" bs=1M skip=2 status=none
@@ -157,4 +185,8 @@ for phase in install reboot; do
     fi
 done
 test "$failed" -eq 0
-echo "PASS: $arch installed Alpine complete profile booted, apk/desktop/toolchain and reboot verified"
+if [ "${NAS_FAST_DESKTOP:-0}" = 1 ]; then
+    echo "PASS: $arch FAST original Alpine Xfce, Thunar, real VirGL pixels, clean shutdown"
+else
+    echo "PASS: $arch installed Alpine complete profile booted, apk/desktop/toolchain and reboot verified"
+fi
