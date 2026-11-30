@@ -31,6 +31,35 @@ jobs:
             xvfb xauth x11-apps x11-utils imagemagick
           rustup toolchain install nightly-2026-11-13 --profile minimal \
             --component rust-src --target x86_64-unknown-none
+      - name: Build matching upstream VirGL renderer with actionable host diagnostics
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The Ubuntu release libvirglrenderer is compiled with NDEBUG:
+          # VREND_DEBUG=cmd,khr and VIRGL_LOG_FILE alone produced no log.
+          # Build the SAME Ubuntu source package with NDEBUG disabled,
+          # preserving the original Void guest and strict KMS pixel gate.
+          cat <<'SOURCES' | sudo tee /etc/apt/sources.list.d/naseed-virgl-debug.sources
+          Types: deb-src
+          URIs: http://archive.ubuntu.com/ubuntu/
+          Suites: noble noble-updates
+          Components: main universe
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          SOURCES
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get build-dep -y virglrenderer
+          sudo apt-get install -y --no-install-recommends meson ninja-build pkg-config
+          mkdir -p build/void-xfce/x86_64/virgl-debug
+          cd build/void-xfce/x86_64/virgl-debug
+          apt-get source virglrenderer
+          src=$(find . -maxdepth 1 -type d -name 'virglrenderer-*' | sort | head -n1)
+          test -n "$src"
+          meson setup "$src/_naseed_debug" "$src" --buildtype=debug -Db_ndebug=false -Dprefix=/usr/local
+          meson compile -C "$src/_naseed_debug" -j 2
+          sudo meson install -C "$src/_naseed_debug"
+          sudo ldconfig
+          echo VOID_VIRGL_DEBUG_BINARY_LOADED
+          ldd "$(command -v qemu-system-x86_64)" | grep -E 'virglrenderer|libepoxy'
       - name: Enable KVM acceleration when the hosted x86 runner exposes it
         shell: bash
         run: |
