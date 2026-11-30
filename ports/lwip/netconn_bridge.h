@@ -8,10 +8,11 @@
  * buffers, the sole native worker executes upstream lwIP API calls, and the
  * caller observes completion later through its owned File description.
  * This module deliberately contains no FD table or Linux sockaddr parser. */
-/* Exactly one async bridge identity per system-wide OpenFile slot;
- * all ids/accept leases already store slot in uint16_t, so 256 is safe.
- * The C bridge asserts equality with NAS_OPEN_FILE_LIMIT at compile time. */
-#define NAS_LWIP_BRIDGE_SLOTS 256U
+/* Exactly one async bridge identity per system-wide OpenFile slot.
+ * Native bridge IDs and accept leases already use uint16_t slot identity;
+ * keep the bridge's own index domain aligned with the 512-File owner.
+ * The C bridge enforces this invariance at compile time. */
+#define NAS_LWIP_BRIDGE_SLOTS 512U
 #define NAS_LWIP_BRIDGE_ACTIVE_LIMIT 32U /* matches lwIP MEMP_NUM_NETCONN */
 #define NAS_LWIP_BRIDGE_QUEUE 8U /* bounded native work queue, not socket count */
 #define NAS_LWIP_BRIDGE_DATA 512U
