@@ -42,6 +42,7 @@ def sample_changed(after):
     return colors, changed
 
 errors = []
+authenticated = False
 with (work / "void-serial.log").open("w") as log:
     guest = pexpect.spawn("qemu-system-x86_64", args, encoding="utf-8",
                           codec_errors="replace", timeout=120)
@@ -54,6 +55,7 @@ with (work / "void-serial.log").open("w") as log:
         guest.expect("Password:", timeout=30)
         guest.sendline("naseed-ci-only")
         guest.expect(r"[#] ", timeout=60)
+        authenticated = True
 
         def run(command, tag, timeout=100, required=True):
             guest.sendline(command + "; rc=$?; printf '\\nVOID_STEP_" + tag +
@@ -109,7 +111,10 @@ with (work / "void-serial.log").open("w") as log:
             except Exception:
                 pass
     finally:
-        if guest.isalive():
+        # A serial login failure means the guest cannot execute a shell
+        # poweroff. Do not burn another 120 seconds by writing that word
+        # into agetty's username field; disk is ephemeral and never cached.
+        if guest.isalive() and authenticated:
             try:
                 guest.sendline("poweroff")
                 guest.expect(r"\[LWEXT4 GUEST\] clean upstream unmount and durable flush",
