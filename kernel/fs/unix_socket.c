@@ -25,7 +25,8 @@ struct socket_rights {
 struct local_socket {
     unsigned state;
     struct nas_vfs_path bound;
-    uint32_t owner_pid,peer_pid,peer_uid,peer_gid;
+    uint32_t owner_pid,owner_uid,owner_gid;
+    uint32_t peer_pid,peer_uid,peer_gid;
     bool has_peer;
     unsigned first,count,backlog,queue[NAS_UNIX_BACKLOG];
     uint8_t name[109],peer_name[109];
@@ -153,6 +154,8 @@ int nas_unix_socket_init(unsigned slot) {
     if(rc)return rc;
     s->state=SOCK_NEW;
     s->owner_pid=(uint32_t)nas_current_task->tgid;
+    s->owner_uid=nas_current_task->credentials.euid;
+    s->owner_gid=nas_current_task->credentials.egid;
     return 0;
 }
 int nas_unix_socket_pair_ready(unsigned first,unsigned second) {
@@ -162,11 +165,18 @@ int nas_unix_socket_pair_ready(unsigned first,unsigned second) {
     rc=socket_alloc(second,&b);
     if(rc)return rc; /* Caller closes both Files; first allocation is owned. */
     uint32_t pid=(uint32_t)nas_current_task->tgid;
+    uint32_t uid=nas_current_task->credentials.euid;
+    uint32_t gid=nas_current_task->credentials.egid;
+    /* Linux SO_PEERCRED snapshots both real socketpair endpoints at
+     * creation. Neither peer is privileged merely because the caller can
+     * fork or hand the descriptor to a different task later. */
     *a=(struct local_socket){
-        .state=SOCK_CONNECTED,.owner_pid=pid,.peer_pid=pid,.has_peer=true
+        .state=SOCK_CONNECTED,.owner_pid=pid,.owner_uid=uid,.owner_gid=gid,
+        .peer_pid=pid,.peer_uid=uid,.peer_gid=gid,.has_peer=true
     };
     *b=(struct local_socket){
-        .state=SOCK_CONNECTED,.owner_pid=pid,.peer_pid=pid,.has_peer=true
+        .state=SOCK_CONNECTED,.owner_pid=pid,.owner_uid=uid,.owner_gid=gid,
+        .peer_pid=pid,.peer_uid=uid,.peer_gid=gid,.has_peer=true
     };
     return 0;
 }
@@ -240,6 +250,8 @@ int nas_unix_socket_listen(unsigned slot,unsigned backlog) {
                              backlog ? backlog : 1U;
     socket_at(slot)->state=SOCK_LISTEN;
     socket_at(slot)->owner_pid=(uint32_t)nas_current_task->tgid;
+    socket_at(slot)->owner_uid=nas_current_task->credentials.euid;
+    socket_at(slot)->owner_gid=nas_current_task->credentials.egid;
     return 0;
 }
 static int connect_listener(unsigned slot,unsigned listener) {
@@ -260,9 +272,16 @@ static int connect_listener(unsigned slot,unsigned listener) {
     };
     nas_open_files[peer].private.provider=peer_socket;
     uint32_t client_pid=(uint32_t)nas_current_task->tgid;
+    uint32_t client_uid=nas_current_task->credentials.euid;
+    uint32_t client_gid=nas_current_task->credentials.egid;
+    /* SO_PEERCRED on accept reports the connecting task's immutable
+     * credentials, not root. The listener's own identity is captured at
+     * listen time; every accepted client gets its own credential snapshot. */
     *peer_socket=(struct local_socket){
         .state=SOCK_CONNECTED,.owner_pid=s->owner_pid,
-        .peer_pid=client_pid,.has_peer=true
+        .owner_uid=s->owner_uid,.owner_gid=s->owner_gid,
+        .peer_pid=client_pid,.peer_uid=client_uid,.peer_gid=client_gid,
+        .has_peer=true
     };
     /* Accepted endpoints inherit the address, not ownership of the bind. */
     memcpy(peer_socket->name,s->name,s->name_len);
@@ -272,8 +291,8 @@ static int connect_listener(unsigned slot,unsigned listener) {
     client->peer_name_len=s->name_len;
     client->state=SOCK_CONNECTED;
     client->peer_pid=s->owner_pid;
-    client->peer_uid=0;
-    client->peer_gid=0;
+    client->peer_uid=s->owner_uid;
+    client->peer_gid=s->owner_gid;
     client->has_peer=true;
     s->queue[(s->first+s->count)%NAS_UNIX_BACKLOG]=peer;
     s->count++;
