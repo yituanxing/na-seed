@@ -310,27 +310,32 @@ static uint64_t drm_cap(uint64_t user_arg,bool is_render) {
     /* Report the actual GEM allocation and completion-clock semantics.
      * PAGE_FLIP events use the architecture's monotonic nanosecond clock. */
     switch(cap.capability) {
-    case 0x01U: /* DRM_CAP_DUMB_BUFFER */
+    case 0x01U: /* DRM_CAP_DUMB_BUFFER: Boolean, never a PRIME bitmask. */
+        /* Only card0 owns CPU dumb GEM and modesetting; renderD128 does not. */
+        cap.value=is_render?0U:1U;
+        break;
+    case 0x05U: /* DRM_CAP_PRIME: IMPORT=1 | EXPORT=2. */
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+        /* The real imported TGOSKits GPU owner handles PRIME on both nodes.
+         * Never copy this capability into unrelated DRM_GET_CAP queries. */
+        cap.value=3U;
+#else
+        cap.value=0U;
+#endif
+        break;
+    case 0x06U: /* DRM_CAP_TIMESTAMP_MONOTONIC */
+        cap.value=1U;
+        break;
     case 0x02U: /* DRM_CAP_VBLANK_HIGH_CRTC */
     case 0x03U: /* DRM_CAP_DUMB_PREFERRED_DEPTH */
     case 0x04U: /* DRM_CAP_DUMB_PREFER_SHADOW */
-    case 0x05U: /* DRM_CAP_PRIME */
-#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
-        /* Linux PRIME import/export now uses a genuine FD File, imported
-         * GEM object pin, and the original TGOSKits GPU owner. Never
-         * advertise for non-owner builds or software-only DRM. */
-        cap.value=3U; /* DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT */
-        break;
-#endif
-    case 0x06U: /* DRM_CAP_TIMESTAMP_MONOTONIC */
     case 0x07U: /* DRM_CAP_ASYNC_PAGE_FLIP */
     case 0x10U: /* DRM_CAP_ADDFB2_MODIFIERS */
     case 0x11U: /* DRM_CAP_PAGE_FLIP_TARGET */
     case 0x12U: /* DRM_CAP_CRTC_IN_VBLANK_EVENT */
     case 0x13U: /* DRM_CAP_SYNCOBJ */
     case 0x14U: /* DRM_CAP_SYNCOBJ_TIMELINE */
-        cap.value=(cap.capability==0x06U ||
-                   (!is_render && cap.capability==0x01U)) ? 1U : 0U;
+        cap.value=0U;
         break;
     case 0x08U: /* DRM_CAP_CURSOR_WIDTH */
     case 0x09U: /* DRM_CAP_CURSOR_HEIGHT */

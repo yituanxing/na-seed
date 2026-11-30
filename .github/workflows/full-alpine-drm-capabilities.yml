@@ -1,0 +1,59 @@
+name: Original Alpine Xfce with corrected DRM caps on three ISAs
+on:
+  push:
+    branches:
+      - experiment/alpine-drm-capabilities-20261130
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  NAS_FULL_XFCE: "1"
+concurrency:
+  group: full-alpine-drmcap-xfce-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  installed-alpine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            rust_target: x86_64-unknown-none
+          - arch: aarch64
+            rust_target: aarch64-unknown-none
+          - arch: riscv64
+            rust_target: riscv64imac-unknown-none-elf
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install original QEMU firmware GPU and cross-user emulation
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends git clang lld make binutils curl \
+            python3 python3-pexpect cpio xorriso qemu-system-x86 qemu-system-arm qemu-system-misc \
+            qemu-system-gui qemu-user-static binfmt-support qemu-efi-aarch64 qemu-efi-riscv64 \
+            ipxe-qemu ovmf dosfstools mtools e2fsprogs fdisk openssl libvirglrenderer1 \
+            libegl1 libgl1-mesa-dri libgl1 xvfb xauth x11-apps imagemagick
+          sudo update-binfmts --enable
+          rustup toolchain install nightly-2026-11-13 --profile minimal \
+            --component rust-src --target ${{ matrix.rust_target }}
+      - name: Syntax validation
+        run: |
+          sh -n tests/full-alpine-install.sh
+          sh -n tests/full-alpine-rootfs.sh
+          python3 -m py_compile tests/full-alpine-drm-cap-probe.py tests/full-alpine-pidfd-probe.py tests/full-alpine-boot.py tests/full-alpine-dac-probe.py tests/full-alpine-devtmpfs-probe.py tests/full-alpine-kobject-probe.py
+      - name: Install original Alpine with official APK hooks, boot and use real rootfs twice
+        run: sh tests/full-alpine-rootfs.sh "${{ matrix.arch }}"
+      - name: Preserve real installed package inventory and execution evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: drmcap-xfce-alpine-${{ matrix.arch }}
+          path: |
+            build/full-alpine-xfce/${{ matrix.arch }}/packages.txt
+            build/full-alpine-xfce/${{ matrix.arch }}/apk-world.txt
+            build/full-alpine-xfce/${{ matrix.arch }}/*-serial.log
+            build/full-alpine-xfce/${{ matrix.arch }}/*.xwd
+            build/full-alpine-xfce/${{ matrix.arch }}/result-*.txt
+          if-no-files-found: ignore
