@@ -602,7 +602,7 @@ int nas_vfs_mount_snapshot(unsigned ordinal,
  * The provider commits actual backing-store RO/RW mode first; only then
  * does VFS publish the same mode to all inode/open-file owners. */
 int nas_vfs_remount_root(const char *linux_fstype,bool read_only) {
-    if(!linux_fstype || !*linux_fstype)return -EINVAL;
+    if(linux_fstype && !*linux_fstype)return -EINVAL;
     ensure_defaults();
     for(unsigned i=0;i<mount_slots;i++) {
         struct mount_slot *slot=mount_slot_at(i);
@@ -610,7 +610,7 @@ int nas_vfs_remount_root(const char *linux_fstype,bool read_only) {
         struct nas_vfs_mount *mounted=&slot->superblock;
         const char *name=mounted->type->linux_fstype ?
                          mounted->type->linux_fstype : mounted->type->name;
-        if(strcmp(name,linux_fstype))return -EINVAL;
+        if(linux_fstype && strcmp(name,linux_fstype))return -EINVAL;
         if(!mounted->type->remount)return -EOPNOTSUPP;
         if(!read_only && mounted->type->read_only)return -EROFS;
         if(mounted->read_only==read_only)return 0;
