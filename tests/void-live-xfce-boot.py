@@ -30,12 +30,11 @@ def screenshot(stage):
     path = work / (stage + ".xwd")
     subprocess.run(["xwd", "-root", "-screen", "-silent", "-out", str(path)],
                    check=True, timeout=30)
-    # Decode the actual Xvfb XWD pixel format, not the generic ImageMagick
-    # conversion. This host X11 screen has depth=24, bits_per_pixel=24 but
-    # bytes_per_line=width*4: pixels are stored B,G,R,padding. An XWD
-    # converter that treats the 24-bit declaration as tightly packed RGB
-    # inflates the apparent colored area by ~4/3. That was enough to make
-    # an isolated Thunar window on black pass the "full desktop" test.
+    # XWD depth=24 and bits_per_pixel=24 means 3 B,G,R bytes PER PIXEL.
+    # Crucially bytes_per_line may be width*4: the EXTRA width bytes are
+    # row-end padding, NOT a fourth per-pixel byte. The old BGRX decoder
+    # interpreted 800 guest columns as 600, producing fake rainbow stripes
+    # and making the host-screen-wide spatial acceptance falsely fail.
     raw = path.read_bytes()
     if len(raw) < 100:
         raise RuntimeError("truncated XWD header")
@@ -45,9 +44,12 @@ def screenshot(stage):
     bits_per_pixel, bytes_per_line = fields[11], fields[12]
     red_mask, green_mask, blue_mask = fields[14:17]
     ncolors = fields[19]
+    pixel_bytes = bits_per_pixel // 8
     if not (version == 7 and pixmap_format == 2 and depth == 24 and
             width == 1280 and height == 800 and byte_order == 0 and
-            bits_per_pixel in (24, 32) and bytes_per_line == width * 4 and
+            bits_per_pixel in (24, 32) and
+            bytes_per_line >= width * pixel_bytes and
+            bytes_per_line % 4 == 0 and
             (red_mask, green_mask, blue_mask) ==
             (0x00FF0000, 0x0000FF00, 0x000000FF)):
         raise RuntimeError(f"unsupported XWD screen layout: {fields!r}")
@@ -56,10 +58,35 @@ def screenshot(stage):
         raise RuntimeError("truncated or misaligned XWD image")
     pixels = memoryview(raw)[pixel_start:]
     rgb = bytearray(width * height * 3)
-    rgb[0::3] = pixels[2::4]
-    rgb[1::3] = pixels[1::4]
-    rgb[2::3] = pixels[0::4]
+    for y in range(height):
+        row = pixels[y * bytes_per_line:y * bytes_per_line +
+                     width * pixel_bytes]
+        dst = y * width * 3
+        rgb[dst:dst + width * 3:3] = row[2::pixel_bytes]
+        rgb[dst + 1:dst + width * 3:3] = row[1::pixel_bytes]
+        rgb[dst + 2:dst + width * 3:3] = row[0::pixel_bytes]
     return bytes(rgb)
+
+def qemu_viewport(tree):
+    # Query real SDL windows instead of pretending the entire 1280x800
+    # Xvfb desktop is a guest display. QEMU creates both a smaller helper
+    # and a larger actual display; take the largest valid QEMU rectangle.
+    candidates = []
+    for match in re.finditer(
+            r'(?m)^\\s*0x[0-9a-fA-F]+\\s+"QEMU":.*?\\s+(\\d+)x(\\d+)\\+(\\d+)\\+(\\d+)',
+            tree):
+        w, h, x, y = map(int, match.groups())
+        if w > 0 and h > 0 and x >= 0 and y >= 0 and x + w <= 1280 and y + h <= 800:
+            candidates.append((x, y, w, h))
+    return max(candidates, key=lambda rect: rect[2] * rect[3]) if candidates else None
+
+def crop_to_viewport(rgb, viewport, host_width=1280, host_height=800):
+    x, y, w, h = viewport
+    if x < 0 or y < 0 or w <= 0 or h <= 0 or x + w > host_width or y + h > host_height:
+        raise RuntimeError(f"invalid host QEMU viewport: {viewport}")
+    return b"".join(
+        rgb[(row * host_width + x) * 3:(row * host_width + x + w) * 3]
+        for row in range(y, y + h))
 
 before = screenshot("before")
 # Xvfb's XWD root can be solid black even when the SDL/OpenGL guest window
@@ -173,13 +200,27 @@ def desktop_area(rgb, width, height):
                          for row in range(4)))
     return coverage, regions, columns
 
+def backdrop_coverage(rgb, width, height):
+    # This is the right-hand, central-height background of the REAL guest
+    # viewport, not the host's unused black margins. The stock Void Live
+    # wallpaper fills it; a centered PolicyKit popup or isolated Thunar on
+    # black does not. Check this independently of global color diversity.
+    filled = total = 0
+    for y in range(int(height * 0.20), int(height * 0.85), 8):
+        for x in range(int(width * 0.85), int(width * 0.98), 8):
+            i = (y * width + x) * 3
+            total += 1
+            if max(rgb[i:i + 3]) > 24:
+                filled += 1
+    return filled / max(1, total)
+
 def full_desktop_visible(rgb, width, height):
     coverage, regions, columns = desktop_area(rgb, width, height)
-    # Both the 380x142 PolicyKit warning and a 486x512 isolated Thunar
-    # window against black falsely passed the previous color-only gate.
-    # Demand broad desktop *distribution*, not just a single app window.
-    # The Thunar-only screenshot occupied only 3 of 6 screen columns.
-    return coverage >= 0.15 and regions >= 6 and columns >= 4
+    # The correctly decoded isolated Thunar window covers 4/6 host columns
+    # and would pass the previous global coverage gate. Require the actual
+    # guest background on the right as well, not just any colorful window.
+    return (coverage >= 0.15 and regions >= 6 and columns >= 4 and
+            backdrop_coverage(rgb, width, height) >= 0.30)
 
 errors = []
 qemu_started = time.monotonic()
@@ -235,10 +276,13 @@ with (work / "void-serial.log").open("w") as log:
         # xwd -root (old test) only captured a black root background;
         # -screen explicitly includes inferior SDL/OpenGL windows.
         # Process gate is independently required above.
+        host_viewport = None
         try:
             tree = subprocess.check_output(
                 ["xwininfo", "-root", "-tree"], text=True, timeout=15)
             print("VOID_HOST_X11_WINDOWS\n" + tree[-5000:], flush=True)
+            host_viewport = qemu_viewport(tree)
+            print(f"VOID_HOST_QEMU_VIEWPORT={host_viewport}", flush=True)
         except (OSError, subprocess.CalledProcessError,
                 subprocess.TimeoutExpired) as exc:
             print(f"VOID_HOST_X11_WINDOWS_UNAVAILABLE: {exc}", flush=True)
@@ -306,15 +350,24 @@ with (work / "void-serial.log").open("w") as log:
             if attempt % 5 == 0:
                 host_frame = screenshot("void-desktop")
                 host_colors, host_changed = sample_changed(before, host_frame)
-                host_area, host_regions, host_columns = desktop_area(host_frame, 1280, 800)
-                print(f"VOID_SDL_X11_SCREEN_SAMPLE attempt={attempt} colors={host_colors} "
-                      f"changed={host_changed} area={host_area:.3f} "
-                      f"regions={host_regions} columns={host_columns}", flush=True)
-                if (host_colors >= 80 and host_changed >= 300 and
-                        full_desktop_visible(host_frame, 1280, 800)):
-                    print(f"VOID_ORIGINAL_XFCE_VIRGL_PIXELS_PASS method=sdl-x11-screen colors={host_colors} changed={host_changed}",
-                          flush=True)
-                    break
+                if host_viewport is None:
+                    print(f"VOID_SDL_X11_NO_QEMU_WINDOW attempt={attempt}", flush=True)
+                else:
+                    viewport_frame = crop_to_viewport(host_frame, host_viewport)
+                    _, _, viewport_w, viewport_h = host_viewport
+                    guest_area, guest_regions, guest_columns = desktop_area(
+                        viewport_frame, viewport_w, viewport_h)
+                    guest_backdrop = backdrop_coverage(
+                        viewport_frame, viewport_w, viewport_h)
+                    print(f"VOID_SDL_X11_SCREEN_SAMPLE attempt={attempt} colors={host_colors} "
+                          f"changed={host_changed} guest_area={guest_area:.3f} "
+                          f"guest_regions={guest_regions} guest_columns={guest_columns} "
+                          f"guest_backdrop={guest_backdrop:.3f} viewport={host_viewport}", flush=True)
+                    if (host_colors >= 80 and host_changed >= 300 and
+                            full_desktop_visible(viewport_frame, viewport_w, viewport_h)):
+                        print(f"VOID_ORIGINAL_XFCE_VIRGL_PIXELS_PASS method=sdl-x11-screen colors={host_colors} changed={host_changed}",
+                              flush=True)
+                        break
         else:
             raise RuntimeError(
                 "genuine Xfce GPU visual acceptance failed; "
