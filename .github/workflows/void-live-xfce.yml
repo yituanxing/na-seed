@@ -62,7 +62,34 @@ jobs:
             libgbm-dev libx11-dev libegl-dev
           mkdir -p build/void-xfce/x86_64/virgl-debug
           cd build/void-xfce/x86_64/virgl-debug
-          apt-get source virglrenderer
+          # APT's mirror+file routing on AWS runners can redirect the small
+          # Ubuntu source download to an unreachable security.ubuntu.com.
+          # Download the SAME Ubuntu original tarball from independent HTTPS
+          # mirrors; validate against the signed APT Sources SHA-256 index.
+          archive=virglrenderer_1.0.0.orig.tar.bz2
+          expected=$(apt-cache showsrc virglrenderer | awk '
+            length($1)==64 && $3=="virglrenderer_1.0.0.orig.tar.bz2" {print $1; exit}')
+          test "${#expected}" -eq 64
+          echo "VOID_VIRGL_SOURCE_SHA256=$expected"
+          fetched=0
+          for mirror in \
+            https://mirrors.edge.kernel.org/ubuntu \
+            https://mirror.math.princeton.edu/pub/ubuntu \
+            https://mirrors.mit.edu/ubuntu \
+            https://archive.ubuntu.com/ubuntu; do
+            if curl --fail --location --silent --show-error \
+                --connect-timeout 8 --max-time 25 \
+                "$mirror/pool/main/v/virglrenderer/$archive" -o "$archive.part" \
+                && echo "$expected  $archive.part" | sha256sum --check --status; then
+              mv "$archive.part" "$archive"
+              fetched=1
+              echo "VOID_VIRGL_SOURCE_VERIFIED_MIRROR=$mirror"
+              break
+            fi
+            rm -f "$archive.part"
+          done
+          test "$fetched" -eq 1
+          tar -xf "$archive"
           src=$(find . -maxdepth 1 -type d -name 'virglrenderer-*' | sort | head -n1)
           test -n "$src"
           # Isolate QEMU's documented GL-context-current regression:
