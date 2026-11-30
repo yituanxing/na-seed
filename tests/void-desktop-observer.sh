@@ -35,6 +35,10 @@ while [ "$n" -lt 160 ]; do
         ls -ld /home /home/anon /home/anon/.config /home/anon/.cache 2>&1
         ls -la /home/anon 2>&1
         id anon 2>&1
+        echo VOID_GPU_UDEV_STATE
+        ls -ld /dev/dri /sys/class/drm 2>&1
+        ls -l /dev/dri/card0 /dev/dri/renderD128 /run/udev/data/c226:0 /run/udev/data/c226:128 2>&1
+        udevadm info --query=property --name=/dev/dri/card0 2>&1
         cat /proc/mounts 2>&1
         ls -l /usr/bin/xrdb /usr/bin/xfce4-session 2>&1
         # Compare actual task credentials with the session user; a process
