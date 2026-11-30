@@ -7,9 +7,13 @@ on:
 permissions:
   contents: read
   pull-requests: write
+# Preserve the one real 600-second QEMU boot already in progress.
+# Another ABI patch on the SAME experimental PR must not cancel it minutes
+# into startup. GitHub still serializes this group and keeps at most one
+# pending run; obsolete pending heads may be replaced with the newest.
 concurrency:
   group: original-void-xfce-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   void-xfce-vendor-rootfs:
     runs-on: ubuntu-24.04
