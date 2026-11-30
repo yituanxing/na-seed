@@ -41,7 +41,9 @@ jobs:
           # preserving the original Void guest and strict KMS pixel gate.
           cat <<'SOURCES' | sudo tee /etc/apt/sources.list.d/naseed-virgl-debug.sources
           Types: deb-src
-          URIs: http://archive.ubuntu.com/ubuntu/
+          # GitHub-hosted Ubuntu runners provide an accessible regional
+          # mirror list; archive.ubuntu.com may be unreachable from AWS.
+          URIs: mirror+file:/etc/apt/apt-mirrors.txt
           Suites: noble noble-updates
           Components: main universe
           Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
