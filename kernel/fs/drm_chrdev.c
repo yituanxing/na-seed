@@ -664,12 +664,30 @@ static uint64_t render_gem_close(unsigned slot,uint64_t arg) {
     if(req.pad)return (uint64_t)-EINVAL;
     /* This File's KMS framebuffer retains the resource until RMFB (or
      * final File close). Never unref the upstream host BO mid-scanout. */
+    static uint64_t close_attempts,close_success,close_pinned;
+    ++close_attempts;
     if(nas_drm_kms_gpu_bo_pinned(slot,req.handle) ||
-       nas_drm_gem_tgos_external_pins(slot,req.handle))
+       nas_drm_gem_tgos_external_pins(slot,req.handle)) {
+        ++close_pinned;
+        if(close_pinned<=8U) {
+            nas_print("[TGOS GEM CLOSE PINNED] slot=");nas_dec(slot);
+            nas_print(" handle=");nas_dec(req.handle);nas_print("\n");
+        }
         return (uint64_t)-EBUSY;
-    return (uint64_t)(int64_t)
-        nas_tgos_original_gpu_render_resource_close((uint32_t)slot,
-                                                     req.handle);
+    }
+    int rc=nas_tgos_original_gpu_render_resource_close((uint32_t)slot,
+                                                        req.handle);
+    if(!rc)++close_success;
+    if(close_attempts<=8U || (close_attempts%128U)==0U) {
+        nas_print("[TGOS GEM CLOSE AUDIT] slot=");nas_dec(slot);
+        nas_print(" handle=");nas_dec(req.handle);
+        nas_print(" rc=");nas_dec(rc<0?(uint64_t)(-rc):0U);
+        nas_print(" requests=");nas_dec(close_attempts);
+        nas_print(" succeeded=");nas_dec(close_success);
+        nas_print(" pinned=");nas_dec(close_pinned);
+        nas_print("\n");
+    }
+    return (uint64_t)(int64_t)rc;
 }
 static uint64_t render_getcaps(uint64_t arg) {
     struct nas_drm_virtgpu_get_caps req;
