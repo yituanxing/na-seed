@@ -1233,6 +1233,36 @@ static int sys_gpu_mmio_name(char out[256]) {
        sys_append(out,&n,".virtio_mmio"))return -ENAMETOOLONG;
     return 0;
 }
+/* The uevent DEVPATH must name the SAME live sysfs node that
+ * libdrm/udev enumerate. Derive PCI BDF or platform MMIO from the
+ * existing physical owner instead of inventing a virtual device. */
+static int sys_gpu_drm_devpath(unsigned id,char out[256]) {
+    const bool render=id==SYS_GPU_RENDER_UEVENT ||
+                      id==SYS_GPU_MMIO_RENDER_UEVENT;
+    const bool mmio=id==SYS_GPU_MMIO_CARD_UEVENT ||
+                    id==SYS_GPU_MMIO_RENDER_UEVENT;
+    if(!render && id!=SYS_GPU_CARD_UEVENT &&
+       id!=SYS_GPU_MMIO_CARD_UEVENT)return -EINVAL;
+    unsigned n=0;out[0]=0;
+    if(mmio) {
+        char name[256];
+        if(sys_gpu_mmio_name(name) ||
+           sys_append(out,&n,"/devices/platform/") ||
+           sys_append(out,&n,name))return -ENAMETOOLONG;
+    } else {
+        char root[256],bdf[256];
+        if(sys_gpu_pci_name(SYS_GPU_PCI_ROOT,root) ||
+           sys_gpu_pci_name(SYS_GPU_PCI_DEVICE,bdf) ||
+           sys_append(out,&n,"/devices/") ||
+           sys_append(out,&n,root) ||
+           sys_append(out,&n,"/") ||
+           sys_append(out,&n,bdf))return -ENAMETOOLONG;
+    }
+    if(sys_append(out,&n,"/drm/") ||
+       sys_append(out,&n,render?"renderD128":"card0"))
+        return -ENAMETOOLONG;
+    return 0;
+}
 static int sys_gpu_link(unsigned id,char target[256]) {
     unsigned n=0;target[0]=0;
     if(sys_gpu_has_mmio_owner()) {
@@ -1525,9 +1555,18 @@ static int sys_id(const struct nas_fs_node *node) {
 static void sys_fill(unsigned id,struct nas_fs_node *out) {
     const struct sys_entry *entry=&sys_entries[id];
     bool link=sys_entry_link(id),dir=entry->type==SYS_DIR;
+    /* sysfs uevent files accept root-owned ACTION writes just like Linux.
+     * All unrelated attributes remain immutable. */
+    bool writable_uevent=id==SYS_DRM_UEVENT;
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+    writable_uevent=writable_uevent ||
+        id==SYS_GPU_CARD_UEVENT || id==SYS_GPU_RENDER_UEVENT ||
+        id==SYS_GPU_MMIO_CARD_UEVENT || id==SYS_GPU_MMIO_RENDER_UEVENT;
+#endif
     *out=(struct nas_fs_node){.ino=SYS_INO_BASE+id,
         .nlink=dir?2:1,
-        .mode=dir?0040555U:link?0120777U:0100444U,
+        .mode=dir?0040555U:link?0120777U:
+              writable_uevent?0100644U:0100444U,
         .size=entry->contents?strlen(entry->contents):0,
         .is_dir=dir,.is_symlink=link};
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
@@ -1854,22 +1893,54 @@ static int sys_readlink(const struct nas_fs_node *node,char target[256]) {
     if(sys_append(target,&n,dev->name))return -ENAMETOOLONG;
     return (int)n;
 }
-/* Real sysfs uevent control: write ACTION to an existing input device
- * inode. This is used by stock udevadm trigger to re-announce hardware
- * enumerated before eudevd subscribed. Reject unknown devices and all
- * unrelated sysfs writes rather than pretending sysfs is a writable disk. */
+/* Genuine sysfs uevent control, not a writable pretend filesystem.
+ * The original udevadm trigger re-announces registered input AND GPU nodes.
+ * A DRM event uses the exact physical PCI/MMIO devpath owned by sysfs. */
 static int64_t sys_write_inode(const struct nas_fs_node *node,uint64_t offset,
                                const uint8_t *source,uint64_t length) {
     if(!node || !source || offset)return -EINVAL;
-    unsigned index,kind;
-    if(!sys_input_decode(node,&index,&kind) ||
-       (kind!=SI_UEVENT && kind!=SI_DEVICE_UEVENT))return -EROFS;
+    unsigned index=0,kind=0;
+    bool input=sys_input_decode(node,&index,&kind) &&
+               (kind==SI_UEVENT || kind==SI_DEVICE_UEVENT);
+    int id=sys_id(node);
+    bool gpu=false;
+    if(id>=0 && sys_entry_visible((unsigned)id)) {
+        gpu=id==SYS_DRM_UEVENT;
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+        gpu=gpu || id==SYS_GPU_CARD_UEVENT ||
+            id==SYS_GPU_RENDER_UEVENT ||
+            id==SYS_GPU_MMIO_CARD_UEVENT ||
+            id==SYS_GPU_MMIO_RENDER_UEVENT;
+#endif
+    }
+    if(!input && !gpu)return -EROFS;
     if(!length || length>8U)return -EINVAL;
     char action[9];
     memcpy(action,source,(size_t)length);
     unsigned n=(unsigned)length;
     if(action[n-1]=='\n')--n;
     action[n]=0;
+    if(gpu) {
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+        if(id!=SYS_DRM_UEVENT) {
+            char devpath[256];
+            int rc=sys_gpu_drm_devpath((unsigned)id,devpath);
+            if(rc)return rc;
+            bool render=id==SYS_GPU_RENDER_UEVENT ||
+                        id==SYS_GPU_MMIO_RENDER_UEVENT;
+            rc=nas_netlink_kobject_emit_drm(devpath,render,action);
+            return rc?rc:(int64_t)length;
+        }
+#endif
+#ifdef NAS_ENABLE_VIRTIO_GPU
+        if(id==SYS_DRM_UEVENT && nas_virtio_gpu_count()) {
+            int rc=nas_netlink_kobject_emit_drm(
+                "/devices/virtual/drm/card0",false,action);
+            return rc?rc:(int64_t)length;
+        }
+#endif
+        return -ENODEV;
+    }
     int rc=nas_netlink_kobject_emit_input(index,kind==SI_UEVENT,action);
     return rc?rc:(int64_t)length;
 }
