@@ -583,15 +583,40 @@ int nas_vfs_mount_snapshot(unsigned ordinal,
         if(!slot->used)continue;
         if(ordinal--)continue;
         const struct nas_vfs_mount *mnt=&slot->superblock;
-        size_t type_length=strlen(mnt->type->name);
+        const char *fstype=mnt->type->linux_fstype ?
+                            mnt->type->linux_fstype : mnt->type->name;
+        size_t type_length=strlen(fstype);
         if(type_length>=sizeof(out->fstype))return -ENAMETOOLONG;
         memcpy(out->source,slot->source_label,
                strlen(slot->source_label)+1);
-        memcpy(out->fstype,mnt->type->name,type_length+1);
+        memcpy(out->fstype,fstype,type_length+1);
         memcpy(out->target,slot->path,strlen(slot->path)+1);
         out->read_only=mnt->read_only || mnt->type->read_only;
         out->permanent=mnt->permanent;
         return 0;
+    }
+    return -ENOENT;
+}
+/* User-space remount(2) changes ONE existing superblock in place. No
+ * mount slot replacement, registration-token reuse or dentry invalidation.
+ * The provider commits actual backing-store RO/RW mode first; only then
+ * does VFS publish the same mode to all inode/open-file owners. */
+int nas_vfs_remount_root(const char *linux_fstype,bool read_only) {
+    if(!linux_fstype || !*linux_fstype)return -EINVAL;
+    ensure_defaults();
+    for(unsigned i=0;i<mount_slots;i++) {
+        struct mount_slot *slot=mount_slot_at(i);
+        if(!slot->used || strcmp(slot->path,"/"))continue;
+        struct nas_vfs_mount *mounted=&slot->superblock;
+        const char *name=mounted->type->linux_fstype ?
+                         mounted->type->linux_fstype : mounted->type->name;
+        if(strcmp(name,linux_fstype))return -EINVAL;
+        if(!mounted->type->remount)return -EOPNOTSUPP;
+        if(!read_only && mounted->type->read_only)return -EROFS;
+        if(mounted->read_only==read_only)return 0;
+        int rc=mounted->type->remount(mounted,read_only);
+        if(!rc)mounted->read_only=read_only;
+        return rc;
     }
     return -ENOENT;
 }
