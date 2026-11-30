@@ -4,6 +4,26 @@
 # and prints diagnostic logs on the physical serial console.
 exec >/dev/console 2>&1
 echo VOID_DESKTOP_OBSERVER_BEGIN
+# Regress the original Void install -d failure on /tmp/.ICE-unix:
+# /proc/<pid>/fd/N MUST follow an actual File-backed VFS inode, not
+# chmod the read-only procfs magic-link object itself.
+procfd_probe=/tmp/.naseed-procfd-magic-probe
+: >"$procfd_probe" || exit 1
+exec 8<"$procfd_probe"
+if ! chmod 0600 "/proc/$/fd/8" 2>&1; then
+    echo VOID_PROC_FD_MAGIC_CHMOD_FAIL
+    exec 8<&-
+    rm -f "$procfd_probe"
+    exit 1
+fi
+procfd_mode=$(stat -c '%a' "$procfd_probe" 2>/dev/null)
+exec 8<&-
+rm -f "$procfd_probe"
+if [ "$procfd_mode" != 600 ]; then
+    echo "VOID_PROC_FD_MAGIC_CHMOD_FAIL mode=$procfd_mode"
+    exit 1
+fi
+echo VOID_PROC_FD_MAGIC_CHMOD_PASS
 n=0
 stable=0
 # The real stock Xorg takes 70+ guest seconds under QEMU before LightDM
