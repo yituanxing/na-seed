@@ -26,6 +26,28 @@ if [ "$procfd_mode" != 600 ]; then
     exit 1
 fi
 echo VOID_PROC_FD_MAGIC_CHMOD_PASS
+# Passive service snapshots: preserve stock Void runsv, run and daemon binaries.
+# A process exec count alone cannot explain the daemon's first exit.
+void_original_service_snapshot() {
+    snapshot_stage=$1
+    echo "VOID_ORIGINAL_SERVICE_SNAPSHOT_BEGIN stage=$snapshot_stage"
+    for service in chronyd NetworkManager; do
+        if [ ! -L "/etc/runit/runsvdir/default/$service" ]; then
+            echo "VOID_ORIGINAL_SERVICE_ISOLATED name=$service"
+            continue
+        fi
+        echo "VOID_ORIGINAL_SERVICE_ENABLED name=$service"
+        sv status "$service" 2>&1 || :
+        echo "VOID_ORIGINAL_SERVICE_PIDS name=$service pids=$(pidof "$service" 2>/dev/null || :)"
+        for f in "/var/log/sv/$service/current" "/var/log/$service/current" "/var/log/$service.log"; do
+            if [ -r "$f" ]; then
+                echo "VOID_ORIGINAL_SERVICE_LOG name=$service path=$f"
+                tail -30 "$f" 2>&1 || :
+            fi
+        done
+    done
+    echo "VOID_ORIGINAL_SERVICE_SNAPSHOT_END stage=$snapshot_stage"
+}
 n=0
 stable=0
 # The real stock Xorg takes 70+ guest seconds under QEMU before LightDM
@@ -177,6 +199,30 @@ while [ "$n" -lt 160 ]; do
         fi
         echo VOID_REAL_THUNAR_POST_REQUEST_PROCESSES
         ps -ef | grep -E 'Xorg|xfdesktop|xfwm4|Thunar|xfce4-panel' 2>&1 || :
+        # A real desktop PASS cannot hide a continuous vendor-service
+        # restart storm. For the restored-service lane require both original
+        # daemons to keep their PID for 15 seconds after Xfce/Thunar starts.
+        # A missing PID or restart prints a specific failure, never silently
+        # disables a service or weakens the host pixel acceptance.
+        void_original_service_snapshot desktop-ready
+        if [ -L /etc/runit/runsvdir/default/chronyd ] &&
+           [ -L /etc/runit/runsvdir/default/NetworkManager ]; then
+            chronyd_before=$(pidof chronyd 2>/dev/null | awk '{print $1}')
+            network_before=$(pidof NetworkManager 2>/dev/null | awk '{print $1}')
+            echo "VOID_ORIGINAL_SERVICE_STABILITY_BEGIN chronyd=$chronyd_before NetworkManager=$network_before"
+            sleep 15
+            chronyd_after=$(pidof chronyd 2>/dev/null | awk '{print $1}')
+            network_after=$(pidof NetworkManager 2>/dev/null | awk '{print $1}')
+            void_original_service_snapshot stability-check
+            if [ -z "$chronyd_before" ] || [ -z "$network_before" ] ||
+               [ "$chronyd_before" != "$chronyd_after" ] ||
+               [ "$network_before" != "$network_after" ]; then
+                echo "VOID_ORIGINAL_SERVICE_STABILITY_FAIL chronyd_before=$chronyd_before chronyd_after=$chronyd_after NetworkManager_before=$network_before NetworkManager_after=$network_after"
+                echo VOID_DESKTOP_OBSERVER_FAIL_REAL_XFCE_PROCESSES
+                exit 1
+            fi
+            echo "VOID_ORIGINAL_SERVICE_STABILITY_PASS chronyd=$chronyd_after NetworkManager=$network_after"
+        fi
         echo VOID_DESKTOP_OBSERVER_PASS_REAL_XFCE_PROCESSES
         ps -ef
         sv status lightdm
@@ -186,6 +232,7 @@ while [ "$n" -lt 160 ]; do
     if [ "$n" = 8 ] || [ "$n" = 16 ] || [ "$n" = 24 ] ||
        [ "$n" = 48 ] || [ "$n" = 80 ] || [ "$n" = 120 ]; then
         echo "VOID_DESKTOP_OBSERVER_PROGRESS iteration=$n"
+        void_original_service_snapshot "iteration-$n"
         sv status lightdm 2>&1
         ps -ef | grep -E 'lightdm|Xorg|xfce|dbus|elogind|udev' 2>&1
         echo VOID_TMPFS_LIVE_MODES
@@ -252,6 +299,7 @@ while [ "$n" -lt 160 ]; do
     sleep 1
 done
 echo VOID_DESKTOP_OBSERVER_SERVICE_STATE
+void_original_service_snapshot timeout
 ps -ef
 sv status lightdm
 echo VOID_DESKTOP_OBSERVER_DEVICE_STATE
