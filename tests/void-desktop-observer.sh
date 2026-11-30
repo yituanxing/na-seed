@@ -10,7 +10,7 @@ echo VOID_DESKTOP_OBSERVER_BEGIN
 procfd_probe=/tmp/.naseed-procfd-magic-probe
 : >"$procfd_probe" || exit 1
 exec 8<"$procfd_probe"
-if ! chmod 0600 "/proc/$/fd/8" 2>&1; then
+if ! chmod 0600 "/proc/$$/fd/8" 2>&1; then
     echo VOID_PROC_FD_MAGIC_CHMOD_FAIL
     exec 8<&-
     rm -f "$procfd_probe"
