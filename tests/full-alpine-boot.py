@@ -100,6 +100,16 @@ with log.open("w") as output:
                            80, required=False)
             system_dbus_ok = run("rc-service dbus status", "FAST_STOCK_DBUS",
                                  80, required=False)
+            elogind_ok = run("rc-service elogind status", "FAST_STOCK_ELOGIND",
+                             80, required=False)
+            polkit_ok = run("rc-service polkit status", "FAST_STOCK_POLKIT",
+                            80, required=False)
+            if not elogind_ok or not polkit_ok:
+                run("rc-status -a; rc-service elogind status; "
+                    "rc-service polkit status; "
+                    "cat /etc/pam.d/lightdm-autologin 2>/dev/null; "
+                    "tail -80 /var/log/messages 2>/dev/null; true",
+                    "FAST_REAL_SESSION_SERVICE_DIAG", 100, required=False)
         else:
             run("cat /etc/alpine-release && test -s /etc/apk/world && "
                 "test -x /usr/bin/startxfce4 && apk info -e alpine-base openrc xfce4", "ROOTFS")
@@ -239,6 +249,9 @@ with log.open("w") as output:
                         # substitute a fake session or suppress failure.
                         run(
                             "echo XFCE_DEBUG_ACCOUNT; getent passwd desktop; "
+                            "echo XFCE_DEBUG_LOGIN_DAEMONS; "
+                            "rc-service elogind status; rc-service polkit status; "
+                            "cat /etc/pam.d/lightdm-autologin 2>/dev/null; "
                             "id desktop; ls -ld /home/desktop; ls -la /home/desktop; "
                             "echo XFCE_DEBUG_WRAPPERS; "
                             "for f in /usr/bin/lightdm-session /etc/lightdm/Xsession "

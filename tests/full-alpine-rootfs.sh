@@ -79,7 +79,7 @@ printf 'naseed-alpine\n' | sudo tee "$root/etc/hostname" >/dev/null
 for entry in \
     sysinit/devfs sysinit/dmesg sysinit/udev sysinit/udev-trigger \
     sysinit/udev-settle boot/hostname boot/bootmisc boot/localmount \
-    default/seatd default/dbus; do
+    default/dbus default/elogind default/polkit default/seatd; do
     level=${entry%/*}
     service=${entry#*/}
     test -x "$root/etc/init.d/$service" || {
@@ -90,7 +90,13 @@ for entry in \
     sudo ln -sfn "/etc/init.d/$service" "$root/etc/runlevels/$entry"
     test -L "$root/etc/runlevels/$entry"
 done
-echo "PASS: original Alpine sysinit/boot/default service symlinks staged"
+# Start Alpine's unmodified elogind/polkit session daemons through real
+# OpenRC. Both packages are installed by the official setup-desktop profile;
+# without a running org.freedesktop.login1, LightDM PAM can't establish the
+# native nonroot desktop session (system-bus activation returns EPERM).
+test -L "$root/etc/runlevels/default/elogind"
+test -L "$root/etc/runlevels/default/polkit"
+echo "PASS: original Alpine OpenRC desktop session services staged"
 sudo cat "$root/root/installed-package-manifest.txt" > "$work/packages.txt"
 sudo cat "$root/etc/apk/world" > "$work/apk-world.txt"
 test "$(wc -l < "$work/packages.txt")" -gt 100
