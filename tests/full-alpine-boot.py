@@ -92,6 +92,15 @@ with log.open("w") as output:
             run("cc -O2 -Wall -Wextra -Werror /root/naseed-siginfo-probe.c "
                 "-o /root/naseed-siginfo-probe && /root/naseed-siginfo-probe",
                 "SIGUSR1_REAL_SENDER_PID", 100)
+            # The LightDM 1.32 session-child code must drop effective UID/GID,
+            # create the real user's X11 auth file with O_CREAT|O_TRUNC,
+            # then reclaim root before it ever forks /etc/X11/xinit/Xsession.
+            # Reproduce those Linux ABI operations as an INDEPENDENT probe,
+            # not by pre-creating a fake .Xauthority for LightDM itself.
+            run("cc -O2 -Wall -Wextra -Werror "
+                "/root/naseed-lightdm-preexec-probe.c -o /root/naseed-lightdm-preexec-probe "
+                "&& /root/naseed-lightdm-preexec-probe",
+                "LIGHTDM_REAL_EUID_XAUTH_PREEXEC", 100, required=False)
             udev_ok = run("rc-service udev status && "
                           "test -f /run/udev/data/c13:64 && "
                           "test -f /run/udev/data/c13:65",

@@ -4,6 +4,7 @@ on:
     branches:
       - experiment/alpine-xfce-fast-feedback-20261130
       - experiment/alpine-xfce-service-order-20261130
+      - experiment/alpine-lightdm-preexec-audit-20261130
   workflow_dispatch:
 permissions:
   contents: read
@@ -40,6 +41,7 @@ jobs:
           sh -n tests/full-alpine-install.sh
           python3 -m py_compile tests/full-alpine-boot.py
           cc -O2 -Wall -Wextra -Werror -c tests/full-alpine-siginfo-probe.c -o /tmp/alpine-siginfo-probe.o
+          cc -O2 -Wall -Wextra -Werror -c tests/full-alpine-lightdm-preexec-probe.c -o /tmp/alpine-lightdm-preexec.o
       - name: Boot genuine Alpine LightDM/Xorg/Xfce with VirGL and open Thunar
         run: sh tests/full-alpine-rootfs.sh x86_64
       - name: Check whether genuine install export is available for next run
