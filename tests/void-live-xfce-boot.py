@@ -188,8 +188,8 @@ with (work / "void-serial.log").open("w") as log:
         verified_scanout_frames = 0
         best_scanout = (0, 0, 0)
         actual_frame = re.compile(
-            r"\\[KMS ACTUAL FRAME\\] fb=(\\d+) samples=(\\d+) colors=(\\d+) "
-            r"nonblack=(\\d+) checksum=(\\d+) present_ok=(\\d+)")
+            r"\[KMS ACTUAL FRAME\] fb=(\d+) samples=(\d+) colors=(\d+) "
+            r"nonblack=(\d+) checksum=(\d+) present_ok=(\d+)")
         # A GL scanout can have no CPU surface in QEMU HMP, and Xvfb
         # XGetImage may return black for an SDL OpenGL window. Neither
         # capture limitation warrants inventing pixels. In that case
@@ -218,7 +218,7 @@ with (work / "void-serial.log").open("w") as log:
             # frozen by the host PTY output buffer filling up.
             matched = guest.expect([
                 actual_frame,
-                r"\\[FAIL\\] M1 [^\\r\\n]+[\\r\\n]+",
+                r"\[FAIL\] M1 [^\r\n]+[\r\n]+",
                 pexpect.EOF, pexpect.TIMEOUT
             ], timeout=2)
             if matched == 1:
