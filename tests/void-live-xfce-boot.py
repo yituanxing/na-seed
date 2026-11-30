@@ -72,6 +72,11 @@ with (work / "void-serial.log").open("w") as log:
     try:
         # Real Xfce is the first acceptance goal. Do not block its
         # observation on a *different* tty/login/PAM bug. The guest-side
+        # Full original Void Xfce starts xfwm4/xfdesktop after 200+ host
+        # seconds under software-emulated QEMU. The old 260-second host
+        # timeout preempted the guest's own 160-iteration observer before
+        # panel startup or final diagnostics. This is a longer observation
+        # window, not a weaker desktop or screenshot acceptance check.
         # observer reads real pidof() and service logs and prints over the
         # physical serial console; it does not manufacture any GUI process.
         outcome = guest.expect([
@@ -79,7 +84,7 @@ with (work / "void-serial.log").open("w") as log:
             "VOID_DESKTOP_OBSERVER_FAIL_REAL_XFCE_PROCESSES",
             "Cannot continue due to errors above",
             pexpect.EOF, pexpect.TIMEOUT
-        ], timeout=260)
+        ], timeout=600)
         if outcome != 0:
             labels = ("desktop process failure", "runit emergency shell",
                       "QEMU serial EOF", "guest desktop timeout")
