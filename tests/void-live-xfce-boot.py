@@ -58,7 +58,7 @@ with (work / "void-serial.log").open("w") as log:
         def run(command, tag, timeout=100, required=True):
             guest.sendline(command + "; rc=$?; printf '\\nVOID_STEP_" + tag +
                            "_%s\\n' \"$rc\"")
-            guest.expect(r"VOID_STEP_" + tag + r"_(\\d+)\\r?\\n", timeout=timeout)
+            guest.expect(r"VOID_STEP_" + tag + r"_(\d+)\r?\n", timeout=timeout)
             code = int(guest.match.group(1))
             if code and required:
                 raise RuntimeError(f"original Void {tag} failed exit={code}")
@@ -112,7 +112,7 @@ with (work / "void-serial.log").open("w") as log:
         if guest.isalive():
             try:
                 guest.sendline("poweroff")
-                guest.expect(r"\\[LWEXT4 GUEST\\] clean upstream unmount and durable flush",
+                guest.expect(r"\[LWEXT4 GUEST\] clean upstream unmount and durable flush",
                              timeout=120)
                 print("VOID_GUEST_EXT4_CLEAN_FLUSH_PASS", flush=True)
             except Exception as exc:
