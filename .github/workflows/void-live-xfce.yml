@@ -51,9 +51,11 @@ jobs:
           set -euo pipefail
           cd build/void-xfce/x86_64
           iso=void-live-x86_64-musl-20250202-xfce.iso
+          expected=eaf73fabc4256af9f048dd440ae3b707776aebf601d282d2d66a26c50f2bc802
           if test -s "$iso" && test -s sha256sum.txt; then
-            line=$(awk -v n="$iso" '$2==n {print}' sha256sum.txt)
-            if test -n "$line" && printf '%s\n' "$line" | sha256sum --check --status; then
+            upstream=$(awk -v n="$iso" '$1=="SHA256" && $2=="("n")" && $3=="=" {print $4}' sha256sum.txt)
+            actual=$(sha256sum "$iso" | awk '{print $1}')
+            if test "$upstream" = "$expected" && test "$actual" = "$expected"; then
               echo "valid=yes" >> "$GITHUB_OUTPUT"
             fi
           fi
