@@ -463,7 +463,9 @@ static int metadata_target_begin(uint64_t dirfd,uint64_t user_path,uint64_t flag
 static uint64_t sys_chmod_path(uint64_t dirfd,uint64_t filename,
                                uint64_t mode,uint64_t flags) {
     if(flags & ~(0x100ULL|0x1000ULL))return (uint64_t)-EINVAL;
-    struct nas_fs_path_request request;
+    /* AT_EMPTY_PATH targets a borrowed File without constructing any
+     * pathname request. Do not inspect an uninitialized request pointer. */
+    struct nas_fs_path_request request={0};
     struct nas_vfs_path path={0};
     struct nas_fs_node node={0};
     int rc=metadata_target_begin(dirfd,filename,flags,false,
