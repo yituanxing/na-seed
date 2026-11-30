@@ -33,10 +33,20 @@ while [ "$n" -lt 160 ]; do
         ps -ef | grep -E 'lightdm|Xorg|xfce|dbus|elogind|udev' 2>&1
         echo VOID_DESKTOP_OBSERVER_HOME_PERMISSIONS
         ls -ld /home /home/anon /home/anon/.config /home/anon/.cache 2>&1
+        ls -la /home/anon 2>&1
         id anon 2>&1
         cat /proc/mounts 2>&1
         ls -l /usr/bin/xrdb /usr/bin/xfce4-session 2>&1
-        for f in /var/log/lightdm/lightdm.log /var/log/lightdm/x-0.log /var/log/Xorg.0.log; do
+        # Compare actual task credentials with the session user; a process
+        # still running as root or an Xsession failure must not be obscured
+        # by ps or by the host's QEMU timeout.
+        for name in xfce4-session xfwm4 xfdesktop xfce4-panel; do
+            for pid in $(pidof "$name" 2>/dev/null); do
+                echo "VOID_DESKTOP_TASK_STATUS name=$name pid=$pid"
+                grep -E '^(Name|State|Uid|Gid|Groups|PPid|Threads):' "/proc/$pid/status" 2>&1
+            done
+        done
+        for f in /home/anon/.xsession-errors /var/log/lightdm/lightdm.log /var/log/lightdm/x-0.log /var/log/Xorg.0.log; do
             if [ -e "$f" ]; then
                 echo "VOID_DESKTOP_OBSERVER_FILE $f"
                 tail -70 "$f"
