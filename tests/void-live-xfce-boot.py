@@ -87,6 +87,7 @@ with (work / "void-serial.log").open("w") as log:
             # to mislabel a known dangling-File panic as desktop timeout.
             r"\[FAIL\] M1 close of dangling open description",
             r"\[FAIL\] M1 ",
+            r"\[FD PREMATURE FINAL\]",
             "Cannot continue due to errors above",
             pexpect.EOF, pexpect.TIMEOUT
         ], timeout=600)
@@ -94,6 +95,7 @@ with (work / "void-serial.log").open("w") as log:
             labels = ("desktop process failure",
                       "kernel dangling OpenFile panic",
                       "kernel M1 fatal assertion",
+                      "kernel File finalized while live FD remained",
                       "runit emergency shell", "QEMU serial EOF",
                       "guest desktop timeout")
             raise RuntimeError(labels[outcome-1])
