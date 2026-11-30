@@ -269,6 +269,13 @@ with log.open("w") as output:
                             "echo XFCE_FILE=\"$f\"; tail -160 \"$f\"; fi; "
                             "done; echo XFCE_DEBUG_END; true",
                             "FAST_XFCE_USER_SESSION_DIAG", 110, required=False)
+                    if fast_desktop:
+                        # Always run the unchanged distro command as the real
+                        # desktop UID and preserve stderr; these are diagnostics
+                        # only and NEVER satisfy the GUI acceptance gate.
+                        run("sh /root/naseed-xfce-diagnose.sh",
+                            "FAST_REAL_XFCE_EXEC_DIAG", 140,
+                            required=False)
                     raise RuntimeError("original Alpine LightDM/Xfce session did not start")
                 run("su desktop -c 'DISPLAY=:0 XAUTHORITY=/home/desktop/.Xauthority "
                     "xprop -root _NET_SUPPORTING_WM_CHECK' >/root/xfce-wm.log 2>&1 "
