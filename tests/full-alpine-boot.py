@@ -8,6 +8,7 @@ import subprocess
 import pexpect
 
 arch, work, phase = sys.argv[1:]
+xfce_mode = os.environ.get("NAS_FULL_XFCE") == "1"
 work = Path(work).resolve()
 assert phase in ("install", "reboot")
 def fw(*paths):
@@ -167,39 +168,93 @@ with log.open("w") as output:
         # failure must not suppress independent ext4 shutdown/reboot coverage.
         gui_failures = []
         try:
-            # Run the stock compositor from a normal login. The installed distro
-            # service owns seatd; no custom service that launches a fixed app set.
-            run("mkdir -p /run/user/0 && chmod 700 /run/user/0 && "
-                "export XDG_RUNTIME_DIR=/run/user/0 XDG_SESSION_TYPE=wayland "
-                "WAYLAND_DISPLAY=wayland-0 LIBSEAT_BACKEND=seatd GDK_BACKEND=wayland "
-                "XKB_CONFIG_ROOT=/usr/share/X11/xkb NO_AT_BRIDGE=1", "SESSION_ENV")
-            guest.sendline("dbus-run-session -- weston --backend=drm --renderer=gl --drm-device=card0 "
-                           "--idle-time=0 --socket=wayland-0 >/root/weston.log 2>&1 &")
-            guest.expect(r"# ")
-            run("for i in $(seq 1 180); do test -S /run/user/0/wayland-0 && break; sleep 1; done; "
-                "test -S /run/user/0/wayland-0 && grep -qi 'GL renderer:.*virgl' /root/weston.log "
-                "&& wayland-info > /root/wayland-info.log && grep -q xdg_wm_base /root/wayland-info.log",
-                "REAL_VIRGL_SESSION", 400)
-            guest.sendline("WAYLAND_DEBUG=client thunar /root/desktop >/root/thunar.log 2>&1 &")
-            guest.expect(r"# ")
-            run("for i in $(seq 1 120); do grep -q get_toplevel /root/thunar.log && break; sleep 1; done; "
-                "pidof thunar >/dev/null && grep -q get_toplevel /root/thunar.log", "REAL_DESKTOP_APP", 300)
-            for _ in range(90):
-                time.sleep(1)
-                after = screenshot("desktop")
-                sample = range(0, len(after), 3*37)
-                colors = len({after[i:i+3] for i in sample})
-                changed = sum(before[i:i+3] != after[i:i+3] for i in sample)
-                if colors > 80 and changed > 300:
-                    break
+            if xfce_mode:
+                # Normal original Alpine OpenRC/LightDM graphical login, no
+                # guest-specific compositor, fake WM or substituted application.
+                # Auto-login is an ordinary supported LightDM seat setting for CI.
+                lightdm_ok = run("rc-service lightdm status", "STOCK_LIGHTDM",
+                                 required=False)
+                run("test -f /usr/share/xsessions/xfce.desktop && "
+                    "apk info -e xfce4 lightdm xorg-server && "
+                    "test -x /usr/bin/startxfce4", "STOCK_XFCE_PACKAGES")
+                session_ok = run(
+                    "for i in $(seq 1 180); do "
+                    "if pidof xfce4-session >/dev/null && "
+                    "pidof xfwm4 >/dev/null && "
+                    "pidof xfdesktop >/dev/null && "
+                    "pidof xfce4-panel >/dev/null; then break; fi; sleep 1; done; "
+                    "pidof xfce4-session && pidof xfwm4 && "
+                    "pidof xfdesktop && pidof xfce4-panel",
+                    "STOCK_XFCE_SESSION", 400, required=False)
+                if not lightdm_ok or not session_ok:
+                    run("rc-status -a; ps -ef | grep -E 'lightdm|Xorg|xfce' ; "
+                        "ls -l /dev/tty0 /dev/tty1 /dev/tty7 /dev/dri/card0 2>&1; "
+                        "tail -100 /var/log/lightdm/lightdm.log "
+                        "/var/log/lightdm/x-0.log /var/log/Xorg.0.log "
+                        "/home/desktop/.xsession-errors 2>/dev/null; true",
+                        "STOCK_XFCE_DIAG", 100, required=False)
+                    raise RuntimeError("original Alpine LightDM/Xfce session did not start")
+                run("su desktop -c 'DISPLAY=:0 XAUTHORITY=/home/desktop/.Xauthority "
+                    "xprop -root _NET_SUPPORTING_WM_CHECK' >/root/xfce-wm.log 2>&1 "
+                    "&& grep -q _NET_SUPPORTING_WM_CHECK /root/xfce-wm.log",
+                    "STOCK_XFCE_WINDOW_MANAGER", 100)
+                guest.sendline(
+                    "su desktop -c 'DISPLAY=:0 XAUTHORITY=/home/desktop/.Xauthority "
+                    "thunar /home/desktop' >/root/xfce-thunar.log 2>&1 &")
+                guest.expect(r"# ")
+                run("for i in $(seq 1 120); do pidof thunar >/dev/null "
+                    "&& break; sleep 1; done; pidof thunar",
+                    "STOCK_XFCE_THUNAR", 260)
+                for _ in range(120):
+                    time.sleep(1)
+                    after = screenshot("xfce-desktop")
+                    sample = range(0, len(after), 3*37)
+                    colors = len({after[i:i+3] for i in sample})
+                    changed = sum(before[i:i+3] != after[i:i+3] for i in sample)
+                    if colors > 80 and changed > 300:
+                        break
+                else:
+                    raise RuntimeError("stock Xfce did not produce real VirtIO-GPU host pixels")
+                print(f"PASS: {arch}/{phase} stock Alpine Xfce desktop pixels "
+                      f"colors={colors} changed={changed}", flush=True)
             else:
-                raise RuntimeError("original desktop did not produce real VirGL host pixels")
-            print(f"PASS: {arch}/{phase} real SDL colors={colors}, changed={changed}", flush=True)
+                # Run the stock compositor from a normal login. The installed distro
+                # service owns seatd; no custom service that launches a fixed app set.
+                run("mkdir -p /run/user/0 && chmod 700 /run/user/0 && "
+                    "export XDG_RUNTIME_DIR=/run/user/0 XDG_SESSION_TYPE=wayland "
+                    "WAYLAND_DISPLAY=wayland-0 LIBSEAT_BACKEND=seatd GDK_BACKEND=wayland "
+                    "XKB_CONFIG_ROOT=/usr/share/X11/xkb NO_AT_BRIDGE=1", "SESSION_ENV")
+                guest.sendline("dbus-run-session -- weston --backend=drm --renderer=gl --drm-device=card0 "
+                               "--idle-time=0 --socket=wayland-0 >/root/weston.log 2>&1 &")
+                guest.expect(r"# ")
+                run("for i in $(seq 1 180); do test -S /run/user/0/wayland-0 && break; sleep 1; done; "
+                    "test -S /run/user/0/wayland-0 && grep -qi 'GL renderer:.*virgl' /root/weston.log "
+                    "&& wayland-info > /root/wayland-info.log && grep -q xdg_wm_base /root/wayland-info.log",
+                    "REAL_VIRGL_SESSION", 400)
+                guest.sendline("WAYLAND_DEBUG=client thunar /root/desktop >/root/thunar.log 2>&1 &")
+                guest.expect(r"# ")
+                run("for i in $(seq 1 120); do grep -q get_toplevel /root/thunar.log && break; sleep 1; done; "
+                    "pidof thunar >/dev/null && grep -q get_toplevel /root/thunar.log", "REAL_DESKTOP_APP", 300)
+                for _ in range(90):
+                    time.sleep(1)
+                    after = screenshot("desktop")
+                    sample = range(0, len(after), 3*37)
+                    colors = len({after[i:i+3] for i in sample})
+                    changed = sum(before[i:i+3] != after[i:i+3] for i in sample)
+                    if colors > 80 and changed > 300:
+                        break
+                else:
+                    raise RuntimeError("original desktop did not produce real VirGL host pixels")
+                print(f"PASS: {arch}/{phase} real SDL colors={colors}, changed={changed}", flush=True)
         except (RuntimeError, pexpect.TIMEOUT, pexpect.EOF) as exc:
             gui_failures.append(str(exc))
             print(f"FAIL: {arch}/{phase} real GUI: {exc}", flush=True)
             try:
-                run("tail -90 /root/weston.log /root/thunar.log 2>/dev/null; true", "REAL_GUI_DIAGNOSTICS", 40, required=False)
+                run(("tail -100 /var/log/lightdm/lightdm.log /var/log/lightdm/x-0.log "
+                     "/root/xfce-wm.log /root/xfce-thunar.log 2>/dev/null; true"
+                     if xfce_mode else
+                     "tail -90 /root/weston.log /root/thunar.log 2>/dev/null; true"),
+                    "REAL_GUI_DIAGNOSTICS", 40, required=False)
             except (RuntimeError, pexpect.TIMEOUT, pexpect.EOF) as diag:
                 print(f"WARN: {arch}/{phase} GUI diagnostic failed: {diag}", flush=True)
         guest.sendline("poweroff")
