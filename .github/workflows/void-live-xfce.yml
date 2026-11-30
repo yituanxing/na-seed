@@ -54,6 +54,23 @@ jobs:
           apt-get source virglrenderer
           src=$(find . -maxdepth 1 -type d -name 'virglrenderer-*' | sort | head -n1)
           test -n "$src"
+          # Isolate QEMU's documented GL-context-current regression:
+          # UI SET_SCANOUT/FLUSH can switch the current OpenGL context while
+          # vrend caches the old one. Force a real rebind immediately before
+          # the NEXT genuine Mesa submit, then leave its bytes unchanged.
+          # This patches only the disposable CI host renderer. It cannot
+          # fabricate pixels, alter Void, or relax the desktop acceptance.
+          python3 - "$src/src/virglrenderer.c" <<'PY'
+          from pathlib import Path
+          import sys
+          source=Path(sys.argv[1])
+          data=source.read_text()
+          old="return ctx->submit_cmd(ctx, buffer, ndw * sizeof(uint32_t));"
+          new=("/* NaSeed CI: rebind after QEMU UI context switches. */\n"
+               "   virgl_renderer_force_ctx_0();\n   "+old)
+          assert data.count(old)==1, "virgl upstream submit signature changed"
+          source.write_text(data.replace(old,new))
+          PY
           meson setup "$src/_naseed_debug" "$src" --buildtype=debug -Db_ndebug=false -Dprefix=/usr/local
           meson compile -C "$src/_naseed_debug" -j 2
           sudo meson install -C "$src/_naseed_debug"
