@@ -87,6 +87,7 @@ with log.open("w") as output:
         run("modprobe -q unix && test -s /lib/modules/$(uname -r)/modules.builtin",
             "UNIX_BUILTIN")
         run("python3 /root/naseed-unix-probe.py", "UNIX_REAL_ABI", 120)
+        run("python3 /root/naseed-pidfd-probe.py", "PIDFD_WAITID_ABI", 120)
         run("python3 /root/naseed-devtmpfs-probe.py", "DEVTMPFS_REAL_SYMLINK_RENAME", 120)
         run("python3 /root/naseed-kobject-probe.py", "KOBJECT_UDEV_GROUP2", 120)
         # A failed system daemon must not conceal independent distro
