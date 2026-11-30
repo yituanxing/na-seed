@@ -188,9 +188,11 @@ with log.open("w") as output:
                     "STOCK_XFCE_SESSION", 400, required=False)
                 if not lightdm_ok or not session_ok:
                     run("rc-status -a; ps -ef | grep -E 'lightdm|Xorg|xfce' ; "
+                        "ls -l /dev/tty0 /dev/tty1 /dev/tty7 /dev/dri/card0 2>&1; "
                         "tail -100 /var/log/lightdm/lightdm.log "
-                        "/var/log/lightdm/x-0.log /home/desktop/.xsession-errors "
-                        "2>/dev/null; true", "STOCK_XFCE_DIAG", 100, required=False)
+                        "/var/log/lightdm/x-0.log /var/log/Xorg.0.log "
+                        "/home/desktop/.xsession-errors 2>/dev/null; true",
+                        "STOCK_XFCE_DIAG", 100, required=False)
                     raise RuntimeError("original Alpine LightDM/Xfce session did not start")
                 run("su desktop -c 'DISPLAY=:0 XAUTHORITY=/home/desktop/.Xauthority "
                     "xprop -root _NET_SUPPORTING_WM_CHECK' >/root/xfce-wm.log 2>&1 "
