@@ -14,6 +14,7 @@ if ! chmod 0600 "/proc/$/fd/8" 2>&1; then
     echo VOID_PROC_FD_MAGIC_CHMOD_FAIL
     exec 8<&-
     rm -f "$procfd_probe"
+    echo VOID_DESKTOP_OBSERVER_FAIL_REAL_XFCE_PROCESSES
     exit 1
 fi
 procfd_mode=$(stat -c '%a' "$procfd_probe" 2>/dev/null)
@@ -21,6 +22,7 @@ exec 8<&-
 rm -f "$procfd_probe"
 if [ "$procfd_mode" != 600 ]; then
     echo "VOID_PROC_FD_MAGIC_CHMOD_FAIL mode=$procfd_mode"
+    echo VOID_DESKTOP_OBSERVER_FAIL_REAL_XFCE_PROCESSES
     exit 1
 fi
 echo VOID_PROC_FD_MAGIC_CHMOD_PASS
