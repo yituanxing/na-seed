@@ -48,6 +48,9 @@ int nas_vfs_path_parent(const struct nas_vfs_path *current,
                         struct nas_vfs_path *out);
 int nas_vfs_path_lookup_child(const struct nas_vfs_path *parent,
                               const char *name,struct nas_vfs_path *out);
+/* Check an owned Path against a root clamp by Dentry ancestry, not strings. */
+bool nas_vfs_path_beneath(const struct nas_vfs_path *path,
+                         const struct nas_vfs_path *root);
 /* Backend-owned directory metadata in kernel memory, independent of
  * Linux userspace dirent64 layout or any concrete filesystem structures. */
 struct nas_vfs_dirent {
@@ -81,6 +84,11 @@ struct nas_vfs_type {
      * i_op->get_link, NaOS vfs_inode operation). A renamed symlink keeps
      * the same content across open handles and mount aliases. */
     int (*readlink)(const struct nas_fs_node *,char target[256]);
+    /* Linux procfd is a MAGIC symlink: follow its live File-owned VFS Path,
+     * never reopen the diagnostic readlink text (which may name pipe:[N]
+     * or a renamed/unlinked inode). Normal symlinks leave this NULL. The
+     * callback transfers one independent owned Path into out on success. */
+    int (*follow_magic)(const struct nas_fs_node *,struct nas_vfs_path *);
     /* Symmetric lifetime hooks for a provider's FIRST generic VFS inode
      * lease and LAST release. devfs uses these to pin published class-node
      * storage through cached positive dentries, independent of OpenFiles. */
