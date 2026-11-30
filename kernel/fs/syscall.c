@@ -258,8 +258,14 @@ void nas_fs_description_final_close(unsigned slot) {
 void nas_fs_drop_kernel_description(unsigned slot) {
     if(slot>=NAS_OPEN_FILE_LIMIT || !nas_open_files[slot].refcount)
         nas_fs_fail("kernel description refcount corrupted");
-    if(!--nas_open_files[slot].refcount)
+    if(!--nas_open_files[slot].refcount) {
+        if(slot==0) {
+            nas_print("[FD SLOT0 KERNEL LAST] pid=");
+            nas_dec(nas_current_task ? nas_current_task->pid:0);
+            nas_print("\n");
+        }
         nas_fs_description_final_close(slot);
+    }
 }
 void nas_fs_close_fd(uint64_t fd) {
     /* Linux POSIX locks are PROCESS-owned and closing even one descriptor

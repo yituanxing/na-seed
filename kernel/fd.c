@@ -257,9 +257,19 @@ unsigned nas_fd_close(struct nas_task *task, unsigned fd) {
         nas_print("\n");
         nas_fail("close of dangling open description");
     }
+    /* Preserve the exact losing FD identity for the reproducible Void
+     * slot-0 premature finalization. No reference counts or close
+     * semantics are changed by this diagnostic. */
+    const uint8_t closing_kind=task->fds->entries[fd].kind;
     nas_open_files[slot].refcount--;
     bool last=nas_open_files[slot].refcount==0;
     task->fds->entries[fd]=(struct nas_fd_entry){0};
+    if(last && slot==0) {
+        nas_print("[FD SLOT0 USER LAST] pid=");nas_dec(task->pid);
+        nas_print(" fd=");nas_dec(fd);
+        nas_print(" kind=");nas_dec(closing_kind);
+        nas_print("\n");
+    }
     return last ? slot : NAS_OPEN_FILE_LIMIT;
 }
 
