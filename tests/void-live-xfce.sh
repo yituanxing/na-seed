@@ -168,9 +168,11 @@ if [ "${VOID_DIAGNOSTIC_ISOLATE_SERVICE_STORM:-0}" != "1" ]; then
     # The pinned Void ISO may differ from upstream's current package.
     # Detect the actual existing command, not one hardcoded whitespace
     # representation. Preserve its exact executable and all arguments.
-    if sudo grep -Eq '^[[:space:]]*exec[[:space:]]+.*NetworkManager.*>/dev/null' "$nmrun"; then
-        sudo sed -i '/^[[:space:]]*exec[[:space:]]\+.*NetworkManager/ s#>/dev/null#>/dev/console#g' "$nmrun"
-        sudo grep -Eq '^[[:space:]]*exec[[:space:]]+.*NetworkManager.*>/dev/console' "$nmrun" || {
+    if sudo grep -Eq '^[[:space:]]*exec[[:space:]]+.*NetworkManager.*>[[:space:]]*/dev/null' "$nmrun"; then
+        # Void 2025 has "exec NetworkManager -n > /dev/null 2>&1":
+        # the space after > is important. Preserve -n and the command.
+        sudo sed -i '/^[[:space:]]*exec[[:space:]]\+.*NetworkManager/ s#>[[:space:]]*/dev/null#>/dev/console#g' "$nmrun"
+        sudo grep -Eq '^[[:space:]]*exec[[:space:]]+.*NetworkManager.*>[[:space:]]*/dev/console' "$nmrun" || {
             echo "FAIL: NM stderr diagnostic redirection was not installed"
             exit 1
         }
