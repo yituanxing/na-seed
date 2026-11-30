@@ -49,10 +49,10 @@ with (work / "void-serial.log").open("w") as log:
     try:
         # This is Void's original runit PID1 and original agetty binary;
         # only the serial service definition is staged for observability.
-        guest.expect("login:", timeout=320)
+        guest.expect("login:", timeout=180)
         guest.sendline("root")
         guest.expect("Password:", timeout=30)
-        guest.sendline("voidlinux")
+        guest.sendline("naseed-ci-only")
         guest.expect(r"[#] ", timeout=60)
 
         def run(command, tag, timeout=100, required=True):
