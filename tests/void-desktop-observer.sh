@@ -6,7 +6,7 @@ exec >/dev/console 2>&1
 echo VOID_DESKTOP_OBSERVER_BEGIN
 n=0
 stable=0
-while [ "$n" -lt 80 ]; do
+while [ "$n" -lt 32 ]; do
     if pidof Xorg >/dev/null 2>&1 &&
        pidof xfce4-session >/dev/null 2>&1 &&
        pidof xfwm4 >/dev/null 2>&1 &&
@@ -23,7 +23,18 @@ while [ "$n" -lt 80 ]; do
         exit 0
     fi
     n=$((n+1))
-    sleep 2
+    if [ "$n" = 8 ] || [ "$n" = 16 ] || [ "$n" = 24 ]; then
+        echo "VOID_DESKTOP_OBSERVER_PROGRESS iteration=$n"
+        sv status lightdm 2>&1
+        ps -ef | grep -E 'lightdm|Xorg|xfce|dbus|elogind|udev' 2>&1
+        for f in /var/log/lightdm/lightdm.log /var/log/lightdm/x-0.log /var/log/Xorg.0.log; do
+            if [ -e "$f" ]; then
+                echo "VOID_DESKTOP_OBSERVER_FILE $f"
+                tail -70 "$f"
+            fi
+        done
+    fi
+    sleep 1
 done
 echo VOID_DESKTOP_OBSERVER_FAIL_REAL_XFCE_PROCESSES
 echo VOID_DESKTOP_OBSERVER_SERVICE_STATE
