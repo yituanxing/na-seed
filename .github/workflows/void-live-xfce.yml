@@ -122,7 +122,12 @@ jobs:
           where=transfer_matches[0].end()
           sample=r"""
             static unsigned naseed_front_samples = 0;
-            if (handle == 0x500d0001u && naseed_front_samples++ < 16) {
+            /* Resource IDs encode file slot in bits 16..24.  Original
+             * Xorg obtains a different slot on each full distro boot;
+             * match BO handle 1 for any live file, not slot 13 only. */
+            if ((handle & 0xff00ffffu) == 0x50000001u &&
+                (naseed_front_samples++ < 8 ||
+                 (naseed_front_samples % 32u) == 0u)) {
                 struct virgl_renderer_resource_info front = {0};
                 int info_rc = virgl_renderer_resource_get_info(handle, &front);
                 unsigned nonblack = 0;
