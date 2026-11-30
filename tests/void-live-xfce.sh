@@ -13,9 +13,15 @@ if ! test -s "$work/$iso"; then
     curl --fail --location --retry 3 --output "$work/$iso" "$url/$iso"
 fi
 curl --fail --location --retry 3 --output "$work/sha256sum.txt" "$url/sha256sum.txt"
-checksum=$(awk -v name="$iso" '$2==name {print}' "$work/sha256sum.txt")
-test -n "$checksum"
-(cd "$work"; printf '%s\n' "$checksum" | sha256sum --check --status)
+# The publisher uses BSD-style SHA256 lines:
+# SHA256 (void-live-x86_64-musl-20250202-xfce.iso) = <digest>
+# Pin the independently reviewed release digest, not merely a co-downloaded
+# manifest, and verify both the upstream manifest and the ISO bytes.
+expected=eaf73fabc4256af9f048dd440ae3b707776aebf601d282d2d66a26c50f2bc802
+manifest=$(awk -v name="$iso" '$1 == "SHA256" && $2 == "(" name ")" && $3 == "=" {print $4}' "$work/sha256sum.txt")
+test "$manifest" = "$expected" || { echo "FAIL: official Void manifest digest differs"; exit 1; }
+actual=$(sha256sum "$work/$iso" | awk '{print $1}')
+test "$actual" = "$expected" || { echo "FAIL: downloaded Void ISO hash mismatch"; exit 1; }
 echo "VOID_VENDOR_ISO_SHA256_PASS: $iso"
 # Official void-mklive has /LiveOS/squashfs.img -> LiveOS/rootfs.img (ext3).
 # Only its published root is used; no package manager provisioning.
