@@ -112,6 +112,11 @@ sudo ln -sfn /etc/sv/naseed-serial-observer "$root/etc/runit/runsvdir/default/na
 sudo install -m 0755 tests/void-runit-diagnose.sh "$root/root/naseed-void-runit-diagnose.sh"
 sudo test -f "$root/etc/runit/2"
 sudo sed -i '2i /bin/sh /root/naseed-void-runit-diagnose.sh || :' "$root/etc/runit/2"
+# Observe original LightDM/Xorg/Xfce even if agetty/login/PAM cannot
+# acquire the physical serial terminal. This must not substitute for a
+# service or turn an absent desktop into a synthetic PASS.
+sudo install -m 0755 tests/void-desktop-observer.sh "$root/root/naseed-void-desktop-observer.sh"
+sudo sed -i '3i /bin/sh /root/naseed-void-desktop-observer.sh \&' "$root/etc/runit/2"
 # Stage a deterministic lab password for the ORIGINAL Void login/PAM chain.
 # Do not bypass agetty, login, or LightDM authentication.
 printf 'root:naseed-ci-only\n' | sudo chroot "$root" /usr/bin/chpasswd
