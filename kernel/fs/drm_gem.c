@@ -11,6 +11,7 @@
 #include "../mm/device_backing.h"
 #include "../mm/frame.h"
 #include "../mm/heap.h"
+#include "../drivers/serial.h"
 #include "../lib/string.h"
 #include "../errno.h"
 #include "../fd.h"
@@ -153,7 +154,25 @@ int nas_drm_gem_create(unsigned slot,uint32_t width,uint32_t height,
     struct gem_object *o=NULL;
     for(unsigned i=0;i<GEM_MAX_OBJECTS;i++)
         if(!objects[i].refs) {o=&objects[i];break;}
-    if(!o)return -ENOSPC;
+    if(!o) {
+        /* Distinguish exhaustion of the GLOBAL real GEM object ledger from
+         * the per-File VirGL handle limit. Never enlarge either blindly:
+         * the correct fix may be delayed teardown or missing GEM_CLOSE. */
+        static unsigned full_reports;
+        if(full_reports++<12U) {
+            nas_print("[GEM POOL FULL] requester_slot=");nas_dec(slot);
+            nas_print(" objects=");nas_dec(GEM_MAX_OBJECTS);
+            unsigned live_on_slot=0,held_by_vma=0;
+            for(unsigned i=0;i<GEM_MAX_OBJECTS;i++) {
+                if(objects[i].owner_slot==slot)live_on_slot++;
+                if(objects[i].refs && !objects[i].handle_live)held_by_vma++;
+            }
+            nas_print(" requester_objects=");nas_dec(live_on_slot);
+            nas_print(" handle_closed_but_pinned=");nas_dec(held_by_vma);
+            nas_print("\n");
+        }
+        return -ENOSPC;
+    }
     uint64_t *frames=nas_heap_calloc(pages,sizeof(*frames));
     if(!frames)return -ENOMEM;
     unsigned allocated=0;
