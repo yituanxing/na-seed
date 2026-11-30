@@ -312,6 +312,12 @@ jobs:
           meson compile -C "$src/_naseed_debug" -j 2
           sudo meson install -C "$src/_naseed_debug"
           sudo ldconfig
+          # Fail at build time if the exact diagnostics were not actually
+          # linked into QEMU's LD_LIBRARY_PATH-selected upstream renderer.
+          lib=/usr/local/lib/x86_64-linux-gnu/libvirglrenderer.so.1
+          strings "$lib" | grep -F NASEED_HOST_DRAW_STATE >/dev/null
+          strings "$lib" | grep -F NASEED_POST_SUBMIT_SUMMARY >/dev/null
+          echo VOID_VIRGL_POST_DRAW_AND_SUBMIT_PROBES_LINKED=1
           # QEMU may dlopen the virglrenderer library from its GPU module,
           # so ldd of the main executable cannot prove the dependency.
           # Verify the installed debug .so and pin its lookup at runtime.
