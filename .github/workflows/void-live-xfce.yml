@@ -28,7 +28,7 @@ jobs:
             xorriso squashfs-tools busybox-static qemu-system-x86 qemu-system-gui \
             ipxe-qemu ovmf dosfstools mtools e2fsprogs fdisk \
             libvirglrenderer1 libegl1 libgl1-mesa-dri libgl1 \
-            xvfb xauth x11-apps imagemagick
+            xvfb xauth x11-apps x11-utils imagemagick
           rustup toolchain install nightly-2026-11-13 --profile minimal \
             --component rust-src --target x86_64-unknown-none
       - name: Enable KVM acceleration when the hosted x86 runner exposes it
