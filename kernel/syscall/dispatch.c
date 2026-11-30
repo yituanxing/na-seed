@@ -160,9 +160,16 @@ static uint64_t nas_time_read_request(uint64_t addr,uint64_t *ns) {
  */
 static uint64_t nas_time_read_clock(uint64_t clockid,uint64_t dst,bool resolution) {
     const bool coarse=clockid==5ULL || clockid==6ULL;
-    const bool realtime=clockid==0ULL || clockid==5ULL;
+    /* Linux CLOCK_BOOTTIME (7) counts suspended time, but NaSeed has no
+     * suspend/resume state, so it is precisely CLOCK_MONOTONIC. The ALARM
+     * variants differ in timer wakeup, not in clock_gettime() readings.
+     * CLOCK_MONOTONIC_RAW is also the real hardware counter because
+     * adjtimex disciplines only the wall clock, never monotonic ticks. */
+    const bool monotonic=clockid==1ULL || clockid==4ULL ||
+                         clockid==6ULL || clockid==7ULL || clockid==9ULL;
+    const bool realtime=clockid==0ULL || clockid==5ULL || clockid==8ULL;
     uint64_t now;
-    if(clockid==1ULL || clockid==6ULL) {
+    if(monotonic) {
         now=resolution ? nas_arch_clock_resolution_ns() : nas_arch_monotonic_ns();
     } else if(realtime) {
         if(!nas_time_realtime_available())return (uint64_t)-EOPNOTSUPP;
