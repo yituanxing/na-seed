@@ -149,15 +149,13 @@ static bool queue_event(struct kobject_socket *s,const uint8_t *bytes,
  * Each datagram is the Linux NUL-delimited uevent environment format, not a
  * netlink nlmsghdr. Packet size, queue storage, multicast membership and
  * overrun are bounded independently for each real subscriber. */
-#if defined(NAS_ENABLE_VIRTIO_INPUT) || \
-    defined(NAS_ENABLE_H12_QEMU_USB_HID_USERLAND) || \
-    defined(NAS_ENABLE_H13_QEMU_USB_MOUSE_USERLAND) || \
-    defined(NAS_ENABLE_H14_QEMU_DUAL_HID_USERLAND)
 struct event_builder {
     uint8_t data[KOBJECT_KERNEL_EVENT_BYTES];
     unsigned length;
     bool error;
 };
+/* Linux KOBJECT_UEVENT SEQNUM belongs to the kernel, not to a single class. */
+static uint64_t kobject_sequence;
 static void append_piece(struct event_builder *b,const char *piece) {
     if(b->error)return;
     while(*piece) {
@@ -187,6 +185,10 @@ static void event_device_path(struct event_builder *b,unsigned index,
         append_integer(b,index);
     }
 }
+#if defined(NAS_ENABLE_VIRTIO_INPUT) || \
+    defined(NAS_ENABLE_H12_QEMU_USB_HID_USERLAND) || \
+    defined(NAS_ENABLE_H13_QEMU_USB_MOUSE_USERLAND) || \
+    defined(NAS_ENABLE_H14_QEMU_DUAL_HID_USERLAND)
 int nas_netlink_kobject_emit_input(unsigned index,bool event_node,
                                   const char *action) {
     const struct nas_input_device *device=nas_input_device_at(index);
@@ -211,8 +213,7 @@ int nas_netlink_kobject_emit_input(unsigned index,bool event_node,
         append_piece(&b,"MINOR=");append_integer(&b,index+64U);
         append_nul(&b);
     }
-    static uint64_t sequence;
-    append_piece(&b,"SEQNUM=");append_integer(&b,++sequence);
+    append_piece(&b,"SEQNUM=");append_integer(&b,++kobject_sequence);
     append_nul(&b);
     if(b.error)return -EOVERFLOW;
     for(unsigned slot=0;slot<NAS_OPEN_FILE_LIMIT;slot++) {
@@ -230,6 +231,37 @@ int nas_netlink_kobject_emit_input(unsigned index,bool event_node,
     return -EOPNOTSUPP; /* Input core is absent from this kernel build. */
 }
 #endif
+/* Real DRM devices have been enumerated by the physical GPU owner before
+ * userspace starts. A write to their existing sysfs uevent attribute
+ * replays KOBJ_ADD exactly as Linux udevadm trigger expects. The caller
+ * validates the physical sysfs node; this never fabricates a new GPU. */
+int nas_netlink_kobject_emit_drm(const char *devpath,bool render,
+                                const char *action) {
+    if(!devpath || strncmp(devpath,"/devices/",9U))return -EINVAL;
+    if(!action || (strcmp(action,"add") && strcmp(action,"change") &&
+                   strcmp(action,"remove")))return -EINVAL;
+    struct event_builder b={0};
+    append_piece(&b,action);append_piece(&b,"@");
+    append_piece(&b,devpath);append_nul(&b);
+    append_piece(&b,"ACTION=");append_piece(&b,action);append_nul(&b);
+    append_piece(&b,"DEVPATH=");append_piece(&b,devpath);append_nul(&b);
+    append_piece(&b,"SUBSYSTEM=drm");append_nul(&b);
+    append_piece(&b,"DEVTYPE=drm_minor");append_nul(&b);
+    append_piece(&b,"DEVNAME=dri/");
+    append_piece(&b,render?"renderD128":"card0");append_nul(&b);
+    append_piece(&b,"MAJOR=226");append_nul(&b);
+    append_piece(&b,render?"MINOR=128":"MINOR=0");append_nul(&b);
+    append_piece(&b,"SEQNUM=");append_integer(&b,++kobject_sequence);
+    append_nul(&b);
+    if(b.error)return -EOVERFLOW;
+    for(unsigned slot=0;slot<NAS_OPEN_FILE_LIMIT;slot++) {
+        struct kobject_socket *s=live(slot);
+        if(!s || !(s->groups&KOBJECT_KERNEL_GROUP))continue;
+        (void)queue_event(s,b.data,b.length,KOBJECT_KERNEL_GROUP,
+                          0,0,0,0);
+    }
+    return 0;
+}
 int64_t nas_netlink_kobject_sendto(unsigned slot,const uint8_t *bytes,
     unsigned length,const uint8_t *destination,unsigned destination_length) {
     struct kobject_socket *sending=live(slot);
