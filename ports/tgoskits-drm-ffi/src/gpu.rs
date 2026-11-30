@@ -312,13 +312,14 @@ static RENDER_CONTEXTS: [AtomicBool; RENDER_SLOTS] =
 // Experimental profile only: original Alpine GTK/VTE clients can require
 // more than 16 concurrent resources. Keep this bounded; each resource retains
 // its original per-File ownership, GEM/VMA refs and host fence teardown.
-// Original Xorg/Mesa with an entire Xfce desktop retains substantially
-// more than 64 live textures, glyph atlases and buffers per DRM File.
-// The resource-id wire layout allocates 8 bits for the per-File BO handle,
-// so 192 stays within the genuine 1..255 range. Keep the C ioctl buffer,
-// GEM handle partition and global object pool consistent with this bound.
-const BO_PER_FILE: usize = 192;
-const _: () = assert!(BO_PER_FILE < 256);
+// Real full-Xfce Mesa exhausted 192 live BO handles while still correctly
+// GEM_CLOSE-ing old resources. The old resource ID (file << 8) would ALIAS
+// handles >=256 across files, so the handle limit cannot be widened alone.
+// Reserve 16 low bits for a per-File handle and 9 bits for the shared global
+// File slot. No resource ID is ever reused until its original QEMU UNREF
+// fence retires. C GEM/DRM share the matching 512-handle partition.
+const BO_PER_FILE: usize = 512;
+const _: () = assert!(BO_PER_FILE < 65536 && RENDER_SLOTS <= 512);
 static RENDER_BO_SIZE: [AtomicU32; RENDER_SLOTS * BO_PER_FILE] =
     [const { AtomicU32::new(0) }; RENDER_SLOTS * BO_PER_FILE];
 // Keep shape facts for validating guest-supplied 3D transfers before
@@ -359,7 +360,8 @@ fn bo_index(file: usize, handle: u32) -> Result<usize, i32> {
     Ok(file * BO_PER_FILE + (handle as usize - 1))
 }
 fn bo_resource_id(file: usize, handle: u32) -> u32 {
-    0x5000_0000 | ((file as u32) << 8) | handle
+    debug_assert!(file < RENDER_SLOTS && handle > 0 && handle <= BO_PER_FILE as u32);
+    0x5000_0000 | ((file as u32) << 16) | handle
 }
 
 // Physical pages come from NaSeed's EXISTING refcounted GEM implementation.
