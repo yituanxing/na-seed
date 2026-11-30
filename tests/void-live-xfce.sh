@@ -123,6 +123,14 @@ sudo sed -i '2i /bin/sh /root/naseed-void-runit-diagnose.sh || :' "$root/etc/run
 # Observe original LightDM/Xorg/Xfce even if agetty/login/PAM cannot
 # acquire the physical serial terminal. This must not substitute for a
 # service or turn an absent desktop into a synthetic PASS.
+# Read-only X11 protocol inspector, built with the host's preinstalled Go.
+# Pure static helper: does not alter original publisher Xorg/Xfce binaries.
+GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+  go build -trimpath -ldflags='-s -w' -o "$work/naseed-x11-window-probe" \
+  tests/void-x11-window-probe.go
+sudo mkdir -p "$root/usr/local/bin"
+sudo install -m 0755 "$work/naseed-x11-window-probe" \
+  "$root/usr/local/bin/naseed-x11-window-probe"
 sudo install -m 0755 tests/void-desktop-observer.sh "$root/root/naseed-void-desktop-observer.sh"
 sudo sed -i '3i /bin/sh /root/naseed-void-desktop-observer.sh \&' "$root/etc/runit/2"
 # Stage a deterministic lab password for the ORIGINAL Void login/PAM chain.
