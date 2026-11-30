@@ -106,6 +106,15 @@ printf '%s\n' '#!/bin/sh' "exec $agetty -L ttyS0 115200 vt100" |
     sudo tee "$root/etc/sv/naseed-serial-observer/run" >/dev/null
 sudo chmod 0755 "$root/etc/sv/naseed-serial-observer/run"
 sudo ln -sfn /etc/sv/naseed-serial-observer "$root/etc/runit/runsvdir/default/naseed-serial-observer"
+# Insert an observer BEFORE original runsvdir, only for this test image.
+# It runs original runsv once against an isolated disposable service and
+# does not change upstream runit/Xorg/LightDM binaries or success gates.
+sudo install -m 0755 tests/void-runit-diagnose.sh "$root/root/naseed-void-runit-diagnose.sh"
+sudo test -f "$root/etc/runit/2"
+sudo sed -i '2i /bin/sh /root/naseed-void-runit-diagnose.sh || :' "$root/etc/runit/2"
+# Stage a deterministic lab password for the ORIGINAL Void login/PAM chain.
+# Do not bypass agetty, login, or LightDM authentication.
+printf 'root:naseed-ci-only\n' | sudo chroot "$root" /usr/bin/chpasswd
 echo "VOID_VENDOR_XFCE_ROOTFS_PASS: publisher-provided Xfce, runit and LightDM intact"
 sudo umount "$root"
 mounted=0
