@@ -14,7 +14,7 @@ use virtio_drivers::{
     transport::{DeviceStatus, DeviceType, InterruptStatus, Transport},
 };
 use zerocopy::{FromBytes, Immutable, IntoBytes};
-use virtio_gpu::{BlobMemory, GpuBox, ResourceCreate3d, Transfer3d, VirtIoGpu};
+use virtio_gpu::{BlobMemory, GpuBox, Rect, ResourceCreate3d, Transfer3d, VirtIoGpu};
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
 unsafe extern "C" {
@@ -332,6 +332,11 @@ static RENDER_BO_HEIGHT: [AtomicU32; RENDER_SLOTS * BO_PER_FILE] =
  * global GEM object pool. Record which one is actually exhausted before
  * adjusting resource lifetime/size; never silently recycle host BO IDs. */
 static BO_FULL_REPORTS: AtomicU32 = AtomicU32::new(0);
+/* Original VirtIoGpu::set_scanout owns this real output. A C KMS FB pin
+ * keeps the associated VirGL resource alive until we restore the driver's
+ * original 2D display scanout. Host resource IDs are never guessed. */
+static ACTIVE_3D_SCANOUT: AtomicU32 = AtomicU32::new(0);
+static ACTIVE_3D_FILE: AtomicU32 = AtomicU32::new(u32::MAX);
 #[repr(C)]
 pub struct GuestResource3d {
     target: u32, format: u32, bind: u32, width: u32, height: u32,
@@ -643,6 +648,74 @@ pub extern "C" fn nas_tgos_original_gpu_render_resource_close(
         Ok(())
     }) {
         Ok(()) => 0, Err(e) => e,
+    }
+}
+
+/* Bind the exact front KMS VirGL image to QEMU's real scanout rather
+ * than copying its GPU texture through a CPU-owned 2D staging resource.
+ * All hardware operations are original TGOSKits VirtIoGpu methods. The
+ * caller's existing pinned KMS framebuffer owns the resource lifetime.
+ * Every accepted command drains the real device queue and async error sink.
+ */
+#[unsafe(no_mangle)]
+pub extern "C" fn nas_tgos_original_gpu_render_present_scanout(
+    slot: u32, handle: u32, width: u32, height: u32,
+) -> i32 {
+    if width != DESKTOP_WIDTH || height != DESKTOP_HEIGHT { return -22; }
+    let file = slot as usize;
+    let idx = match bo_index(file, handle) {
+        Ok(idx) => idx,
+        Err(e) => return e,
+    };
+    if !RENDER_CONTEXTS[file].load(Ordering::Acquire) ||
+       RENDER_BO_SIZE[idx].load(Ordering::Acquire) == 0 ||
+       RENDER_BO_WIDTH[idx].load(Ordering::Acquire) != width ||
+       RENDER_BO_HEIGHT[idx].load(Ordering::Acquire) != height {
+        return -22;
+    }
+    let id = bo_resource_id(file, handle);
+    let rect = Rect { x: 0, y: 0, width, height };
+    match with_device(|gpu| {
+        if !gpu_async_ok() { return Err(-5); }
+        if ACTIVE_3D_SCANOUT.load(Ordering::Acquire) != id {
+            gpu.set_scanout(rect, 0, id).map_err(|_| -5)?;
+            gpu.ctrl_notify();
+            gpu.wait_idle().map_err(|_| -5)?;
+            if !gpu_async_ok() { return Err(-5); }
+            ACTIVE_3D_FILE.store(slot, Ordering::Release);
+            ACTIVE_3D_SCANOUT.store(id, Ordering::Release);
+        }
+        gpu.resource_flush(rect, id).map_err(|_| -5)?;
+        gpu.ctrl_notify();
+        gpu.wait_idle().map_err(|_| -5)?;
+        if !gpu_async_ok() { return Err(-5); }
+        Ok(())
+    }) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/* Only unbind the original 3D resource AFTER the host has acknowledged
+ * reverting to the owner's permanent 2D framebuffer. This allows a
+ * subsequent GEM close/CTX_DESTROY to retire host DMA without scanout UAF.
+ */
+#[unsafe(no_mangle)]
+pub extern "C" fn nas_tgos_original_gpu_render_restore_scanout() -> i32 {
+    match with_device(|gpu| {
+        if ACTIVE_3D_SCANOUT.load(Ordering::Acquire) == 0 {
+            return Ok(());
+        }
+        gpu.restore_framebuffer_scanout().map_err(|_| -5)?;
+        gpu.ctrl_notify();
+        gpu.wait_idle().map_err(|_| -5)?;
+        if !gpu_async_ok() { return Err(-5); }
+        ACTIVE_3D_SCANOUT.store(0, Ordering::Release);
+        ACTIVE_3D_FILE.store(u32::MAX, Ordering::Release);
+        Ok(())
+    }) {
+        Ok(()) => 0,
+        Err(e) => e,
     }
 }
 
