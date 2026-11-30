@@ -68,12 +68,11 @@ static struct gem_import *find_import(unsigned slot,uint32_t handle) {
     return NULL;
 }
 #endif
-/* In the opt-in TGOS GPU owner, original VirGL's per-file BO slots
- * occupy handles 1..192. Reserve that range before allocating dumb GEM
- * objects on card0 so Mesa GBM and KMS can share one file without two
- * independent allocators accidentally assigning the same handle. */
+/* Keep original VirGL's per-File BO handles 1..512 disjoint from
+ * dumb GEM handles for the same DRM File. The shared limit is declared
+ * in drm_gem.h and is not an independently chosen magic number. */
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
-static uint32_t next_handle=193U;
+static uint32_t next_handle=NAS_TGOS_MAX_RENDER_BOS+1U;
 #else
 static uint32_t next_handle=1U;
 #endif
@@ -275,7 +274,8 @@ int nas_drm_gem_dmabuf_export(unsigned source_slot,uint32_t handle,
                               unsigned dmabuf_slot) {
     if(!is_dmabuf_slot(dmabuf_slot))return -EBADF;
     struct gem_object *o=find_handle(source_slot,handle);
-    if(!o || !o->tgos_image || !handle || handle>16U)return -EINVAL;
+    if(!o || !o->tgos_image || !handle ||
+       handle>NAS_TGOS_MAX_RENDER_BOS)return -EINVAL;
     if(nas_open_files[dmabuf_slot].private.provider)return -EBUSY;
     if(!nas_fd_hold_description(source_slot))return -EBUSY;
     if(!o->vm.get(o)) {
