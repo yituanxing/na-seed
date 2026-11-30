@@ -76,6 +76,9 @@ void nas_signal_ptrace_stop(const struct nas_task *tracee);
  * Correct SA_NODEFER/RESETHAND semantics are owned by the common core. */
 void nas_signal_handler_enter(struct nas_task *task,unsigned signum,
                               const uint64_t action[4]);
+/* Native LP64 siginfo_t: signo offset 0, code 8, sender PID 16, UID 20. */
+void nas_signal_fill_siginfo(const struct nas_task *task,unsigned signum,
+                             uint32_t wire[32]);
 uint64_t nas_signal_pending(uint64_t destination,uint64_t size);
 /* Synchronous signal acceptance consumes one pending TID or TGID signal
  * without handler delivery. The scheduler tests the kernel-copied set, never

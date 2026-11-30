@@ -95,7 +95,7 @@ bool nas_arch_signal_install_handler(uint64_t *regs,unsigned signo,
     uf.uc.sc.cs=0x33U;
     uf.uc.sc.ss=0x2bU;
     uf.uc.sc.fpstate=fpaddr;
-    uf.info[0]=(uint32_t)signo; /* si_signo */
+    nas_signal_fill_siginfo(t,signo,uf.info);
     /* FP state is a real FXSAVE image from the exact selected task, not
      * another task's stack. Written before modifying any saved CPU state. */
     if(!nas_user_write_bytes(fpaddr,save.fpu_state,512) ||

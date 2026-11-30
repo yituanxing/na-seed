@@ -25,9 +25,12 @@ struct nas_sighand {
  * arbitrary TID or CLONE_SIGHAND's disposition table. CLONE_SIGHAND may
  * share dispositions outside one TGID; only CLONE_THREAD shares this owner.
  * A dead leader cannot destroy signals still pending for live workers. */
+/* Coalesced standard signals retain the first sender until consumed. */
+struct nas_signal_origin {uint32_t pid,uid;int32_t code;};
 struct nas_signal_group {
     unsigned refs;
     uint64_t pending;
+    struct nas_signal_origin origin[65];
     /* SIGCHLD is a standard (non-queued) process signal. Its latest real
      * child-exit payload is owned by the TGID so signalfd can report Linux
      * CLD_EXITED/CLD_KILLED and the actual child PID/status. */
