@@ -94,6 +94,14 @@ printf '%s\n' '[LightDM]' 'minimum-vt=1' '' '[Seat:*]' \
     sudo tee "$root/etc/lightdm/lightdm.conf.d/90-naseed-ci.conf" >/dev/null
 test -L "$root/etc/runit/runsvdir/default/lightdm"
 test -L "$root/etc/runit/runsvdir/default/dbus"
+# A graphical virtual machine has one LightDM-owned VT; six stock gettys
+# concurrently restarting on unconfigured text VTs starve the Xorg session.
+# Disable these ENABLED-SERVICE SYMLINKS only, as a normal installed Void
+# configuration. Keep original vendor service directories and binaries.
+for vt in 1 2 3 4 5 6; do
+    sudo rm -f "$root/etc/runit/runsvdir/default/agetty-tty$vt"
+done
+echo "VOID_GRAPHICAL_SEAT_CONFIG_PASS: stock LightDM owns the virtual terminals"
 # Add only a diagnostic serial getty (original Void agetty) so the guest can
 # reveal real runit/LightDM errors. Never replace init or session services.
 agetty=/sbin/agetty
