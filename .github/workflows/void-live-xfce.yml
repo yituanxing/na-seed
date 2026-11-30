@@ -62,10 +62,22 @@ jobs:
           git diff --check
       - name: Boot publisher-built Void musl Xfce with real NaSeed and VirGL
         id: real-void-boot
+        env:
+          # A QEMU SUBMIT_3D fence can report OK even if virglrenderer
+          # rejected a command. Capture real host renderer errors separately
+          # from kernel/guest logs without changing guest programs or pixels.
+          VREND_DEBUG: cmd,khr
+          VIRGL_LOG_FILE: ${{ github.workspace }}/build/void-xfce/x86_64/virgl-host.log
         shell: bash
         run: |
           set -o pipefail
           mkdir -p build/void-xfce/x86_64
+          trap 'if test -s "$VIRGL_LOG_FILE"; then
+                  echo VOID_VIRGL_HOST_LOG_PRESENT
+                  grep -Ei "error|invalid|fail|illegal|incomplete|unhandled" "$VIRGL_LOG_FILE" | tail -80 || true
+                else
+                  echo VOID_VIRGL_HOST_LOG_ABSENT
+                fi' EXIT
           bash tests/void-live-xfce.sh x86_64 2>&1 | tee build/void-xfce/x86_64/ci.log
       - name: Save compiled TGOS dependency cache even when real guest fails
         if: always() && steps.rust-build-cache.outputs.cache-hit != 'true'
@@ -106,6 +118,7 @@ jobs:
           path: |
             build/void-xfce/x86_64/void-serial.log
             build/void-xfce/x86_64/ci.log
+            build/void-xfce/x86_64/virgl-host.log
             build/void-xfce/x86_64/*.xwd
             build/void-xfce/x86_64/*.ppm
             build/void-xfce/x86_64/sha256sum.txt
