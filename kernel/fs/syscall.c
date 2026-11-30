@@ -207,6 +207,30 @@ static uint64_t pipe_fd_write(unsigned slot,const uint8_t *src,uint64_t n) {
 void nas_fs_description_final_close(unsigned slot) {
     if(slot>=NAS_OPEN_FILE_LIMIT || nas_open_files[slot].refcount)
         nas_fs_fail("closing nonfinal open description");
+    /* Fail at the FIRST illegal finalization, not hundreds of later forks
+     * when a stale process fd finally closes. The genuine Void crash
+     * showed runsv PID 79 fd=2 /dev/null slot=0 with refcount already 0.
+     * Check that one identified slot only to avoid slowing normal QEMU
+     * File release. A live FD must own a File reference, even if several
+     * threads share the same Files table. No healing or silent drops. */
+    if(slot==0) {
+        for(unsigned i=0;i<NAS_TASK_LIMIT;i++) {
+            const struct nas_task *owner=nas_task_at(i);
+            if(!owner || owner->state==NAS_TASK_FREE || !owner->fds)continue;
+            for(unsigned fd=0;fd<NAS_FD_LIMIT;fd++) {
+                const struct nas_fd_entry *entry=&owner->fds->entries[fd];
+                if(entry->kind==FD_CLOSED || entry->slot!=slot)continue;
+                nas_print("[FD PREMATURE FINAL] closer_pid=");
+                nas_dec(nas_current_task ? nas_current_task->pid:0);
+                nas_print(" owner_pid=");nas_dec(owner->pid);
+                nas_print(" owner_fd=");nas_dec(fd);
+                nas_print(" kind=");nas_dec(entry->kind);
+                nas_print(" slot=");nas_dec(slot);
+                nas_print("\n");
+                nas_fs_fail("File final close while live task still owns FD");
+            }
+        }
+    }
     nas_epoll_target_final_close(slot);
     const struct nas_file_ops *ops=nas_open_files[slot].ops;
     if(ops && ops->release)ops->release(slot);
