@@ -27,6 +27,24 @@ jobs:
             xvfb xauth x11-apps imagemagick
           rustup toolchain install nightly-2026-11-13 --profile minimal \
             --component rust-src --target x86_64-unknown-none
+      - name: Enable KVM acceleration when the hosted x86 runner exposes it
+        shell: bash
+        run: |
+          if test -c /dev/kvm; then
+            sudo chmod 0666 /dev/kvm
+            echo "VOID_HOST_KVM_DEVICE_PRESENT=1"
+          else
+            echo "VOID_HOST_KVM_DEVICE_PRESENT=0; QEMU will use TCG"
+          fi
+      - name: Restore compiled upstream TGOS Rust dependencies
+        id: rust-build-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            build/tgos-rust-target
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: naseed-void-x86-rust-nightly20261113-tgos0e790714-v1
       - name: Restore official immutable Void Xfce Live ISO
         id: void-cache
         uses: actions/cache/restore@v4
@@ -45,6 +63,15 @@ jobs:
           set -o pipefail
           mkdir -p build/void-xfce/x86_64
           bash tests/void-live-xfce.sh x86_64 2>&1 | tee build/void-xfce/x86_64/ci.log
+      - name: Save compiled TGOS dependency cache even when real guest fails
+        if: always() && steps.rust-build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            build/tgos-rust-target
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: naseed-void-x86-rust-nightly20261113-tgos0e790714-v1
       - name: Verify official ISO checksum before saving immutable cache
         id: verified-iso
         if: always()
