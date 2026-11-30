@@ -127,14 +127,51 @@ static uint64_t signal_pending_union(const struct nas_task *task) {
     return task->pending_signals |
            (task->signal_group ? task->signal_group->pending : 0);
 }
-static void signal_queue_process(struct nas_task *task,unsigned signo) {
+static void signal_queue_process_origin(struct nas_task *task,unsigned signo,
+                                        uint32_t sender_pid,uint32_t sender_uid,
+                                        int32_t code) {
     if(!task->signal_group || !task->signal_group->refs)
         nas_fail("process signal without group owner");
-    task->signal_group->pending |= 1ULL<<(signo-1);
+    uint64_t bit=1ULL<<(signo-1);
+    if(!(task->signal_group->pending&bit))
+        task->signal_group->origin[signo]=(struct nas_signal_origin){
+            .pid=sender_pid,.uid=sender_uid,.code=code
+        };
+    task->signal_group->pending|=bit;
+}
+static void signal_queue_process(struct nas_task *task,unsigned signo) {
+    signal_queue_process_origin(task,signo,0,0,128); /* SI_KERNEL */
+}
+void nas_signal_fill_siginfo(const struct nas_task *task,unsigned signo,
+                              uint32_t wire[32]) {
+    if(!task || !wire || signo<1 || signo>64)return;
+    uint64_t bit=1ULL<<(signo-1);
+    const struct nas_signal_origin *sender=NULL;
+    if(task->pending_signals&bit)sender=&task->thread_signal_origin[signo];
+    else if(task->signal_group && (task->signal_group->pending&bit))
+        sender=&task->signal_group->origin[signo];
+    wire[0]=signo;
+    if(sender) {
+        wire[2]=(uint32_t)sender->code;
+        wire[4]=sender->pid;
+        wire[5]=sender->uid;
+    }
+    if(signo==NAS_SIGCHLD && task->signal_group &&
+       !(task->pending_signals&bit)) {
+        wire[2]=(uint32_t)task->signal_group->sigchld_code;
+        wire[4]=task->signal_group->sigchld_pid;
+        wire[6]=task->signal_group->sigchld_status;
+    }
 }
 static void signal_consume_one(struct nas_task *task,uint64_t bit) {
-    if(task->pending_signals&bit)task->pending_signals &= ~bit;
-    else if(task->signal_group)task->signal_group->pending &= ~bit;
+    unsigned signo=(unsigned)__builtin_ctzll(bit)+1U;
+    if(task->pending_signals&bit) {
+        task->pending_signals&=~bit;
+        task->thread_signal_origin[signo]=(struct nas_signal_origin){0};
+    } else if(task->signal_group) {
+        task->signal_group->pending&=~bit;
+        task->signal_group->origin[signo]=(struct nas_signal_origin){0};
+    }
 }
 bool nas_signal_signalfd_ready(const struct nas_task *task,uint64_t mask) {
     return task && (signal_pending_union(task)&mask&task->blocked_signals)!=0;
@@ -147,7 +184,11 @@ unsigned nas_signal_signalfd_take(struct nas_task *task,uint64_t mask,
         uint64_t bit=1ULL<<(sig-1);
         if(ready&bit) {
             if(event) {
-                *event=(struct nas_signalfd_event){.signo=sig};
+                uint32_t info[32]={0};
+                nas_signal_fill_siginfo(task,sig,info);
+                *event=(struct nas_signalfd_event){
+                    .signo=sig,.pid=info[4],.code=(int32_t)info[2]
+                };
                 if(sig==NAS_SIGCHLD && task->signal_group) {
                     event->pid=task->signal_group->sigchld_pid;
                     event->status=task->signal_group->sigchld_status;
@@ -249,10 +290,9 @@ uint64_t nas_signal_timedwait_consume(uint64_t mask,uint64_t info) {
     if(!ready)return (uint64_t)-EAGAIN;
     unsigned signo=(unsigned)__builtin_ctzll(ready)+1;
     if(info) {
-        uint8_t siginfo[128]={0};
-        int32_t wire_signo=(int32_t)signo;
-        __builtin_memcpy(siginfo,&wire_signo,sizeof(wire_signo));
-        if(!nas_user_write_bytes(info,siginfo,sizeof(siginfo)))
+        uint32_t siginfo[32]={0};
+        nas_signal_fill_siginfo(task,signo,siginfo);
+        if(!nas_user_write_bytes(info,(const uint8_t *)siginfo,sizeof(siginfo)))
             return (uint64_t)-EFAULT;
     }
     signal_consume_one(task,1ULL<<(signo-1));
@@ -322,9 +362,17 @@ static uint64_t signal_send_thread(uint64_t raw_tgid,uint64_t raw_tid,
     switch(signal_delivery_for(target,(unsigned)signo)) {
     case SIGNAL_UNSUPPORTED:return (uint64_t)-EOPNOTSUPP;
     case SIGNAL_DISCARD:return 0;
-    case SIGNAL_QUEUE:
-        target->pending_signals|=1ULL<<(signo-1);
+    case SIGNAL_QUEUE: {
+        uint64_t bit=1ULL<<(signo-1);
+        if(!(target->pending_signals&bit))
+            target->thread_signal_origin[signo]=(struct nas_signal_origin){
+                .pid=(uint32_t)nas_current_task->tgid,
+                .uid=nas_current_task->credentials.ruid,
+                .code=-6 /* SI_TKILL */
+            };
+        target->pending_signals|=bit;
         return 0;
+    }
     case SIGNAL_TERMINATE:break;
     }
     /* Delivery of an unhandled fatal *thread-directed* signal kills
@@ -482,7 +530,8 @@ uint64_t nas_signal_kill(uint64_t raw_pid, uint64_t signal, uint64_t *frame) {
                                                               (unsigned)signal);
             if(delivery==SIGNAL_DISCARD)continue;
             if(delivery==SIGNAL_QUEUE) {
-                signal_queue_process(target,(unsigned)signal);
+                signal_queue_process_origin(target,(unsigned)signal,
+                    (uint32_t)sender->tgid,sender->credentials.ruid,0 /* SI_USER */);
                 continue;
             }
         }

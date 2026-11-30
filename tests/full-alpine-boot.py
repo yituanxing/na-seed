@@ -90,6 +90,9 @@ with log.open("w") as output:
         run("python3 /root/naseed-pidfd-probe.py", "PIDFD_WAITID_ABI", 120)
         run("python3 /root/naseed-drm-cap-probe.py", "DRM_CAPABILITIES", 120)
         run("python3 /root/naseed-auxv-probe.py", "ELF_REAL_AUXV_CREDENTIALS", 120)
+        run("cc -O2 -Wall -Wextra -Werror /root/naseed-siginfo-probe.c "
+            "-o /root/naseed-siginfo-probe && /root/naseed-siginfo-probe",
+            "SIGUSR1_REAL_SENDER_PID", 180)
         run("python3 /root/naseed-devtmpfs-probe.py", "DEVTMPFS_REAL_SYMLINK_RENAME", 120)
         run("python3 /root/naseed-kobject-probe.py", "KOBJECT_UDEV_GROUP2", 120)
         # A failed system daemon must not conceal independent distro

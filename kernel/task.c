@@ -190,6 +190,7 @@ struct nas_task *nas_task_fork_slot(void) {
         child->vfork_parent_pid = 0;
         child->vfork_shared_vm = false;
         child->pending_signals = 0; /* pending signals are NOT inherited by fork */
+        memset(child->thread_signal_origin,0,sizeof(child->thread_signal_origin));
         task_capacity_reported = false;
         return child;
     }
@@ -290,6 +291,7 @@ void nas_task_release(struct nas_task *task) {
     task->stop_signal = 0;
     task_clear_ptrace_state(task);
     task->pending_signals = 0;
+    memset(task->thread_signal_origin,0,sizeof(task->thread_signal_origin));
     task->vfork_child_pid = task->vfork_parent_pid = 0;
     task->vfork_shared_vm = false;
 }

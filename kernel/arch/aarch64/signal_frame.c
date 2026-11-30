@@ -57,7 +57,7 @@ bool nas_arch_signal_install_handler(uint64_t *opaque,unsigned signo,
     if(top<sizeof(struct arm_sigframe)+32 || top>=USER_LIMIT)return false;
     uint64_t sp=(top-sizeof(struct arm_sigframe))&~UINT64_C(15);
     struct arm_sigframe sf={0};
-    sf.info[0]=(uint32_t)signo;
+    nas_signal_fill_siginfo(t,signo,sf.info);
     sf.uc.sigmask=t->blocked_signals;
     sf.uc.stack=nas_signal_stack_snapshot(t,interrupted_sp);
     for(unsigned i=0;i<31;i++)sf.uc.mc.regs[i]=saved.user_regs[i];
