@@ -310,7 +310,12 @@ static RENDER_CONTEXTS: [AtomicBool; RENDER_SLOTS] =
 // Experimental profile only: original Alpine GTK/VTE clients can require
 // more than 16 concurrent resources. Keep this bounded; each resource retains
 // its original per-File ownership, GEM/VMA refs and host fence teardown.
-const BO_PER_FILE: usize = 64;
+// Original Xorg/Mesa with an entire Xfce desktop retains substantially
+// more than 64 live textures, glyph atlases and buffers per DRM File.
+// The resource-id wire layout allocates 8 bits for the per-File BO handle,
+// so 192 stays within the genuine 1..255 range. Keep the C ioctl buffer,
+// GEM handle partition and global object pool consistent with this bound.
+const BO_PER_FILE: usize = 192;
 const _: () = assert!(BO_PER_FILE < 256);
 static RENDER_BO_SIZE: [AtomicU32; RENDER_SLOTS * BO_PER_FILE] =
     [const { AtomicU32::new(0) }; RENDER_SLOTS * BO_PER_FILE];
