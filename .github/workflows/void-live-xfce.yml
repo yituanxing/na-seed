@@ -58,8 +58,13 @@ jobs:
           meson compile -C "$src/_naseed_debug" -j 2
           sudo meson install -C "$src/_naseed_debug"
           sudo ldconfig
-          echo VOID_VIRGL_DEBUG_BINARY_LOADED
-          ldd "$(command -v qemu-system-x86_64)" | grep -E 'virglrenderer|libepoxy'
+          # QEMU may dlopen the virglrenderer library from its GPU module,
+          # so ldd of the main executable cannot prove the dependency.
+          # Verify the installed debug .so and pin its lookup at runtime.
+          test -f /usr/local/lib/x86_64-linux-gnu/libvirglrenderer.so.1
+          echo VOID_VIRGL_DEBUG_BINARY_INSTALLED
+          readlink -f /usr/local/lib/x86_64-linux-gnu/libvirglrenderer.so.1
+          echo 'LD_LIBRARY_PATH=/usr/local/lib/x86_64-linux-gnu' >> "$GITHUB_ENV"
       - name: Enable KVM acceleration when the hosted x86 runner exposes it
         shell: bash
         run: |
