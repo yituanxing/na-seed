@@ -192,11 +192,23 @@ jobs:
           # after the last sampled KMS TRANSFER_FROM_HOST_3D. Sample the
           # host-owned GL resources immediately AFTER each genuine Mesa
           # EXECBUFFER, never only at transfer time.
-          submit_return=r"\breturn\s+vrend_decode_block\s*\(\s*ctx_id\s*,\s*buffer\s*,\s*ndw\s*\)\s*;"
-          submit_matches=list(re.finditer(submit_return,data))
-          assert len(submit_matches)==1, "virgl upstream submit decoder return not unique"
+          submit_fn=re.search(
+              r"\bint\s+virgl_renderer_submit_cmd\s*\([^;{}]*\)\s*\{",data,re.S)
+          assert submit_fn, "virgl public submit function missing"
+          submit_end=data.find("\n}",submit_fn.end())
+          assert submit_end>submit_fn.end(), "virgl public submit end missing"
+          return_matches=list(re.finditer(
+              r"\breturn\s+([^;]+);",data[submit_fn.end():submit_end]))
+          assert return_matches, "virgl public submit return missing"
+          original=return_matches[-1]
+          original_expr=original.group(1).strip()
+          assert ("ctx->submit_cmd(" in original_expr or
+                  "vrend_decode_block(" in original_expr), (
+                  "unrecognized original virgl submit: "+original_expr)
+          submit_return_start=submit_fn.end()+original.start()
+          submit_return_end=submit_fn.end()+original.end()
           probe=r"""
-            int naseed_rc = vrend_decode_block(ctx_id, buffer, ndw);
+            int naseed_rc = NASEED_ORIGINAL_RETURN;
             static unsigned naseed_real_submits = 0;
             if ((uint32_t)ctx_id >= 0x4e531000u &&
                 (uint32_t)ctx_id < 0x4e531200u) {
@@ -253,8 +265,8 @@ jobs:
             }
             return naseed_rc;
           """
-          target=submit_matches[0]
-          data=data[:target.start()]+probe+data[target.end():]
+          probe=probe.replace("NASEED_ORIGINAL_RETURN",original_expr)
+          data=data[:submit_return_start]+probe+data[submit_return_end:]
           data="#include <stdio.h>\n#include <epoxy/gl.h>\n"+data
           source.write_text(data)
           # Diagnose actual host GPU draw-state failures, not just successful
