@@ -158,9 +158,18 @@ bool nas_build_user_stack(const char *const *args, unsigned argc,
     AUX(6, PAGE);             /* AT_PAGESZ */
     AUX(7, loaded_interp_base); /* AT_BASE: real interpreter */
     AUX(9, loaded_main_entry); /* AT_ENTRY: main ELF */
-    AUX(11, 0); AUX(12, 0);   /* UID / EUID */
-    AUX(13, 0); AUX(14, 0);   /* GID / EGID */
-    AUX(23, 0);               /* AT_SECURE */
+    /* The initial ELF auxiliary vector is an observable Linux ABI.
+     * A real Alpine nonroot exec must not inherit the old root-only
+     * hardcoded IDs; libc and policy libraries consult these at startup.
+     * File set-ID transitions are separately rejected until implemented;
+     * an already differing real/effective identity still needs secure
+     * dynamic-loader startup (no unsafe env preload or search paths). */
+    AUX(11, TASK.credentials.ruid); /* AT_UID */
+    AUX(12, TASK.credentials.euid); /* AT_EUID */
+    AUX(13, TASK.credentials.rgid); /* AT_GID */
+    AUX(14, TASK.credentials.egid); /* AT_EGID */
+    AUX(23, (TASK.credentials.ruid!=TASK.credentials.euid ||
+             TASK.credentials.rgid!=TASK.credentials.egid) ? 1U : 0U);
     AUX(25, random_address);  /* AT_RANDOM */
     AUX(31, execfn_ptr);    /* AT_EXECFN */
     AUX(0, 0);                /* AT_NULL */
