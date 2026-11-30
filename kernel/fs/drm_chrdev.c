@@ -178,9 +178,17 @@ static int drm_file_open(unsigned slot,unsigned unit) {
      * Keep one per-open-file upstream GPU context while KMS owns its master,
      * framebuffer and page-flip state independently. */
     int rc=nas_drm_kms_open(slot);
-    if(rc)return rc;
-    rc=nas_tgos_original_gpu_render_open((uint32_t)slot);
+    if(!rc)rc=nas_tgos_original_gpu_render_open((uint32_t)slot);
     if(rc)nas_drm_kms_release(slot);
+    /* A valid global File slot can be 128..255. Report actual slot and
+     * upstream errno to distinguish capacity faults from DRM UAPI bugs.
+     * Bounded trace, no fabricated successful open or GPU operation. */
+    static unsigned primary_open_trace;
+    if(primary_open_trace++<24U || rc) {
+        nas_print("[TGOS DRM PRIMARY OPEN] slot=");nas_dec(slot);
+        nas_print(" rc=");nas_dec((uint64_t)(rc<0?-rc:rc));
+        nas_print(rc?" failed\n":" pass\n");
+    }
     return rc;
 #else
     return nas_drm_kms_open(slot);
@@ -300,8 +308,19 @@ static uint64_t drm_version(uint64_t user_arg,bool is_render) {
     version.name_len=sizeof(name)-1U;
     version.date_len=0;
     version.desc_len=desc_len;
-    return nas_user_write_bytes(user_arg,(const uint8_t *)&version,
-                                sizeof(version))?0:(uint64_t)-EFAULT;
+    bool written=nas_user_write_bytes(user_arg,
+                                       (const uint8_t *)&version,sizeof(version));
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+    static unsigned version_trace;
+    if(version_trace++<20U) {
+        nas_print("[TGOS DRM VERSION] name_capacity=");
+        nas_dec(version.name_len);
+        nas_print(" name_ptr=");nas_hex(version.name);
+        nas_print(" returned=");nas_dec(written?0U:(uint64_t)EFAULT);
+        nas_print("\n");
+    }
+#endif
+    return written?0:(uint64_t)-EFAULT;
 }
 static uint64_t drm_cap(uint64_t user_arg,bool is_render) {
     struct nas_drm_get_cap cap;
