@@ -25,6 +25,11 @@ if [ "${NAS_FULL_XFCE:-0}" = 1 ]; then
     apk add --no-cache xwininfo xprop xdpyinfo
     mkdir -p /etc/lightdm/lightdm.conf.d
     cat > /etc/lightdm/lightdm.conf.d/70-naseed-acceptance.conf <<'LIGHTDM'
+# NaSeed provides one genuine Linux VT (/dev/tty1). LightDM upstream's
+# default vt7 cannot open it, and inventing a fake /dev/tty7 is not a fix.
+[LightDM]
+minimum-vt=1
+
 [Seat:*]
 autologin-user=desktop
 autologin-user-timeout=0
