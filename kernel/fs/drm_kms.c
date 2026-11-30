@@ -240,6 +240,16 @@ static int copyin(void *dest,uint64_t src,size_t count) {
 }
 static int scanout_copy(struct kms_framebuffer *fb) {
     if(!kms_available() || !fb || !fb->backing)return -ENODEV;
+    /* A direct VirGL scanout is already presented by the original GPU
+     * owner. TRANSFER_FROM_HOST_3D is a full-image DMA write INTO the
+     * user's mapped GEM pages, not a read-only observation. Performing it
+     * on every 10 Hz refresh can destroy in-flight CPU image updates and
+     * needlessly serialize thousands of 1.9 MiB GPU transfers. Only
+     * sample the actual host pixels for the sparse, fail-closed CI audit;
+     * never skip a real scanout flush or a software KMS framebuffer copy. */
+    static unsigned audited_frames;
+    const bool audit=audited_frames<12U || (audited_frames%64U)==0U;
+    audited_frames++;
     bool direct_gpu=false;
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
     if(fb->gpu_bo_handle) {
@@ -252,7 +262,11 @@ static int scanout_copy(struct kms_framebuffer *fb) {
             KMS_WIDTH,KMS_HEIGHT);
         if(rc)return rc;
         direct_gpu=true;
-        /* Retain read-only sampled evidence of genuine host pixels.
+        /* No CPU readback/copy is required to display this GPU plane.
+         * Keep the original host RESOURCE_FLUSH above on every refresh;
+         * audit frames still transfer genuine host pixels into GEM. */
+        if(!audit)return 0;
+        /* Retain sampled evidence of genuine host pixels.
          * This diagnostic copy is NOT the display presentation, and a
          * readback limitation must not turn a successful host plane bind
          * into a fake KMS failure. */
@@ -280,14 +294,10 @@ static int scanout_copy(struct kms_framebuffer *fb) {
      * genuine bytes copied from its GPU-backed KMS framebuffer, BEFORE
      * submitting them to the original VirtIO-GPU driver. No fake pixels,
      * acceptance shortcuts, display modifications or application hooks. */
-    static unsigned audited_frames;
     /* Keep sparse evidence after Xfce starts; modeset's first black frame
-     * is expected, while the actual desktop paints many seconds later. */
-    /* Full upstream Xfce can submit its first real front-buffer draws
-     * AFTER thousands of scheduler scanout turns. Never stop observing
-     * the genuine pixels before the desktop is able to render. */
-    const bool audit=audited_frames<12U || (audited_frames%64U)==0U;
-    audited_frames++;
+     * is expected, while the actual desktop paints many seconds later.
+     * Full upstream Xfce may render after thousands of refresh turns; the
+     * sparse real GPU readback above remains enabled throughout runtime. */
     uint8_t seen[256]={0};
     unsigned colors=0,nonblack=0,samples=0;
     uint64_t checksum=UINT64_C(1469598103934665603);
