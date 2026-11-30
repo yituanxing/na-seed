@@ -10,6 +10,7 @@
 #include "serial.h"
 #include "tty.h"
 #include "vt.h"
+#include "pty.h"
 #include "tty_ldisc.h"
 #include "core/chrdev.h"
 #include "../time/clock.h"
@@ -49,7 +50,8 @@ int nas_tty_chrdev_init(void) {
 }
 void nas_tty_init(void) {
     nas_vt_init();
-    tty.sid=nas_current_task->sid; tty.pgid=nas_current_task->pgid;
+    /* No process owns the serial controlling terminal before login opens it. */
+    tty.sid=0; tty.pgid=0;
     tty.ws_row=24; tty.ws_col=80; tty.ws_xpixel=tty.ws_ypixel=0;
     tty.rx_enabled=false;
     tty.unsupported_input=false;
@@ -57,6 +59,25 @@ void nas_tty_init(void) {
     nas_ldisc_reset(&tty.ldisc);
     tty.rx_head=tty.rx_count=0;
     nas_termios_defaults(&tty.t,NAS_TERMIOS_CONSOLE_CFLAG);
+}
+/* Linux controlling-terminal acquisition by an ordinary open(2):
+ * a session leader with no controlling terminal opening an unclaimed
+ * physical TTY without O_NOCTTY=0400 may acquire the device implicitly.
+ * BusyBox getty also supports the explicit TIOCSCTTY path; util-linux
+ * agetty does not have to force ownership through that ioctl. */
+void nas_tty_open_session(uint64_t rdev,uint64_t flags) {
+    struct nas_task *task=nas_current_task;
+    if(!task || (flags&0x100U) || task->pid!=task->sid ||
+       tty.rx_enabled || nas_vt_controlling() || nas_pty_controlling())
+        return;
+    if(rdev!=((4U<<8)|64U) && rdev!=((5U<<8)|1U))return;
+    tty.sid=task->sid;
+    tty.pgid=task->pgid;
+    tty.rx_enabled=true;
+    nas_ldisc_reset(&tty.ldisc);
+    tty.rx_head=tty.rx_count=0;
+    tty.unsupported_input=false;
+    tty.pending_signum=0;
 }
 bool nas_tty_enabled(void) { return tty.rx_enabled; }
 bool nas_tty_background_fd(uint64_t fd) {
