@@ -1,0 +1,49 @@
+name: Diagnose actual Alpine Xorg DRM AddFB rejection (x86)
+on:
+  push:
+    branches:
+      - experiment/alpine-kms-addfb-abi-20261130
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  NAS_FULL_XFCE: "1"
+  NAS_KMS_DIAG_FIRST_BOOT: "1"
+concurrency:
+  group: alpine-kms-addfb-diagnostic-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  xorg-real-kms:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU firmware GPU and original Alpine tools
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends git clang lld make binutils curl \
+            python3 python3-pexpect cpio xorriso qemu-system-x86 qemu-system-arm qemu-system-misc \
+            qemu-system-gui qemu-user-static binfmt-support qemu-efi-aarch64 qemu-efi-riscv64 \
+            ipxe-qemu ovmf dosfstools mtools e2fsprogs fdisk openssl libvirglrenderer1 \
+            libegl1 libgl1-mesa-dri libgl1 xvfb xauth x11-apps imagemagick
+          sudo update-binfmts --enable
+          rustup toolchain install nightly-2026-11-13 --profile minimal \
+            --component rust-src --target x86_64-unknown-none
+      - name: Static script checks
+        run: |
+          sh -n tests/full-alpine-install.sh
+          sh -n tests/full-alpine-rootfs.sh
+          python3 -m py_compile tests/full-alpine-boot.py tests/full-alpine-pidfd-probe.py tests/full-alpine-drm-cap-probe.py
+      - name: Boot original Alpine Xfce with actual GPU and trace AddFB
+        run: sh tests/full-alpine-rootfs.sh x86_64
+      - name: Preserve original guest KMS ABI evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kms-addfb-diagnostic-x86
+          path: |
+            build/full-alpine-xfce/x86_64/packages.txt
+            build/full-alpine-xfce/x86_64/*-serial.log
+            build/full-alpine-xfce/x86_64/*.xwd
+            build/full-alpine-xfce/x86_64/result-*.txt
+          if-no-files-found: ignore
