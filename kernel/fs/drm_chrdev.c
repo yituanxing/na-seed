@@ -286,6 +286,10 @@ static uint64_t drm_version(uint64_t user_arg,bool is_render) {
     /* Linux virtio_gpu exposes the original driver name used by libdrm.
      * The date field is intentionally empty: no invented upstream date. */
     static const char name[]="virtio_gpu";
+    /* Linux's virtio_gpu DRM driver reports DRIVER_DATE "0" in this UAPI.
+     * Do not return an absent date for an existing driver ABI field: some
+     * original libdrm/Xorg versions treat it as a required C string. */
+    static const char driver_date[]="0";
     static const char description[]="VirtIO GPU 2D";
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
     static const char render_description[]=
@@ -300,13 +304,15 @@ static uint64_t drm_version(uint64_t user_arg,bool is_render) {
 #endif
     int rc=copy_string(version.name,version.name_len,
                        name,sizeof(name)-1U);
+    if(!rc)rc=copy_string(version.date,version.date_len,
+                          driver_date,sizeof(driver_date)-1U);
     if(!rc)rc=copy_string(version.desc,version.desc_len,desc,desc_len);
     if(rc)return (uint64_t)(int64_t)rc;
     version.major=0;
     version.minor=1;
     version.patchlevel=0;
     version.name_len=sizeof(name)-1U;
-    version.date_len=0;
+    version.date_len=sizeof(driver_date)-1U;
     version.desc_len=desc_len;
     bool written=nas_user_write_bytes(user_arg,
                                        (const uint8_t *)&version,sizeof(version));
