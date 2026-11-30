@@ -46,10 +46,40 @@ if ! test -e "$root/usr/sbin/lightdm" && ! test -e "$root/usr/bin/lightdm"; then
 fi
 test -d "$root/etc/sv" && test -d "$root/etc/runit"
 test -f "$root/etc/passwd"
+# Void's Live initramfs supplies live-specific users and boot services.
+# Starting the vendor rootfs DIRECTLY with NaSeed skips that initramfs.
+# Supply only the missing normal installed-system account / serial console /
+# LightDM seat configuration. All vendor packages and runit/LightDM binaries
+# remain untouched. This is explicit installation metadata, not a kernel shim.
+if ! sudo grep -q '^anon:' "$root/etc/passwd"; then
+    test -x "$root/usr/sbin/useradd" || test -x "$root/sbin/useradd" || {
+        echo "FAIL: vendor shadow useradd missing; cannot provision normal login"; exit 1;
+    }
+    sudo chroot "$root" /usr/sbin/useradd -m -s /bin/sh anon
+fi
+sudo grep -q '^anon:' "$root/etc/passwd"
+for group in video input audio; do
+    if sudo grep -q "^$group:" "$root/etc/group"; then
+        sudo chroot "$root" /usr/sbin/usermod -aG "$group" anon
+    fi
+done
+# This is the same supported LightDM configuration as a real installed Void
+# desktop with one tty. It checks genuine Xorg/xfwm4, not just the greeter.
+sudo mkdir -p "$root/etc/lightdm/lightdm.conf.d"
+printf '%s\n' '[LightDM]' 'minimum-vt=1' '' '[Seat:*]' \
+    'autologin-user=anon' 'autologin-user-timeout=0' 'user-session=xfce' |
+    sudo tee "$root/etc/lightdm/lightdm.conf.d/90-naseed-ci.conf" >/dev/null
+test -L "$root/etc/runit/runsvdir/default/lightdm"
+test -L "$root/etc/runit/runsvdir/default/dbus"
 # Add only a diagnostic serial getty (original Void agetty) so the guest can
 # reveal real runit/LightDM errors. Never replace init or session services.
+agetty=/sbin/agetty
+if ! test -x "$root/sbin/agetty"; then
+    test -x "$root/usr/bin/agetty" || { echo "FAIL: vendor agetty missing"; exit 1; }
+    agetty=/usr/bin/agetty
+fi
 sudo mkdir -p "$root/etc/sv/naseed-serial-observer" "$root/etc/runit/runsvdir/default"
-printf '%s\n' '#!/bin/sh' 'exec /sbin/agetty -L ttyS0 115200 vt100' |
+printf '%s\n' '#!/bin/sh' "exec $agetty -L ttyS0 115200 vt100" |
     sudo tee "$root/etc/sv/naseed-serial-observer/run" >/dev/null
 sudo chmod 0755 "$root/etc/sv/naseed-serial-observer/run"
 sudo ln -sfn /etc/sv/naseed-serial-observer "$root/etc/runit/runsvdir/default/naseed-serial-observer"
