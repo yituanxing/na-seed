@@ -284,22 +284,61 @@ jobs:
           diag=r"""
              static unsigned naseed_post_draw = 0;
              unsigned ns_frame = ++naseed_post_draw;
-             if (ns_frame <= 24 || ns_frame % 16u == 0) {
+             if (ns_frame <= 32u || (ns_frame % 16u) == 0u) {
                 GLint draw_fb = 0, current_program = 0;
                 GLint viewport[4] = {0}, scissor[4] = {0};
+                GLint attachment_name = 0, attachment_type = 0, draw_buffer = 0;
+                GLboolean writemask[4] = {0, 0, 0, 0};
                 glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fb);
                 glGetIntegerv(GL_CURRENT_PROGRAM, &current_program);
                 glGetIntegerv(GL_VIEWPORT, viewport);
                 glGetIntegerv(GL_SCISSOR_BOX, scissor);
+                glGetIntegerv(GL_DRAW_BUFFER0, &draw_buffer);
+                glGetBooleanv(GL_COLOR_WRITEMASK, writemask);
                 GLboolean scissor_on = glIsEnabled(GL_SCISSOR_TEST);
-                GLenum framebuffer_status = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
-                GLenum host_gl_error = glGetError();
-                fprintf(stderr, "NASEED_HOST_DRAW_STATE count=%u "
-          "draw_fb=%d program=%d status=0x%x error=0x%x "
-          "viewport=%d,%d,%d,%d scissor_on=%d scissor=%d,%d,%d,%d\n",
-          ns_frame, draw_fb, current_program, framebuffer_status,
-          host_gl_error, viewport[0],viewport[1],viewport[2],viewport[3],
-          scissor_on,scissor[0],scissor[1],scissor[2],scissor[3]);
+                GLboolean raster_discard = glIsEnabled(GL_RASTERIZER_DISCARD);
+                GLenum fb_status = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
+                if (draw_fb && fb_status == GL_FRAMEBUFFER_COMPLETE) {
+                    glGetFramebufferAttachmentParameteriv(
+                        GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                        GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &attachment_type);
+                    glGetFramebufferAttachmentParameteriv(
+                        GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                        GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &attachment_name);
+                }
+                GLenum err = glGetError();
+                unsigned colored = 0;
+                GLenum read_err = 0;
+                /* Read an actual FBO attachment, not an unrelated cached BO.
+                 * Diagnostic is read-only; never substitute colors for pixels. */
+                if (attachment_type == GL_TEXTURE && attachment_name &&
+                    viewport[2] >= 1 && viewport[3] >= 1) {
+                    GLubyte pixel[4]={0};
+                    glGetTextureSubImage((GLuint)attachment_name, 0,
+                        (GLint)(viewport[2]/2),
+                        (GLint)(viewport[3]/2), 0,
+                        1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE,
+                        sizeof(pixel), pixel);
+                    read_err=glGetError();
+                    if (!read_err && (pixel[0] || pixel[1] || pixel[2]))
+                        colored=1;
+                }
+                fprintf(stderr,
+                    "NASEED_HOST_DRAW_ATTACHMENT count=%u "
+                    "fbo=%d attachment_type=0x%x attachment_name=%d "
+                    "draw_buffer=0x%x program=%d fb_status=0x%x "
+                    "gl_error=0x%x read_error=0x%x center_nonblack=%u "
+                    "writemask=%u,%u,%u,%u raster_discard=%u "
+                    "viewport=%d,%d,%d,%d scissor_on=%u "
+                    "scissor=%d,%d,%d,%d\n",
+                    ns_frame,draw_fb,attachment_type,attachment_name,
+                    draw_buffer,current_program,fb_status,err,read_err,colored,
+                    (unsigned)writemask[0],(unsigned)writemask[1],
+                    (unsigned)writemask[2],(unsigned)writemask[3],
+                    (unsigned)raster_discard,
+                    viewport[0],viewport[1],viewport[2],viewport[3],
+                    (unsigned)scissor_on,
+                    scissor[0],scissor[1],scissor[2],scissor[3]);
                 fflush(stderr);
              }
           """
@@ -315,7 +354,7 @@ jobs:
           # Fail at build time if the exact diagnostics were not actually
           # linked into QEMU's LD_LIBRARY_PATH-selected upstream renderer.
           lib=/usr/local/lib/x86_64-linux-gnu/libvirglrenderer.so.1
-          strings "$lib" | grep -F NASEED_HOST_DRAW_STATE >/dev/null
+          strings "$lib" | grep -F NASEED_HOST_DRAW_ATTACHMENT >/dev/null
           strings "$lib" | grep -F NASEED_POST_SUBMIT_SUMMARY >/dev/null
           echo VOID_VIRGL_POST_DRAW_AND_SUBMIT_PROBES_LINKED=1
           # QEMU may dlopen the virglrenderer library from its GPU module,
