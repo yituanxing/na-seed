@@ -97,6 +97,23 @@ done
 # native nonroot desktop session (system-bus activation returns EPERM).
 test -L "$root/etc/runlevels/default/elogind"
 test -L "$root/etc/runlevels/default/polkit"
+# The LightDM display manager may launch its autologin child while the
+# default runlevel is still starting elogind.  The real boot log showed
+# /etc/init.d/lightdm started before /etc/init.d/elogind and the first
+# org.freedesktop.login1 D-Bus activation failed with EPERM.  Express the
+# actual display-manager dependency through OpenRC's stock rc_need mechanism,
+# as Alpine's own setup-desktop does for other display managers.  Do not patch
+# /etc/init.d/lightdm, alter upstream login scripts, invent any service or
+# skip the real user session.
+sudo mkdir -p "$root/etc/conf.d"
+if sudo grep -Eq '^[[:space:]]*rc_need=' "$root/etc/conf.d/lightdm" 2>/dev/null; then
+    echo "FAIL: stock lightdm already defines rc_need; inspect and merge instead of overriding" >&2
+    exit 1
+fi
+printf '\n# Wait for real desktop session services before graphical login.\nrc_need="dbus elogind polkit"\n' |
+    sudo tee -a "$root/etc/conf.d/lightdm" >/dev/null
+sudo grep -Fqx 'rc_need="dbus elogind polkit"' "$root/etc/conf.d/lightdm"
+echo "PASS: unmodified Alpine LightDM ordered after original dbus/elogind/polkit"
 echo "PASS: original Alpine OpenRC desktop session services staged"
 sudo cat "$root/root/installed-package-manifest.txt" > "$work/packages.txt"
 sudo cat "$root/etc/apk/world" > "$work/apk-world.txt"
