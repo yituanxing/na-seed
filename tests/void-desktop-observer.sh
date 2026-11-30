@@ -81,6 +81,19 @@ while [ "$n" -lt 160 ]; do
         # upstream X11 client from the installed Void desktop, not a synthetic
         # test pattern or altered compositor. Thunar is already installed and
         # its per-user daemon is started by the original Xfce session.
+        echo VOID_PROCESS_SNAPSHOT_BEFORE_BEGIN
+        if [ -x /usr/local/bin/naseed-stall-snapshot ]; then
+            for name in xfwm4 xfdesktop xfce4-panel; do
+                for taskpid in $(pidof "$name" 2>/dev/null); do
+                    echo "VOID_PROCESS_SNAPSHOT_BEFORE_TASK name=$name pid=$taskpid"
+                    /usr/local/bin/naseed-stall-snapshot "$taskpid" 2>&1
+                    if [ -r "/proc/$taskpid/maps" ]; then
+                        grep -E '/(xfwm4|libX11|libxcb|libgdk|libglib|libc\.so)' "/proc/$taskpid/maps" | head -16 || :
+                    fi
+                done
+            done
+        fi
+        echo VOID_PROCESS_SNAPSHOT_BEFORE_END
         echo VOID_X11_TREE_BEFORE_THUNAR_BEGIN
         if [ -x /usr/local/bin/naseed-x11-window-probe ]; then
             su -s /bin/sh anon -c 'DISPLAY=:0 XAUTHORITY=/home/anon/.Xauthority timeout 12 /usr/local/bin/naseed-x11-window-probe' 2>&1 || echo VOID_X11_TREE_BEFORE_THUNAR_ERROR
@@ -108,6 +121,19 @@ while [ "$n" -lt 160 ]; do
         # This is not an acceptance bypass; the host still requires the
         # original KMS scanout to contain genuine nonblack desktop pixels.
         sleep 8
+        echo VOID_PROCESS_SNAPSHOT_AFTER_BEGIN
+        if [ -x /usr/local/bin/naseed-stall-snapshot ]; then
+            for name in xfwm4 xfdesktop xfce4-panel; do
+                for taskpid in $(pidof "$name" 2>/dev/null); do
+                    echo "VOID_PROCESS_SNAPSHOT_AFTER_TASK name=$name pid=$taskpid"
+                    /usr/local/bin/naseed-stall-snapshot "$taskpid" 2>&1
+                    if [ -r "/proc/$taskpid/maps" ]; then
+                        grep -E '/(xfwm4|libX11|libxcb|libgdk|libglib|libc\.so)' "/proc/$taskpid/maps" | head -16 || :
+                    fi
+                done
+            done
+        fi
+        echo VOID_PROCESS_SNAPSHOT_AFTER_END
         echo VOID_X11_TREE_AFTER_THUNAR_BEGIN
         if [ -x /usr/local/bin/naseed-x11-window-probe ]; then
             su -s /bin/sh anon -c 'DISPLAY=:0 XAUTHORITY=/home/anon/.Xauthority timeout 12 /usr/local/bin/naseed-x11-window-probe' 2>&1 || echo VOID_X11_TREE_AFTER_THUNAR_ERROR

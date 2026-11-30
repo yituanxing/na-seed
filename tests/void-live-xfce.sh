@@ -131,6 +131,12 @@ GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
 sudo mkdir -p "$root/usr/local/bin"
 sudo install -m 0755 "$work/naseed-x11-window-probe" \
   "$root/usr/local/bin/naseed-x11-window-probe"
+# Native static ptrace sampler of genuine process state; no X11 requests or
+# fake display content. Attach/GETREGS/DETACH only. Diagnostic test image.
+gcc -static -O2 -Wall -Wextra -o "$work/naseed-stall-snapshot" \
+    tests/void-stall-snapshot.c
+sudo install -m 0755 "$work/naseed-stall-snapshot" \
+    "$root/usr/local/bin/naseed-stall-snapshot"
 sudo install -m 0755 tests/void-desktop-observer.sh "$root/root/naseed-void-desktop-observer.sh"
 sudo sed -i '3i /bin/sh /root/naseed-void-desktop-observer.sh \&' "$root/etc/runit/2"
 # Stage a deterministic lab password for the ORIGINAL Void login/PAM chain.
