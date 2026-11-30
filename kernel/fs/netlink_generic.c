@@ -45,6 +45,7 @@
 struct genl_reply { uint16_t length; uint8_t data[GENL_REPLY_BYTES]; };
 struct genl_socket {
     struct nas_nl_endpoint ep;
+    bool passcred;
     struct genl_reply replies[GENL_REPLY_LIMIT];
 };
 static const struct nas_file_ops ops;
@@ -112,6 +113,19 @@ int nas_netlink_generic_set_rcvbuf(unsigned slot,uint32_t requested) {
 int nas_netlink_generic_get_rcvbuf(unsigned slot,uint32_t *bytes) {
     struct genl_socket *s=live(slot);
     return nas_nl_get_quota(s?&s->ep:NULL,true,bytes);
+}
+int nas_netlink_generic_set_passcred(unsigned slot,bool enabled) {
+    struct genl_socket *s=live(slot);
+    if(!s)return -EBADF;
+    s->passcred=enabled;
+    return 0;
+}
+int nas_netlink_generic_get_passcred(unsigned slot,bool *enabled) {
+    struct genl_socket *s=live(slot);
+    if(!s)return -EBADF;
+    if(!enabled)return -EINVAL;
+    *enabled=s->passcred;
+    return 0;
 }
 
 static bool room(const struct genl_socket *s,unsigned records) {
