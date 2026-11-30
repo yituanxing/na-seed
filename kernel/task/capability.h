@@ -8,12 +8,8 @@
 #define NAS_CAP_VERSION_1 UINT32_C(0x19980330)
 #define NAS_CAP_VERSION_2 UINT32_C(0x20071026)
 #define NAS_CAP_VERSION_3 UINT32_C(0x20080522)
-#define NAS_CAP_NET_ADMIN (UINT64_C(1)<<12)
-#define NAS_CAP_NET_RAW (UINT64_C(1)<<13)
-#define NAS_CAP_SYS_TIME (UINT64_C(1)<<25)
-/* CAP_SYS_TIME is backed by the real bounded NTP timekeeper, not a fake
- * capability success. All mutations enforce it at the syscall boundary. */
-#define NAS_CAP_SUPPORTED (NAS_CAP_NET_ADMIN|NAS_CAP_NET_RAW|NAS_CAP_SYS_TIME)
+/* Capability masks live in credentials.h, the common owner of setuid
+ * state, so capset cannot advertise permissions then discard them. */
 
 struct nas_cap_user_header { uint32_t version; int32_t pid; };
 struct nas_cap_user_data {
@@ -69,6 +65,9 @@ static inline bool nas_credentials_can_net_raw(const struct nas_credentials *cre
 }
 static inline bool nas_credentials_can_net_admin(const struct nas_credentials *cred) {
     return (nas_cap_effective(cred)&NAS_CAP_NET_ADMIN)!=0;
+}
+static inline bool nas_credentials_can_bind_service(const struct nas_credentials *cred) {
+    return (nas_cap_effective(cred)&NAS_CAP_NET_BIND_SERVICE)!=0;
 }
 static inline bool nas_credentials_can_time(const struct nas_credentials *cred) {
     return (nas_cap_effective(cred)&NAS_CAP_SYS_TIME)!=0;

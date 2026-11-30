@@ -9,6 +9,12 @@
  * when compile-time full VFS DAC enforcement is explicitly acknowledged.
  * Supplementary group state is always stored in each Task. */
 #define NAS_CREDENTIAL_GROUP_LIMIT 64U
+/* Single capability namespace shared by UID transitions and capset. */
+#define NAS_CAP_NET_BIND_SERVICE (UINT64_C(1)<<10)
+#define NAS_CAP_NET_ADMIN (UINT64_C(1)<<12)
+#define NAS_CAP_NET_RAW (UINT64_C(1)<<13)
+#define NAS_CAP_SYS_TIME (UINT64_C(1)<<25)
+#define NAS_CAP_SUPPORTED (NAS_CAP_NET_BIND_SERVICE|NAS_CAP_NET_ADMIN|NAS_CAP_NET_RAW|NAS_CAP_SYS_TIME)
 struct nas_credentials {
     /* Primary IDs are zero-initialized root, including legacy CI. */
     uint32_t ruid,euid,suid,fsuid;
@@ -38,8 +44,9 @@ static inline bool nas_cred_allowed(uint32_t id,uint32_t r,uint32_t e,uint32_t s
 static inline void nas_cred_effective_uid(struct nas_credentials *c,uint32_t id) {
     if(c->euid==0 && id!=0) {
         if(!c->cap_initialized) {
-            /* Same two bounded capabilities as kernel/task/capability.h. */
-            c->cap_permitted=(UINT64_C(1)<<12)|(UINT64_C(1)<<13);
+            /* PR_SET_KEEPCAPS preserves permitted capabilities when root
+             * drops to nonroot; chrono needs SYS_TIME and BIND_SERVICE. */
+            c->cap_permitted=NAS_CAP_SUPPORTED;
             c->cap_effective=c->cap_permitted;
         }
         c->cap_initialized=true;

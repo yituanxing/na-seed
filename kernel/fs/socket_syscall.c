@@ -338,6 +338,10 @@ static uint64_t sys_ipv4_bind(uint64_t fd,uint64_t addr,uint64_t len) {
         struct nas_ipv4_endpoint ep;
         int rc=ipv4_endpoint(addr,len,&ep);
         if(rc)return (uint64_t)(int64_t)rc;
+        /* Enforce Linux CAP_NET_BIND_SERVICE on privileged TCP/UDP ports. */
+        if(ep.port && ep.port<1024 &&
+           !nas_credentials_can_bind_service(&TASK.credentials))
+            return (uint64_t)-EACCES;
         return lwip_control_result(nas_lwip_socket_bind(
             TASK.fds->entries[fd].slot,lwip_address(ep)));
     }
