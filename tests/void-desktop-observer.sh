@@ -6,7 +6,10 @@ exec >/dev/console 2>&1
 echo VOID_DESKTOP_OBSERVER_BEGIN
 n=0
 stable=0
-while [ "$n" -lt 32 ]; do
+# The real stock Xorg takes 70+ guest seconds under QEMU before LightDM
+# authenticates; an earlier 32-loop gate incorrectly failed at the exact
+# moment Xsession started. Observe long enough for actual Xfce to initialize.
+while [ "$n" -lt 160 ]; do
     if pidof Xorg >/dev/null 2>&1 &&
        pidof xfce4-session >/dev/null 2>&1 &&
        pidof xfwm4 >/dev/null 2>&1 &&
@@ -23,10 +26,16 @@ while [ "$n" -lt 32 ]; do
         exit 0
     fi
     n=$((n+1))
-    if [ "$n" = 8 ] || [ "$n" = 16 ] || [ "$n" = 24 ]; then
+    if [ "$n" = 8 ] || [ "$n" = 16 ] || [ "$n" = 24 ] ||
+       [ "$n" = 48 ] || [ "$n" = 80 ] || [ "$n" = 120 ]; then
         echo "VOID_DESKTOP_OBSERVER_PROGRESS iteration=$n"
         sv status lightdm 2>&1
         ps -ef | grep -E 'lightdm|Xorg|xfce|dbus|elogind|udev' 2>&1
+        echo VOID_DESKTOP_OBSERVER_HOME_PERMISSIONS
+        ls -ld /home /home/anon /home/anon/.config /home/anon/.cache 2>&1
+        id anon 2>&1
+        cat /proc/mounts 2>&1
+        ls -l /usr/bin/xrdb /usr/bin/xfce4-session 2>&1
         for f in /var/log/lightdm/lightdm.log /var/log/lightdm/x-0.log /var/log/Xorg.0.log; do
             if [ -e "$f" ]; then
                 echo "VOID_DESKTOP_OBSERVER_FILE $f"
