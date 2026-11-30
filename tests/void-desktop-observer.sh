@@ -122,7 +122,7 @@ while [ "$n" -lt 160 ]; do
             su -s /bin/sh anon -c '
                 export DISPLAY=:0
                 export XAUTHORITY=/home/anon/.Xauthority
-                /usr/bin/Thunar --new-window /home/anon </dev/null \
+                /usr/bin/Thunar /home/anon </dev/null \
                     >/tmp/naseed-thunar-window.log 2>&1 &
                 echo "VOID_REAL_THUNAR_LAUNCHED_PID=$!"
             ' 2>&1
@@ -168,6 +168,10 @@ while [ "$n" -lt 160 ]; do
         fi
         echo VOID_X11_TREE_AFTER_THUNAR_END
         echo VOID_REAL_THUNAR_LAUNCH_LOG
+        if grep -q 'Unknown option' /tmp/naseed-thunar-window.log 2>/dev/null; then
+            echo VOID_REAL_THUNAR_INVALID_CLI_FAIL
+            exit 1
+        fi
         if [ -e /tmp/naseed-thunar-window.log ]; then
             tail -40 /tmp/naseed-thunar-window.log
         fi
