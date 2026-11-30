@@ -1063,7 +1063,24 @@ int64_t nas_proc_read(struct nas_proc_node node,uint64_t offset,
         word(&w,"\nTgid:\t");decimal(&w,t->tgid);
         word(&w,"\nPid:\t");decimal(&w,t->pid);
         word(&w,"\nPPid:\t");decimal(&w,t->ppid);
-        word(&w,"\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n");
+        /* /proc/<pid>/status is the task's REAL Linux identity ABI.
+         * Hard-coding root here breaks ps, session supervision and
+         * nonroot desktop policy even after setresuid/setresgid succeeds.
+         * A legacy zero-credential Task still reports root naturally. */
+        const struct nas_credentials *cred=&t->credentials;
+        word(&w,"\nUid:\t");decimal(&w,cred->ruid);
+        ch(&w,'\t');decimal(&w,cred->euid);
+        ch(&w,'\t');decimal(&w,cred->suid);
+        ch(&w,'\t');decimal(&w,cred->fsuid);
+        word(&w,"\nGid:\t");decimal(&w,cred->rgid);
+        ch(&w,'\t');decimal(&w,cred->egid);
+        ch(&w,'\t');decimal(&w,cred->sgid);
+        ch(&w,'\t');decimal(&w,cred->fsgid);
+        word(&w,"\nGroups:");
+        for(unsigned g=0;g<cred->group_count && g<NAS_CREDENTIAL_GROUP_LIMIT;g++){
+            ch(&w,'\t');decimal(&w,cred->groups[g]);
+        }
+        ch(&w,'\n');
         unsigned threads=0;
         for(unsigned i=0;i<NAS_TASK_LIMIT;i++) {
             const struct nas_task *other=nas_task_at(i);
