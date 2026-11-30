@@ -147,6 +147,12 @@ for phase in install reboot; do
         echo "FAIL: $arch $phase original C program persistence" >&2
         failed=1
     fi
+    # This branch is an explicit fail-fast root-cause experiment. Production
+    # acceptance continues to test BOTH boots; a failed first boot here
+    # deliberately stops before spending another VM boot on the same error.
+    if [ "${NAS_KMS_DIAG_FIRST_BOOT:-0}" = 1 ] && [ "$failed" != 0 ]; then
+        break
+    fi
 done
 test "$failed" -eq 0
 echo "PASS: $arch installed Alpine complete profile booted, apk/desktop/toolchain and reboot verified"

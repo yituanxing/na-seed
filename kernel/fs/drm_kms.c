@@ -366,32 +366,84 @@ static uint64_t get_property(uint64_t arg) {
     return (uint64_t)(int64_t)copyout(arg,&prop,sizeof(prop));
 }
 static uint64_t add_fb(unsigned slot,uint64_t arg,bool modern) {
+    /* Real, bounded upstream Xorg KMS diagnostics: distinguish malformed
+     * FB geometry, BO ownership, backing size and format without relaxing
+     * the Linux UAPI or inventing a framebuffer. */
+    static unsigned trace_attempts;
+    bool trace=trace_attempts++<32U;
     struct nas_vm_device *backing=NULL;
     uint32_t handle=0,pitch=0,width=0,height=0;
     int rc=0;
     struct kms_fb2 fb2={0};struct kms_fb legacy={0};
     if(modern) {
         if((rc=copyin(&fb2,arg,sizeof(fb2))))return (uint64_t)(int64_t)rc;
-        if(fb2.flags || fb2.format!=KMS_XRGB8888)return (uint64_t)-EINVAL;
+        if(trace) {
+            nas_print("[KMS ADDFB2] slot=");nas_dec(slot);
+            nas_print(" handle=");nas_dec(fb2.handles[0]);
+            nas_print(" width=");nas_dec(fb2.width);
+            nas_print(" height=");nas_dec(fb2.height);
+            nas_print(" pitch=");nas_dec(fb2.pitches[0]);
+            nas_print(" format=");nas_hex(fb2.format);
+            nas_print(" flags=");nas_hex(fb2.flags);
+            nas_print(" offset=");nas_dec(fb2.offsets[0]);
+            nas_print(" modifier=");nas_hex(fb2.modifiers[0]);
+            nas_print("\n");
+        }
+        if(fb2.flags || fb2.format!=KMS_XRGB8888) {
+            if(trace)nas_print("[KMS ADDFB REJECT] unsupported flags/format\n");
+            return (uint64_t)-EINVAL;
+        }
         for(unsigned i=1;i<4;i++)
             if(fb2.handles[i] || fb2.pitches[i] || fb2.offsets[i] ||
-               fb2.modifiers[i])return (uint64_t)-EINVAL;
-        if(fb2.offsets[0] || fb2.modifiers[0])return (uint64_t)-EINVAL;
+               fb2.modifiers[i]) {
+                if(trace)nas_print("[KMS ADDFB REJECT] nonzero extra plane\n");
+                return (uint64_t)-EINVAL;
+            }
+        if(fb2.offsets[0] || fb2.modifiers[0]) {
+            if(trace)nas_print("[KMS ADDFB REJECT] nonzero offset/modifier\n");
+            return (uint64_t)-EINVAL;
+        }
         handle=fb2.handles[0];pitch=fb2.pitches[0];
         width=fb2.width;height=fb2.height;
     } else {
         if((rc=copyin(&legacy,arg,sizeof(legacy))))
             return (uint64_t)(int64_t)rc;
-        if(legacy.bpp!=32U || legacy.depth!=24U)return (uint64_t)-EINVAL;
+        if(trace) {
+            nas_print("[KMS ADDFB] slot=");nas_dec(slot);
+            nas_print(" handle=");nas_dec(legacy.handle);
+            nas_print(" width=");nas_dec(legacy.width);
+            nas_print(" height=");nas_dec(legacy.height);
+            nas_print(" pitch=");nas_dec(legacy.pitch);
+            nas_print(" depth=");nas_dec(legacy.depth);
+            nas_print(" bpp=");nas_dec(legacy.bpp);
+            nas_print("\n");
+        }
+        if(legacy.bpp!=32U || legacy.depth!=24U) {
+            if(trace)nas_print("[KMS ADDFB REJECT] depth/bpp unsupported\n");
+            return (uint64_t)-EINVAL;
+        }
         handle=legacy.handle;pitch=legacy.pitch;
         width=legacy.width;height=legacy.height;
     }
-    if(width!=KMS_WIDTH || height!=KMS_HEIGHT || pitch!=KMS_PITCH)
+    if(width!=KMS_WIDTH || height!=KMS_HEIGHT || pitch!=KMS_PITCH) {
+        if(trace)nas_print("[KMS ADDFB REJECT] mode/pitch incompatible\n");
         return (uint64_t)-EINVAL;
+    }
     uint64_t bytes=0;uint32_t true_pitch=0;
     rc=nas_drm_gem_pin_fb(slot,handle,&backing,&bytes,&true_pitch);
-    if(rc)return (uint64_t)(int64_t)rc;
+    if(rc) {
+        if(trace) {
+            nas_print("[KMS ADDFB REJECT] GEM handle/owner errno=");
+            nas_dec((uint64_t)(-(int64_t)rc));nas_print("\n");
+        }
+        return (uint64_t)(int64_t)rc;
+    }
+    if(trace) {
+        nas_print("[KMS ADDFB GEM] source_pitch=");nas_dec(true_pitch);
+        nas_print(" backing_bytes=");nas_dec(bytes);nas_print("\n");
+    }
     if(true_pitch!=pitch || bytes<(uint64_t)KMS_PITCH*KMS_HEIGHT) {
+        if(trace)nas_print("[KMS ADDFB REJECT] GEM layout incompatible\n");
         backing->put(backing->context);
         return (uint64_t)-EINVAL;
     }
@@ -442,6 +494,7 @@ static uint64_t add_fb(unsigned slot,uint64_t arg,bool modern) {
 #endif
         return (uint64_t)(int64_t)rc;
     }
+    if(trace) {nas_print("[KMS ADDFB PASS] id=");nas_dec(next_fb_id);nas_print("\n");}
     *target=(struct kms_framebuffer){
         .backing=backing,.id=next_fb_id++,
         .pitch=pitch,.owner_slot=slot,.gpu_bo_handle=gpu_bo_handle,
