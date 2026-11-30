@@ -3,6 +3,7 @@ on:
   push:
     branches:
       - experiment/alpine-xfce-fast-feedback-20261130
+      - experiment/alpine-xfce-service-order-20261130
   workflow_dispatch:
 permissions:
   contents: read
