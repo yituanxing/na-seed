@@ -215,20 +215,23 @@ jobs:
                         ++live;
                         unsigned nonblack = 0;
                         GLenum err = 0;
-                        if (info.tex_id && info.width >= 64u &&
-                            info.height >= 64u && info.width <= 8192u &&
+                        if (info.tex_id && info.width > 0u &&
+                            info.height > 0u && info.width <= 8192u &&
                             info.height <= 8192u) {
                             ++with_texture;
                             GLubyte pixels[64 * 64 * 4];
+                            const unsigned sw = info.width < 64u ? info.width : 64u;
+                            const unsigned sh = info.height < 64u ? info.height : 64u;
                             glGetTextureSubImage(info.tex_id, 0,
-                                (GLint)(info.width / 2u - 32u),
-                                (GLint)(info.height / 2u - 32u), 0,
-                                64, 64, 1, GL_RGBA, GL_UNSIGNED_BYTE,
+                                (GLint)((info.width - sw) / 2u),
+                                (GLint)((info.height - sh) / 2u), 0,
+                                (GLsizei)sw, (GLsizei)sh, 1,
+                                GL_RGBA, GL_UNSIGNED_BYTE,
                                 sizeof(pixels), pixels);
                             err = glGetError();
                             if (err) ++gl_errors;
                             if (!err)
-                                for (unsigned i = 0; i < sizeof(pixels); i+=4)
+                                for (unsigned i = 0; i < sw * sh * 4u; i+=4)
                                     if (pixels[i] || pixels[i+1] || pixels[i+2])
                                         ++nonblack;
                         }
