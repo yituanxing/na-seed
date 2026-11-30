@@ -5,6 +5,7 @@ import os
 import pexpect
 import re
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -27,11 +28,38 @@ class LiveSerial:
 work = Path(sys.argv[1]).resolve()
 def screenshot(stage):
     path = work / (stage + ".xwd")
-    subprocess.run(["xwd", "-root", "-screen", "-silent", "-out", str(path)], check=True, timeout=30)
-    rgb = subprocess.check_output(["convert", str(path), "-depth", "8",
-                                   "-define", "ppm:format=raw", "rgb:-"], timeout=30)
-    assert len(rgb) == 1280 * 800 * 3, f"unexpected host framebuffer {len(rgb)}"
-    return rgb
+    subprocess.run(["xwd", "-root", "-screen", "-silent", "-out", str(path)],
+                   check=True, timeout=30)
+    # Decode the actual Xvfb XWD pixel format, not the generic ImageMagick
+    # conversion. This host X11 screen has depth=24, bits_per_pixel=24 but
+    # bytes_per_line=width*4: pixels are stored B,G,R,padding. An XWD
+    # converter that treats the 24-bit declaration as tightly packed RGB
+    # inflates the apparent colored area by ~4/3. That was enough to make
+    # an isolated Thunar window on black pass the "full desktop" test.
+    raw = path.read_bytes()
+    if len(raw) < 100:
+        raise RuntimeError("truncated XWD header")
+    fields = struct.unpack(">25I", raw[:100])
+    (header_size, version, pixmap_format, depth, width, height) = fields[:6]
+    byte_order = fields[7]
+    bits_per_pixel, bytes_per_line = fields[11], fields[12]
+    red_mask, green_mask, blue_mask = fields[14:17]
+    ncolors = fields[19]
+    if not (version == 7 and pixmap_format == 2 and depth == 24 and
+            width == 1280 and height == 800 and byte_order == 0 and
+            bits_per_pixel in (24, 32) and bytes_per_line == width * 4 and
+            (red_mask, green_mask, blue_mask) ==
+            (0x00FF0000, 0x0000FF00, 0x000000FF)):
+        raise RuntimeError(f"unsupported XWD screen layout: {fields!r}")
+    pixel_start = header_size + ncolors * 12
+    if pixel_start < 100 or len(raw) != pixel_start + height * bytes_per_line:
+        raise RuntimeError("truncated or misaligned XWD image")
+    pixels = memoryview(raw)[pixel_start:]
+    rgb = bytearray(width * height * 3)
+    rgb[0::3] = pixels[2::4]
+    rgb[1::3] = pixels[1::4]
+    rgb[2::3] = pixels[0::4]
+    return bytes(rgb)
 
 before = screenshot("before")
 # Xvfb's XWD root can be solid black even when the SDL/OpenGL guest window
