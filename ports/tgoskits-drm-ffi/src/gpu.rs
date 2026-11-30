@@ -312,13 +312,14 @@ static RENDER_CONTEXTS: [AtomicBool; RENDER_SLOTS] =
 // Experimental profile only: original Alpine GTK/VTE clients can require
 // more than 16 concurrent resources. Keep this bounded; each resource retains
 // its original per-File ownership, GEM/VMA refs and host fence teardown.
-// Real full-Xfce Mesa exhausted 192 live BO handles while still correctly
-// GEM_CLOSE-ing old resources. The old resource ID (file << 8) would ALIAS
+// Real full-Void Xfce subsequently exhausted 512 live BOs on one File;
+ // 4096 bound prevents glyph and icon allocations returning ENOSPC while
+ // keeping each host resource ID within the existing 16-bit handle segment. The old resource ID (file << 8) would ALIAS
 // handles >=256 across files, so the handle limit cannot be widened alone.
 // Reserve 16 low bits for a per-File handle and 9 bits for the shared global
 // File slot. No resource ID is ever reused until its original QEMU UNREF
-// fence retires. C GEM/DRM share the matching 512-handle partition.
-const BO_PER_FILE: usize = 512;
+// fence retires. C GEM/DRM share the matching 4096-handle partition.
+const BO_PER_FILE: usize = 4096;
 const _: () = assert!(BO_PER_FILE < 65536 && RENDER_SLOTS <= 512);
 static RENDER_BO_SIZE: [AtomicU32; RENDER_SLOTS * BO_PER_FILE] =
     [const { AtomicU32::new(0) }; RENDER_SLOTS * BO_PER_FILE];

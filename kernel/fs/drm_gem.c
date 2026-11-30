@@ -28,14 +28,20 @@
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
 /* Full original Xfce starts multiple independent Mesa DRM Files, with
  * hundreds of live, individually refcounted GEM BOs. The old 128-object
- * pool returned ENOSPC for real 4 KiB glyph textures. Preserve the same
- * per-object pages/VMA ownership while expanding only the object ledger. */
-#define GEM_MAX_OBJECTS 512U
+ * pool returned ENOSPC for real 4 KiB glyph textures. A complete original
+ * Void Xfce session hit 512/512 on a single DRM File, with zero closed-but-
+ * pinned objects, followed by >2,500 failed creates and corrupt glyphs.
+ * Preserve all per-object pages/VMA ownership; grow only the object ledger. */
+#define GEM_MAX_OBJECTS 4096U
 #else
 #define GEM_MAX_OBJECTS 32U
 #endif
 #define GEM_MAX_BYTES (32ULL*1024ULL*1024ULL)
 #define GEM_PAGE 4096ULL
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+_Static_assert(GEM_MAX_OBJECTS>=NAS_TGOS_MAX_RENDER_BOS,
+               "GEM pool must cover one fully populated VirGL File");
+#endif
 /* Nonzero Linux DRM fake mmap offset; this is not a physical address. */
 #define GEM_FIRST_OFFSET UINT64_C(0x10000000)
 struct gem_object {
@@ -68,7 +74,7 @@ static struct gem_import *find_import(unsigned slot,uint32_t handle) {
     return NULL;
 }
 #endif
-/* Keep original VirGL's per-File BO handles 1..512 disjoint from
+/* Keep original VirGL's per-File BO handles 1..4096 disjoint from
  * dumb GEM handles for the same DRM File. The shared limit is declared
  * in drm_gem.h and is not an independently chosen magic number. */
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)

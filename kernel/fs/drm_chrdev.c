@@ -40,7 +40,7 @@ extern int nas_tgos_drm_check_original_abi(void);
 #define NAS_DRM_IOCTL_VIRTGPU_WAIT UINT32_C(0xc0086448)
 #define NAS_TGOS_MAX_RENDER_COMMAND (1024U*1024U)
 /* The genuine TGOS per-File BO count is shared with GEM (drm_gem.h).
- * BO handles 1..512 map to distinct 16-bit low host-resource IDs. */
+ * BO handles 1..4096 map to distinct 16-bit low host-resource IDs. */
 #define NAS_DRM_IOCTL_VIRTGPU_RESOURCE_CREATE UINT32_C(0xc0386444)
 #define NAS_DRM_IOCTL_VIRTGPU_RESOURCE_INFO UINT32_C(0xc0106445)
 #define NAS_DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST UINT32_C(0xc02c6446)
@@ -452,13 +452,20 @@ static uint64_t render_execbuffer(unsigned slot,uint64_t arg) {
     if((req.flags & 2U) &&
        !nas_user_prepare_write(arg,sizeof(req)))
         return (uint64_t)-EFAULT;
-    uint32_t bo_handles[NAS_TGOS_MAX_RENDER_BOS]={0};
-    if(req.num_bo_handles &&
-       !nas_user_read_bytes(req.bo_handles,(uint8_t *)bo_handles,
-                            req.num_bo_handles*sizeof(uint32_t)))
-        return (uint64_t)-EFAULT;
-    uint8_t *command=nas_heap_alloc(req.size);
+    /* The original 512-entry BO list fitted the kernel C stack, but the
+     * full Void Xfce session needs 4096 concurrent GEM handles. Allocate
+     * the bounded BO references next to the copied command bytes so a
+     * larger userspace list cannot overflow the kernel stack. The stream
+     * length is already <=1 MiB and divisible by four (BO alignment). */
+    const size_t bo_bytes=(size_t)req.num_bo_handles*sizeof(uint32_t);
+    uint8_t *command=nas_heap_alloc((size_t)req.size+bo_bytes);
     if(!command)return (uint64_t)-ENOMEM;
+    uint32_t *bo_handles=(uint32_t *)(void *)(command+req.size);
+    if(req.num_bo_handles &&
+       !nas_user_read_bytes(req.bo_handles,(uint8_t *)bo_handles,bo_bytes)) {
+        if(!nas_heap_free(command))__builtin_trap();
+        return (uint64_t)-EFAULT;
+    }
     if(!nas_user_read_bytes(req.command,command,req.size)) {
         if(!nas_heap_free(command))__builtin_trap();
         return (uint64_t)-EFAULT;
@@ -532,6 +539,14 @@ static uint64_t render_execbuffer(unsigned slot,uint64_t arg) {
         nas_print(" malformed_header=");nas_dec(bad);
         nas_print("\n");
     }
+    /* Compute the real front-BO reference audit while the kernel-owned
+     * copied BO list is still live. It shares the command heap allocation. */
+    bool touches_kms_image=false;
+    for(uint32_t i=0;i<req.num_bo_handles;i++)
+        if(nas_drm_kms_gpu_bo_pinned(slot,bo_handles[i])) {
+            touches_kms_image=true;
+            break;
+        }
     int rc=nas_tgos_original_gpu_render_exec((uint32_t)slot,
                 command,req.size,bo_handles,req.num_bo_handles);
     if(rc)render_ioctl_reject(NAS_DRM_IOCTL_VIRTGPU_EXECBUFFER,rc);
@@ -544,12 +559,6 @@ static uint64_t render_execbuffer(unsigned slot,uint64_t arg) {
      * A successful Execbuffer that never targets the front BO explains
      * why real GPU scanout readback can remain black after Xfce starts. */
     static uint64_t render_exec_count,front_exec_count;
-    bool touches_kms_image=false;
-    for(uint32_t i=0;i<req.num_bo_handles;i++)
-        if(nas_drm_kms_gpu_bo_pinned(slot,bo_handles[i])) {
-            touches_kms_image=true;
-            break;
-        }
     ++render_exec_count;
     if(touches_kms_image)++front_exec_count;
     if(render_exec_count<=24U || (touches_kms_image && front_exec_count<=32U) ||
