@@ -65,6 +65,9 @@ struct nas_vfs_statfs {
 };
 struct nas_vfs_type {
     const char *name;
+    /* User-visible Linux filesystem type; keeps provider implementation
+     * names (e.g. lwext4) separate from /proc/mounts ABI (ext4). */
+    const char *linux_fstype;
     /* Human-readable source label for stable exec acceptance diagnostics;
      * does not participate in dispatch or inode ownership. */
     const char *exec_source_label;
@@ -169,6 +172,9 @@ struct nas_vfs_type {
     int (*preallocate)(const struct nas_fs_node *,uint64_t offset,
                        uint64_t length,unsigned mode);
     int (*sync)(const struct nas_fs_node *);
+    /* Real superblock mode transition; provider must flush before RO and
+     * reject an unsafe RO->RW transition instead of simulating success. */
+    int (*remount)(const struct nas_vfs_mount *,bool read_only);
     int (*mkdir)(const struct nas_fs_node *parent,const char *name,uint64_t mode);
     int (*unlink)(const struct nas_fs_node *parent,const char *name,uint64_t flags);
     int (*rename)(const struct nas_fs_node *old_parent,const char *old_name,
@@ -229,6 +235,9 @@ struct nas_vfs_mount_snapshot {
  * All strings are copied and remain caller-owned after this returns. */
 int nas_vfs_mount_snapshot(unsigned ordinal,
                            struct nas_vfs_mount_snapshot *out);
+/* Remount the existing root attachment through its real provider. This
+ * changes the live superblock, not a second mount or an alias. */
+int nas_vfs_remount_root(const char *linux_fstype,bool read_only);
 /* An owned File or FS cwd context pins a mount once per owner.
  * Dup/CLONE_FS share their owner; normal fork copies the pin. */
 /* Only a leaf component, never a lexical normalization or mount walk. */
