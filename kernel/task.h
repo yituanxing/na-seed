@@ -15,12 +15,14 @@
  * syscall boundary; each task retains its own user CPU/VM state.
  * Process slots are finite; exhaustion returns Linux EAGAIN from fork.
  * The bounded registry accommodates genuine concurrent GTK/VTE desktop
- * processes and threads plus independent 16 KiB syscall stacks. Exhaustion
+ * processes and threads plus independent 16 KiB syscall stacks. Real Void
+ * Xfce reaches 96/96 live slots (no zombies) while launching its desktop,
+ * so reserve headroom for the normal GTK/GVfs/DBus worker bursts. Exhaustion
  * is reported rather than silently discarding a fork/clone request.
  * Scheduler/exit/futex/group-signal loops follow this shared limit;
  * open-file-description pool has its own independent capacity.
  */
-#define NAS_TASK_LIMIT 96
+#define NAS_TASK_LIMIT 192
 #define NAS_POSIX_TIMERS 8
 struct nas_posix_timer {
     uint64_t deadline_ns,interval_ns,thread_tid;
