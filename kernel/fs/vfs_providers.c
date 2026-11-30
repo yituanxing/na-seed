@@ -3,6 +3,8 @@
 #include "../bootfs.h"
 #include "../tmpfs.h"
 #include "procfs.h"
+#include "../task.h"
+#include "../fd.h"
 #include "devfs.h"
 #include "netlink_kobject.h"
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
@@ -588,8 +590,10 @@ static void proc_fill(struct nas_proc_node p,struct nas_fs_node *out) {
     *out=(struct nas_fs_node){.ino=nas_proc_ino(p),
       .nlink=nas_proc_is_dir(p)?2:1,.mode=nas_proc_mode(p),
       .is_dir=nas_proc_is_dir(p),
-      /* procfd target text is intentionally not namei-followable yet. */
-      .is_symlink=p.kind==NAS_PROC_PID_CWD_LINK};
+      /* procfd is a genuine Linux magic symlink. The VFS follows its
+       * owner-pinned File Path, not the readlink() diagnostic text. */
+      .is_symlink=p.kind==NAS_PROC_PID_CWD_LINK ||
+                  p.kind==NAS_PROC_FD_LINK};
 }
 static int proc_root(const struct nas_vfs_mount *mount,
                      struct nas_fs_node *out) {
@@ -622,6 +626,28 @@ static int proc_readlink_node(const struct nas_fs_node *node,
     int64_t n=nas_proc_readlink(proc,target,256);
     if(n<0)return (int)n;
     return n>256 ? -ENAMETOOLONG : (int)n;
+}
+/* Follow the stable procfs PID/FD identity to a live, VFS-owned File
+ * Path, not to the printable readlink target (which may be pipe:[N], or
+ * a renamed/unlinked file). Ref acquisition precedes returning to namei.
+ * Unsupported non-filesystem FDs fail closed, never fake a pathname.
+ */
+static int proc_follow_magic(const struct nas_fs_node *node,
+                             struct nas_vfs_path *out) {
+    if(!node || !out)return -EINVAL;
+    *out=(struct nas_vfs_path){0};
+    struct nas_proc_node proc;
+    if(!nas_proc_fd_link_from_ino(node->ino,&proc))
+        return -EOPNOTSUPP; /* /proc/<pid>/cwd has ordinary link text */
+    const struct nas_task *owner=nas_task_by_pid(proc.pid);
+    if(!owner || owner->state==NAS_TASK_FREE || !owner->fds ||
+       proc.fd>=NAS_FD_LIMIT)return -ENOENT;
+    struct nas_fd_entry entry=owner->fds->entries[proc.fd];
+    if(entry.kind==FD_CLOSED || !nas_file_slot_live(entry.slot))
+        return -ENOENT;
+    const struct nas_open_file *file=&nas_open_files[entry.slot];
+    if(!file->vpath.dentry)return -ENXIO;
+    return nas_vfs_path_get(&file->vpath,out);
 }
 static int proc_read_dir(const struct nas_fs_node *node,
                          uint64_t cursor,struct nas_vfs_dirent *out,
@@ -665,7 +691,8 @@ static int64_t proc_read_inode(const struct nas_fs_node *node,uint64_t offset,
 static const struct nas_vfs_type proc_type={
     .name="procfs",.exec_source_label="procfs",
     .root=proc_root,.lookup_child=proc_child,
-    .readlink=proc_readlink_node,.read_at=proc_read_inode,
+    .readlink=proc_readlink_node,.follow_magic=proc_follow_magic,
+    .read_at=proc_read_inode,
     .read_dir=proc_read_dir,.read_only=true
 };
 
