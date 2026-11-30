@@ -257,6 +257,43 @@ jobs:
           data=data[:target.start()]+probe+data[target.end():]
           data="#include <stdio.h>\n#include <epoxy/gl.h>\n"+data
           source.write_text(data)
+          # Diagnose actual host GPU draw-state failures, not just successful
+          # parsing of VirGL DRAW packets. This runs AFTER the real GL draw.
+          render_source=source.with_name("vrend_renderer.c")
+          render=render_source.read_text()
+          draw_pattern=r"\bint\s+vrend_draw_vbo\s*\([^;{}]*\)\s*\{"
+          draws=list(re.finditer(draw_pattern,render,re.S))
+          assert len(draws)==1, "virgl host draw implementation not found"
+          function_end=render.find("\n}\n",draws[0].end())
+          assert function_end!=-1
+          insertion=render.rfind("return 0;",draws[0].end(),function_end)
+          assert insertion!=-1 and function_end-insertion<300, (
+              "virgl draw function exit changed; refusing unsafe patch")
+          diag=r"""
+   static unsigned naseed_post_draw = 0;
+   unsigned ns_frame = ++naseed_post_draw;
+   if (ns_frame <= 24 || ns_frame % 16u == 0) {
+      GLint draw_fb = 0, current_program = 0;
+      GLint viewport[4] = {0}, scissor[4] = {0};
+      glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fb);
+      glGetIntegerv(GL_CURRENT_PROGRAM, &current_program);
+      glGetIntegerv(GL_VIEWPORT, viewport);
+      glGetIntegerv(GL_SCISSOR_BOX, scissor);
+      GLboolean scissor_on = glIsEnabled(GL_SCISSOR_TEST);
+      GLenum framebuffer_status = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
+      GLenum host_gl_error = glGetError();
+      fprintf(stderr, "NASEED_HOST_DRAW_STATE count=%u "
+          "draw_fb=%d program=%d status=0x%x error=0x%x "
+          "viewport=%d,%d,%d,%d scissor_on=%d scissor=%d,%d,%d,%d\n",
+          ns_frame, draw_fb, current_program, framebuffer_status,
+          host_gl_error, viewport[0],viewport[1],viewport[2],viewport[3],
+          scissor_on,scissor[0],scissor[1],scissor[2],scissor[3]);
+      fflush(stderr);
+   }
+          """
+          render=render[:insertion]+diag+render[insertion:]
+          render_source.write_text("#include <stdio.h>\n"+render)
+          print("VOID_VIRGL_HOST_DRAW_STATE_DIAGNOSTIC_PATCHED=1")
           print("VOID_VIRGL_HOST_GL_PIXEL_DIAGNOSTIC_PATCHED=1")
           PY
           meson setup "$src/_naseed_debug" "$src" --buildtype=debug -Db_ndebug=false -Dprefix=/usr/local
