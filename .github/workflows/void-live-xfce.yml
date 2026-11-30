@@ -121,39 +121,70 @@ jobs:
           assert len(transfer_matches)==1, "virgl host readback API not uniquely found"
           where=transfer_matches[0].end()
           sample=r"""
-            static unsigned naseed_front_samples = 0;
-            /* Resource IDs encode file slot in bits 16..24.  Original
-             * Xorg obtains a different slot on each full distro boot;
-             * match BO handle 1 for any live file, not slot 13 only. */
-            if ((handle & 0xff00ffffu) == 0x50000001u &&
-                (naseed_front_samples++ < 8 ||
-                 (naseed_front_samples % 32u) == 0u)) {
-                struct virgl_renderer_resource_info front = {0};
-                int info_rc = virgl_renderer_resource_get_info(handle, &front);
-                unsigned nonblack = 0;
-                GLenum before_error = glGetError();
-                GLenum sample_error = 0;
-                if (!info_rc && front.tex_id &&
-                    front.width >= 64 && front.height >= 64) {
-                    GLubyte pixels[64 * 64 * 4];
-                    glGetTextureSubImage(front.tex_id, 0,
-                        (GLint)(front.width / 2 - 32),
-                        (GLint)(front.height / 2 - 32), 0,
-                        64, 64, 1, GL_RGBA, GL_UNSIGNED_BYTE,
-                        sizeof(pixels), pixels);
-                    sample_error = glGetError();
-                    if (!sample_error)
-                        for (unsigned i = 0; i < sizeof(pixels); i += 4)
-                            if (pixels[i] || pixels[i+1] || pixels[i+2])
-                                ++nonblack;
+            static unsigned naseed_probe_calls = 0;
+            /* File slot is dynamically allocated; sample the real KMS
+             * front texture irrespective of its runtime slot number. */
+            if ((handle & 0xfe00ffffu) == 0x50000001u) {
+                unsigned sequence = ++naseed_probe_calls;
+                if (sequence <= 4 || (sequence % 8u) == 0u) {
+                    unsigned checked = 0, nonblack_resources = 0;
+                    unsigned front_nonblack = 0, other_nonblack = 0;
+                    unsigned gl_errors = 0, first_gl_error = 0;
+                    unsigned emitted = 0;
+                    uint32_t base = handle & 0xffff0000u;
+                    for (uint32_t bo = 1; bo <= 192; ++bo) {
+                        uint32_t candidate = base | bo;
+                        struct virgl_renderer_resource_info info = {0};
+                        if (virgl_renderer_resource_get_info(candidate, &info) ||
+                            !info.tex_id || info.width < 64 ||
+                            info.height < 64 || info.width > 8192 ||
+                            info.height > 8192) {
+                            continue;
+                        }
+                        GLubyte pixels[64 * 64 * 4];
+                        unsigned nonblack = 0;
+                        const unsigned xs[2] = {32u, info.width / 2u};
+                        const unsigned ys[2] = {32u, info.height / 2u};
+                        for (unsigned tile = 0; tile < 2; ++tile) {
+                            glGetTextureSubImage(
+                                info.tex_id, 0,
+                                (GLint)(xs[tile] - 32u),
+                                (GLint)(ys[tile] - 32u), 0,
+                                64, 64, 1, GL_RGBA, GL_UNSIGNED_BYTE,
+                                sizeof(pixels), pixels);
+                            GLenum gl_error = glGetError();
+                            if (gl_error) {
+                                if (!first_gl_error) first_gl_error = gl_error;
+                                ++gl_errors;
+                                break;
+                            }
+                            for (unsigned k = 0; k < sizeof(pixels); k += 4)
+                                if (pixels[k] || pixels[k+1] || pixels[k+2])
+                                    ++nonblack;
+                        }
+                        ++checked;
+                        if (candidate == handle)
+                            front_nonblack = nonblack;
+                        else if (nonblack > other_nonblack)
+                            other_nonblack = nonblack;
+                        if (nonblack) {
+                            ++nonblack_resources;
+                            if (emitted++ < 12)
+                                fprintf(stderr, "NASEED_HOST_GL_COLORED seq=%u "
+                                    "resource=0x%x texture=%u size=%ux%u "
+                                    "nonblack=%u of=8192\n", sequence,
+                                    candidate, info.tex_id, info.width,
+                                    info.height, nonblack);
+                        }
+                    }
+                    fprintf(stderr, "NASEED_HOST_GL_SWEEP seq=%u "
+                        "front=0x%x checked=%u colored=%u "
+                        "front_nonblack=%u other_max_nonblack=%u "
+                        "gl_errors=%u first_gl_error=0x%x\n",
+                        sequence, handle, checked, nonblack_resources,
+                        front_nonblack, other_nonblack, gl_errors, first_gl_error);
+                    fflush(stderr);
                 }
-                fprintf(stderr,
-                    "NASEED_HOST_FRONT_GL resource=%u ctx=%u texture=%u "
-                    "width=%u height=%u info_rc=%d gl_before=0x%x "
-                    "gl_sample=0x%x nonblack=%u of=4096\\n",
-                    handle, ctx_id, front.tex_id, front.width, front.height,
-                    info_rc, before_error, sample_error, nonblack);
-                fflush(stderr);
             }
           """
           data=data[:where]+sample+data[where:]
