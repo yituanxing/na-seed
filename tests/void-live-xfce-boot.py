@@ -139,13 +139,19 @@ def desktop_area(rgb, width, height):
                 filled[t] += 1
     coverage = colored / max(1, count)
     regions = sum(1 for n, d in zip(filled, total) if d and n / d >= 0.08)
-    return coverage, regions
+    columns = sum(1 for col in range(6)
+                  if any(total[row * 6 + col] and
+                         filled[row * 6 + col] / total[row * 6 + col] >= 0.08
+                         for row in range(4)))
+    return coverage, regions, columns
 
 def full_desktop_visible(rgb, width, height):
-    coverage, regions = desktop_area(rgb, width, height)
-    # A 380x142 PolicyKit warning against black had >80 colors and falsely
-    # passed. Demand content in >=15% of pixels and >=6 screen regions.
-    return coverage >= 0.15 and regions >= 6
+    coverage, regions, columns = desktop_area(rgb, width, height)
+    # Both the 380x142 PolicyKit warning and a 486x512 isolated Thunar
+    # window against black falsely passed the previous color-only gate.
+    # Demand broad desktop *distribution*, not just a single app window.
+    # The Thunar-only screenshot occupied only 3 of 6 screen columns.
+    return coverage >= 0.15 and regions >= 6 and columns >= 4
 
 errors = []
 qemu_started = time.monotonic()
@@ -228,10 +234,10 @@ with (work / "void-serial.log").open("w") as log:
                     guest_frame, guest_w, guest_h = monitor_screen(monitor, "void-desktop-guest")
                     guest_colors, guest_changed = sample_changed(
                         initial_guest_frame, guest_frame)
-                    guest_area, guest_regions = desktop_area(
+                    guest_area, guest_regions, guest_columns = desktop_area(
                         guest_frame, guest_w, guest_h)
                     print(f"VOID_QEMU_SCANOUT colors={guest_colors} changed={guest_changed} "
-                          f"area={guest_area:.3f} regions={guest_regions}", flush=True)
+                          f"area={guest_area:.3f} regions={guest_regions} columns={guest_columns}", flush=True)
                     if (guest_colors >= 80 and guest_changed >= 300 and
                             full_desktop_visible(guest_frame, guest_w, guest_h)):
                         print(f"VOID_ORIGINAL_XFCE_VIRGL_PIXELS_PASS method=qemu-console colors={guest_colors} changed={guest_changed}",
@@ -272,10 +278,10 @@ with (work / "void-serial.log").open("w") as log:
             if attempt % 5 == 0:
                 host_frame = screenshot("void-desktop")
                 host_colors, host_changed = sample_changed(before, host_frame)
-                host_area, host_regions = desktop_area(host_frame, 1280, 800)
+                host_area, host_regions, host_columns = desktop_area(host_frame, 1280, 800)
                 print(f"VOID_SDL_X11_SCREEN_SAMPLE attempt={attempt} colors={host_colors} "
                       f"changed={host_changed} area={host_area:.3f} "
-                      f"regions={host_regions}", flush=True)
+                      f"regions={host_regions} columns={host_columns}", flush=True)
                 if (host_colors >= 80 and host_changed >= 300 and
                         full_desktop_visible(host_frame, 1280, 800)):
                     print(f"VOID_ORIGINAL_XFCE_VIRGL_PIXELS_PASS method=sdl-x11-screen colors={host_colors} changed={host_changed}",
