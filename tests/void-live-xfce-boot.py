@@ -85,17 +85,17 @@ with (work / "void-serial.log").open("w") as log:
             # A real kernel assertion stops all guest forward progress.
             # Fail the QEMU run immediately instead of waiting 600 seconds
             # to mislabel a known dangling-File panic as desktop timeout.
-            r"\[FAIL\] M1 close of dangling open description",
-            r"\[FAIL\] M1 ",
-            r"\[FD PREMATURE FINAL\]",
+            # Match only the COMPLETE fatal line. Matching the early
+            # "[FD PREMATURE FINAL]" prefix killed QEMU while the kernel
+            # was still printing closer_pid, owner_pid, fd, kind and slot,
+            # making this persistent refcount failure impossible to triage.
+            r"\[FAIL\] M1 [^\r\n]*\r?\n",
             "Cannot continue due to errors above",
             pexpect.EOF, pexpect.TIMEOUT
         ], timeout=600)
         if outcome != 0:
             labels = ("desktop process failure",
-                      "kernel dangling OpenFile panic",
-                      "kernel M1 fatal assertion",
-                      "kernel File finalized while live FD remained",
+                      "kernel M1 fatal assertion (full serial identity captured)",
                       "runit emergency shell", "QEMU serial EOF",
                       "guest desktop timeout")
             raise RuntimeError(labels[outcome-1])
