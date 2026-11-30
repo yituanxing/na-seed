@@ -70,7 +70,7 @@ void nas_fd_report_exhaustion(const char *operation) {
     reported=true;
     unsigned table_refs[NAS_OPEN_FILE_LIMIT]={0};
     unsigned kinds[32]={0};
-    unsigned tables=0,fd_count=0,bad_slots=0;
+    unsigned tables=0,fd_count=0;
     for(unsigned i=0;i<NAS_TASK_LIMIT;i++) {
         const struct nas_task *task=nas_task_at(i);
         if(!task || task->state==NAS_TASK_FREE || !task->files ||
@@ -87,9 +87,8 @@ void nas_fd_report_exhaustion(const char *operation) {
             const struct nas_fd_entry *entry=&task->fds->entries[fd];
             if(entry->kind==FD_CLOSED)continue;
             fd_count++;
-            if(entry->slot>=NAS_OPEN_FILE_LIMIT) {bad_slots++;continue;}
             table_refs[entry->slot]++;
-            if(entry->kind<sizeof(kinds)/sizeof(kinds[0]))
+            if(entry->kind<32U)
                 kinds[entry->kind]++;
         }
     }
@@ -109,9 +108,8 @@ void nas_fd_report_exhaustion(const char *operation) {
     nas_print("[FD CAP SUMMARY] tables=");nas_dec(tables);
     nas_print(" fds=");nas_dec(fd_count);
     nas_print(" unlinked=");nas_dec(without_fd);
-    nas_print(" invalid_slots=");nas_dec(bad_slots);
     nas_print("\n");
-    for(unsigned kind=1;kind<sizeof(kinds)/sizeof(kinds[0]);kind++) {
+    for(unsigned kind=1;kind<32U;kind++) {
         if(!kinds[kind])continue;
         nas_print("[FD CAP KIND] kind=");nas_dec(kind);
         nas_print(" fds=");nas_dec(kinds[kind]);nas_print("\n");
