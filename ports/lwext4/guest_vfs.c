@@ -712,6 +712,45 @@ static int ext_mkdir_path(const struct nas_fs_node *parent,const char *name,uint
     ext_note_directory_change(parent);
     return rc;
 }
+/* Publish real special inodes from upstream lwext4. A Void runsv
+ * supervisor creates named FIFOs on the external root for control/status;
+ * the common VFS already implements FIFO identity and FD pipe semantics. */
+static int ext_mknod_path(const struct nas_fs_node *parent,const char *name,
+                          uint64_t mode,struct nas_fs_node *out) {
+    if(!parent || !parent->is_dir || !out)return -EINVAL;
+    const uint32_t kind=(uint32_t)(mode&0170000U);
+    if(kind!=0010000U && kind!=0140000U)return -EOPNOTSUPP;
+    char path[256];
+    int rc=ext_child_path(parent,name,path);
+    if(rc)return rc;
+    struct nas_lwext4_mount *ctx=parent->mount->private_data;
+    if(!ctx || !ctx->mounted)return -ENODEV;
+    if(parent->mount->read_only || ctx->device.ext.fs->read_only)
+        return -EROFS;
+    /* Upstream ext4_mknod uses O_CREAT, not O_EXCL. Respect VFS
+     * atomic inode publication and reject a preexisting disk leaf. */
+    struct nas_fs_node existing={0};
+    rc=ext_lookup_child(parent,name,&existing);
+    if(!rc)return -EEXIST;
+    if(rc!=-ENOENT)return rc;
+    ext_namespace_changed(ctx);
+    rc=ext4_mknod(path,kind==0010000U?EXT4_DE_FIFO:EXT4_DE_SOCK,0);
+    if(rc)return -rc;
+    rc=ext_lookup_child(parent,name,out);
+    if(!rc) {
+        struct nas_fs_node inode={.mount=parent->mount,.ino=out->ino};
+        rc=ext_chmod_inode(&inode,mode);
+        if(!rc)rc=ext_record_write_time(ctx,(uint32_t)out->ino,true);
+    }
+    if(rc) {
+        /* No VFS dentry has been published: undo the on-disk creation. */
+        if(ext4_fremove(path))return -EIO;
+        return rc;
+    }
+    ext_note_directory_change(parent);
+    return 0;
+}
+
 /* The upstream liblwext4 namespace API is NOT a POSIX replacement
  * transaction: it refuses an occupied target, and removes last-linked
  * inodes immediately. Retain a private typed dentry for every live inode
@@ -1278,6 +1317,7 @@ static const struct nas_vfs_type ext_type={
     .read_dir=ext_read_directory,
     .chmod=ext_chmod_inode,.chown=ext_chown_inode,.utimens=ext_utimens_inode,
     .create=ext_create_path,.mkdir=ext_mkdir_path,
+    .mknod=ext_mknod_path,
     .unlink=ext_unlink_path,.rename=ext_rename_path,
     .link=ext_link_path,.symlink=ext_symlink_path,
     .unlink_open_file_safe=true,
