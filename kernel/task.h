@@ -244,6 +244,12 @@ struct nas_task {
      * remain pending until that frame returns. */
     bool signal_frame_active;
     uint64_t signal_frame_sp, signal_saved_mask;
+    /* Only populated while building a native synchronous fault handler's
+     * siginfo_t. This transient record is never a pending async signal. */
+    bool signal_sync_info_valid;
+    uint32_t signal_sync_signo;
+    int32_t signal_sync_code;
+    uint64_t signal_sync_address;
     /* Linux sigaltstack belongs to the calling THREAD, not shared sighand.
      * Fork inherits it, CLONE_VM threads begin disabled, exec clears it.
      * Unlike a copied signal disposition, this range is an MM address. */

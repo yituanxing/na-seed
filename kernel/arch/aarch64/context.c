@@ -101,6 +101,13 @@ void nas_arm_full_trap_c(struct nas_arm_trap_frame *frame) {
                     nas_print(" esr=");nas_hex(esr);
                     nas_print(" pc=");nas_hex(pc);
                     nas_print(" sp=");nas_hex(frame->sp_el0);
+                    nas_print(" handler=");
+                    nas_hex(tracee->sighand->actions[NAS_SIGILL][0]);
+                    nas_print(" blocked=");
+                    nas_dec(!!(tracee->blocked_signals &
+                              (1ULL<<(NAS_SIGILL-1U))));
+                    nas_print(" frame_active=");
+                    nas_dec(tracee->signal_frame_active);
                     nas_print(" insn=");
                     if(bytes) {
                         uint32_t opcode=0;
