@@ -235,8 +235,13 @@ int nas_drm_gem_tgos_image_layout(unsigned slot,uint32_t handle,
                                   uint32_t width,uint32_t height,
                                   uint32_t pitch) {
     struct gem_object *o=find_handle(slot,handle);
+    /* Real VirGL BOs can have a padded source row stride. Rust's
+     * RESOURCE_CREATE owner already checked image format, one-plane
+     * geometry, alignment and the bounded page-rounded backing; do not
+     * overwrite that physical stride with width*4 here. Ordinary dumb GEM
+     * buffers remain unchanged. */
     if(!o || o->tgos_image || !width || !height || !pitch ||
-       width>UINT32_MAX/4U || pitch!=width*4U ||
+       width>UINT32_MAX/4U || pitch<width*4U || (pitch&3U) ||
        (uint64_t)pitch*height>o->size)return -EINVAL;
     o->pitch=pitch;
     o->image_width=width;
