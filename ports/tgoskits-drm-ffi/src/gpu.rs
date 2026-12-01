@@ -522,20 +522,38 @@ pub extern "C" fn nas_tgos_original_gpu_render_resource_create(
                 RENDER_BO_SIZE[idx].store(0, Ordering::Release);
                 return Err(rc);
             }
-            /* Only truly allocated, uncompressed BGRA 2D textures may be
-             * exposed to KMS, never a generic VBO, blob or dummy scanout.
-             * Physical backing is rounded; logical rows remain packed. */
-            let image_bytes = req.width.checked_mul(req.height)
-                .and_then(|v| v.checked_mul(4));
+            /* KMS only accepts real, single-plane BGRA textures. Mesa may
+             * allocate a 256-byte-aligned row stride, not width * 4: the
+             * original ARM64 Void image uses 1,998,848 allocated bytes for
+             * 800x600 rather than the packed 1,921,024 bytes on x86_64.
+             * Preserve the UAPI stride when supplied and bound every row
+             * and allocation to real page-rounded image storage. Extra
+             * size never turns a VBO, mipmapped image or other format into
+             * a display framebuffer. */
+            let image_pitch = req.width.checked_mul(4).and_then(|minimum| {
+                let pitch = if req.stride != 0 { req.stride } else { minimum };
+                let maximum = minimum.checked_add(255).map(|v| v & !255)?;
+                let needed = pitch.checked_mul(req.height)?
+                    .checked_add(4095)? & !4095;
+                let maximum_bytes = maximum.checked_mul(req.height)?
+                    .checked_add(4095)? & !4095;
+                if pitch >= minimum && pitch <= maximum && pitch % 4 == 0 &&
+                    req.size >= needed && req.size <= maximum_bytes &&
+                    req.size % 4096 == 0 {
+                    Some(pitch)
+                } else {
+                    None
+                }
+            });
             let render_image = req.target == 2 &&
                 (req.format == 1 || req.format == 2) &&
                 req.depth == 1 && req.array_size == 1 &&
                 req.last_level == 0 && req.nr_samples == 0 &&
-                image_bytes.is_some_and(|n| n > 0 &&
-                    n.checked_add(4095).map(|v| v & !4095) == Some(req.size));
+                image_pitch.is_some();
             if render_image {
                 let rc = unsafe { nas_drm_gem_tgos_image_layout(
-                    slot, handle, req.width, req.height, req.width * 4
+                    slot, handle, req.width, req.height,
+                    image_pitch.expect("validated image pitch")
                 ) };
                 if rc != 0 {
                     let _ = unsafe { nas_drm_gem_destroy(slot, handle) };
