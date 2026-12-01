@@ -1,13 +1,24 @@
 #!/usr/bin/env bash
-# Boot the publisher-built Void Linux musl Xfce Live rootfs with the NaSeed kernel.
+# Boot the publisher-built Void Linux musl OR glibc Xfce Live rootfs with NaSeed.
 # No xbps install, distro rebuild, patched desktop binary, or fake GUI results.
 set -Eeuo pipefail
 arch="${1:-x86_64}"
 test "$arch" = x86_64 || { echo "Void Live Xfce lane is x86_64 only"; exit 2; }
-work="$PWD/build/void-xfce/$arch"
+# Keep the existing musl gate byte-for-byte equivalent by default. The
+# independent glibc lane uses its own disposable disk and verified ISO.
+libc="${VOID_X86_LIBC:-musl}"
+case "$libc" in
+    musl) work="$PWD/build/void-xfce/$arch"
+          iso="void-live-x86_64-musl-20250202-xfce.iso"
+          expected=eaf73fabc4256af9f048dd440ae3b707776aebf601d282d2d66a26c50f2bc802 ;;
+    glibc) work="$PWD/build/void-xfce/$arch-glibc"
+           iso="void-live-x86_64-20250202-xfce.iso"
+           expected=40ff378e6cbc74680b30eb0af0003af0abc750b2589f18d4733f9f30bcc79d5b ;;
+    *) echo "FAIL: unsupported Void libc profile: $libc" >&2; exit 2 ;;
+esac
 mkdir -p "$work"
 date=20250202
-iso="void-live-x86_64-musl-${date}-xfce.iso"
+echo "VOID_VENDOR_LIBC_VARIANT=$libc"
 url="https://repo-default.voidlinux.org/live/$date"
 if ! test -s "$work/$iso"; then
     curl --fail --location --retry 3 --output "$work/$iso" "$url/$iso"
@@ -15,9 +26,8 @@ fi
 curl --fail --location --retry 3 --output "$work/sha256sum.txt" "$url/sha256sum.txt"
 # The publisher uses BSD-style SHA256 lines:
 # SHA256 (void-live-x86_64-musl-20250202-xfce.iso) = <digest>
-# Pin the independently reviewed release digest, not merely a co-downloaded
-# manifest, and verify both the upstream manifest and the ISO bytes.
-expected=eaf73fabc4256af9f048dd440ae3b707776aebf601d282d2d66a26c50f2bc802
+# Pin each release's independently confirmed digest, not merely a
+# co-downloaded manifest, and verify manifest and ISO bytes independently.
 manifest=$(awk -v name="$iso" '$1 == "SHA256" && $2 == "(" name ")" && $3 == "=" {print $4}' "$work/sha256sum.txt")
 test "$manifest" = "$expected" || { echo "FAIL: official Void manifest digest differs"; exit 1; }
 actual=$(sha256sum "$work/$iso" | awk '{print $1}')
