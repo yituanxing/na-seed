@@ -147,7 +147,7 @@ if test "${VOID_ARM64_VENDOR_MESA_AB:-0}" = 1; then
     sudo chroot "$root" /usr/bin/qemu-aarch64-static /usr/bin/xbps-install \
          -S -y -R https://repo-default.voidlinux.org/current/aarch64 -u xbps
     sudo chroot "$root" /usr/bin/qemu-aarch64-static /usr/bin/xbps-install \
-         -S -y -R https://repo-default.voidlinux.org/current/aarch64 mesa-dri
+         -S -y -R https://repo-default.voidlinux.org/current/aarch64 mesa-dri mesa-demos
     if ! sudo test -e "$root/usr/lib64/dri/swrast_dri.so"; then
         echo "VOID_ARM64_VENDOR_MESA_AB_FAIL: signed vendor mesa-dri still lacks swrast_dri.so"
         exit 1
@@ -179,6 +179,13 @@ if test "${VOID_ARM64_VENDOR_MESA_AB:-0}" = 1; then
     fi
     echo VOID_ARM64_EGL_VENDOR_JSON_PRESENT
     sudo cat "$vendor_json"
+    if ! sudo test -x "$root/usr/bin/eglinfo"; then
+        echo "VOID_ARM64_EGL_PROBE_MISSING: official mesa-demos must include eglinfo"
+        exit 1
+    fi
+    # Guest-only forensic mark. The observer uses the original vendor EGL
+    # tool; success criteria remain the real Xfce desktop and GPU pixels.
+    sudo touch "$root/etc/naseed-arm64-mesa-egl-probe"
     # For this vendor-only A/B, bypass GLVND's implicit filesystem vendor
     # enumeration using GLVND's own documented explicit filename override.
     # This exercises the untouched official Mesa EGL vendor binary directly,

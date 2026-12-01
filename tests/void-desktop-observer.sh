@@ -67,6 +67,29 @@ while [ "$n" -lt 160 ]; do
         # Process existence is NOT proof that X11 clients created any actual
         # mapped windows. Inspect the original Xorg root and the real Xfce
         # session's diagnostic output before handing the visual gate to CI.
+        # Run the original distribution's signed Mesa eglinfo against
+        # NaSeed's real render node, with the SAME vendor selection as Xorg.
+        # Never paint a test pattern, replace LightDM, or adjust pixel gates.
+        if [ -f /etc/naseed-arm64-mesa-egl-probe ]; then
+            echo VOID_ARM64_EGL_INDEPENDENT_PROBE_BEGIN
+            for xp in $(pidof Xorg 2>/dev/null); do
+                echo "VOID_ARM64_EGL_XORG_PID=$xp"
+                if [ -r "/proc/$xp/environ" ]; then
+                    tr '\\000' '\\n' <"/proc/$xp/environ" |
+                        grep -E '^(__EGL_|EGL_|LIBGL_|GBM_|MESA_|LD_)' | head -32 || :
+                fi
+                if [ -r "/proc/$xp/maps" ]; then
+                    echo VOID_ARM64_EGL_XORG_MAPPED_LIBRARIES
+                    grep -E '/(libEGL|libgbm|libgallium|libGLdispatch|libglapi|libdrm|libdril|libepoxy)' "/proc/$xp/maps" |
+                        head -45 || :
+                fi
+            done
+            EGL_LOG_LEVEL=debug LIBGL_DEBUG=verbose \
+            __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json \
+                timeout 35 /usr/bin/eglinfo -p gbm 2>&1 |
+                head -115 || :
+            echo VOID_ARM64_EGL_INDEPENDENT_PROBE_END
+        fi
         echo VOID_REAL_X11_WINDOWS_BEGIN
         if command -v xwininfo >/dev/null 2>&1; then
             su -s /bin/sh anon -c 'DISPLAY=:0 XAUTHORITY=/home/anon/.Xauthority timeout 5 xwininfo -root -tree' 2>&1 || :
