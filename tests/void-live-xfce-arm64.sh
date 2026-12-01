@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Boot the publisher-built ARM64 Void musl Xfce rootfs with native NaSeed.
 # This is independent of the proven x86 lane; same publisher, same fail-closed GUI gates.
-# No xbps install, distro rebuild, patched desktop binary, or fake GUI results.
+# Baseline boot uses only the publisher rootfs and no xbps provisioning.
+# An explicit VOID_ARM64_VENDOR_MESA_AB=1 runs a SEPARATE diagnostic variant
+# adding a real, authenticated Void package to a disposable copy. It must
+# never be reported as passing the unchanged original Live image.
 set -Eeuo pipefail
 arch="${1:-aarch64}"
 test "$arch" = aarch64 || { echo "ARM64 Void lane requires aarch64"; exit 2; }
@@ -120,6 +123,34 @@ fi
 # Root's independent CI lab password remains unchanged below.
 printf 'anon:voidlinux\n' | sudo chroot "$root" /usr/bin/qemu-aarch64-static /usr/bin/chpasswd
 echo VOID_OFFICIAL_LIVE_ACCOUNT_AND_POLKIT_CONFIG_PASS
+
+# Manufacturer-package diagnostic A/B. The original 2025 Void Xfce Live
+# ISO was checksum-verified above. Void's own mkiso.sh includes mesa-dri
+# for xfce-wayland, but NOT ordinary xfce. ARM64 Xorg reports missing
+# /usr/lib64/dri/swrast_dri.so, eglGetDisplay() failed, and glamor failed.
+# This explicit optional variant installs ONLY an official distribution
+# package through Void's normal authenticated XBPS, after ISO verification.
+# It does not replace vendor Xorg/Xfce/LightDM or any NaSeed driver. Never
+# claim that the augmented rootfs is byte-for-byte the publisher's image.
+if test "${VOID_ARM64_VENDOR_MESA_AB:-0}" = 1; then
+    echo VOID_ARM64_VENDOR_MESA_AB_BEGIN official-xbps-mesa-dri
+    test -x "$root/usr/bin/xbps-install" || {
+        echo "VOID_ARM64_VENDOR_MESA_AB_FAIL: missing original xbps-install";exit 1;
+    }
+    sudo rm -f "$root/etc/resolv.conf"
+    sudo install -m 0644 /etc/resolv.conf "$root/etc/resolv.conf"
+    # Original package manager performs XBPS repository signature checks.
+    # Do not set unsigned repository/verification bypass switches.
+    sudo chroot "$root" /usr/bin/qemu-aarch64-static /usr/bin/xbps-install \
+         -S -y -R https://repo-default.voidlinux.org/current/aarch64 mesa-dri
+    if ! sudo test -e "$root/usr/lib64/dri/swrast_dri.so"; then
+        echo "VOID_ARM64_VENDOR_MESA_AB_FAIL: signed vendor mesa-dri still lacks swrast_dri.so"
+        exit 1
+    fi
+    echo VOID_ARM64_VENDOR_MESA_AB_PASS signed-distribution-mesa-dri-swrast
+else
+    echo VOID_ARM64_PUBLISHER_ORIGINAL_PACKAGE_SET_PASS no-xbps-provisioning
+fi
 # This is the same supported LightDM configuration as a real installed Void
 # desktop with one tty. It checks genuine Xorg/xfwm4, not just the greeter.
 sudo mkdir -p "$root/etc/lightdm/lightdm.conf.d"

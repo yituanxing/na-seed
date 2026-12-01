@@ -1,4 +1,4 @@
-name: Original Void musl Xfce Live on NaSeed (aarch64)
+name: Void ARM64 official Mesa A/B on original Xfce Live
 on:
   pull_request:
     branches:
@@ -59,6 +59,7 @@ jobs:
         id: real-void-arm64
         env:
           VOID_DIAGNOSTIC_ISOLATE_SERVICE_STORM: '0'
+          VOID_ARM64_VENDOR_MESA_AB: '1'
           VIRGL_LOG_FILE: ${{ github.workspace }}/build/void-xfce/aarch64/virgl-host.log
         shell: bash
         run: |
