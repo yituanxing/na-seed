@@ -192,6 +192,63 @@ func run()error {
    id,depth,w,h,state)
   for _,name:=range propertyNames[8:]{dumpProp(id,name)}
  }
+ // Xfdesktop creates a desktop window only after libxfce4windowing
+ // advertises real monitors. XRandR 1.5 GetMonitors is read-only and
+ // distinguishes slow Xfce startup from missing Xorg display enumeration.
+ monitorProbe:=func()error {
+  name:="RANDR"
+  q:=make([]byte,8+padded(len(name)));q[0]=98
+  binary.LittleEndian.PutUint16(q[2:],uint16(len(q)/4))
+  binary.LittleEndian.PutUint16(q[4:],uint16(len(name)))
+  copy(q[8:],name)
+  if err:=send(conn,q);err!=nil{return err}
+  h:=make([]byte,32)
+  if _,err:=io.ReadFull(conn,h);err!=nil{return err}
+  if h[0]!=1{return fmt.Errorf("QueryExtension failed status=%d",h[0])}
+  if h[8]==0 {fmt.Println("VOID_XRANDR_EXTENSION_ABSENT");return nil}
+  opcode:=h[9]
+  v:=make([]byte,12);v[0]=opcode;v[1]=0
+  binary.LittleEndian.PutUint16(v[2:],3)
+  binary.LittleEndian.PutUint32(v[4:],1)
+  binary.LittleEndian.PutUint32(v[8:],5)
+  if err:=send(conn,v);err!=nil{return err}
+  if _,err:=io.ReadFull(conn,h);err!=nil{return err}
+  if h[0]!=1{return fmt.Errorf("RRQueryVersion failed status=%d code=%d",h[0],h[1])}
+  major:=binary.LittleEndian.Uint32(h[8:12])
+  minor:=binary.LittleEndian.Uint32(h[12:16])
+  fmt.Printf("VOID_XRANDR_PROTOCOL version=%d.%d opcode=%d\n",major,minor,opcode)
+  if major<1 || major==1 && minor<5 {
+   fmt.Println("VOID_XRANDR_MONITORS_UNSUPPORTED");return nil
+  }
+  q=make([]byte,12);q[0]=opcode;q[1]=42
+  binary.LittleEndian.PutUint16(q[2:],3)
+  binary.LittleEndian.PutUint32(q[4:],root)
+  q[8]=1 // active monitors only
+  if err:=send(conn,q);err!=nil{return err}
+  if _,err:=io.ReadFull(conn,h);err!=nil{return err}
+  if h[0]!=1{return fmt.Errorf("RRGetMonitors failed status=%d code=%d",h[0],h[1])}
+  extra:=int(binary.LittleEndian.Uint32(h[4:8]))*4
+  if extra>16384{return fmt.Errorf("RRGetMonitors invalid size %d",extra)}
+  b:=make([]byte,extra)
+  if _,err:=io.ReadFull(conn,b);err!=nil{return err}
+  count:=int(binary.LittleEndian.Uint32(h[12:16]))
+  outputs:=int(binary.LittleEndian.Uint32(h[16:20]))
+  fmt.Printf("VOID_XRANDR_MONITOR_COUNT active=%d outputs=%d\n",count,outputs)
+  off:=0
+  for i:=0;i<count&&i<16;i++{
+   if off+24>len(b){return fmt.Errorf("RRGetMonitors short monitor record %d",i)}
+   mon:=b[off:off+24]
+   n:=int(binary.LittleEndian.Uint16(mon[6:8]))
+   fmt.Printf("VOID_XRANDR_MONITOR index=%d atom=0x%x primary=%d auto=%d outputs=%d x=%d y=%d width=%d height=%d\n",
+    i,binary.LittleEndian.Uint32(mon[0:4]),mon[4],mon[5],n,
+    int16(binary.LittleEndian.Uint16(mon[8:10])),
+    int16(binary.LittleEndian.Uint16(mon[10:12])),
+    binary.LittleEndian.Uint16(mon[12:14]),binary.LittleEndian.Uint16(mon[14:16]))
+   off+=24+4*n
+  }
+  return nil
+ }
+ if err:=monitorProbe();err!=nil{fmt.Printf("VOID_XRANDR_MONITOR_AUDIT_ERROR %v\n",err)}
  rootState,rootMask,err:=attributes(root)
  if err!=nil{return fmt.Errorf("root attributes: %w",err)}
  fmt.Printf("VOID_X11_ROOT_EVENT_MASK map_state=%d all_events=0x%x substructure_redirect=%d\n",
