@@ -411,11 +411,16 @@ GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
 sudo mkdir -p "$root/usr/local/bin"
 sudo install -m 0755 "$work/naseed-x11-window-probe" \
   "$root/usr/local/bin/naseed-x11-window-probe"
-# Native static ptrace sampler of genuine process state; no X11 requests or
-# fake display content. Attach/GETREGS/DETACH only. Diagnostic test image.
-# x86_64-only PTRACE_GETREGS forensic sampler is intentionally NOT installed
-# in an AArch64 guest. The original observer independently handles absence.
-echo VOID_ARM64_PTRACE_DIAG_NOT_INSTALLED
+# Architecture-correct static ptrace sampler of genuine AArch64 Xfce
+# threads. Unlike an existence-only check, capture where xfwm4 is blocked
+# BEFORE and AFTER launching Thunar. Never patch the original desktop binaries
+# or fake X11 windows. The existing observer already uses this optional tool.
+GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
+  go build -trimpath -ldflags='-s -w' -o "$work/naseed-stall-snapshot" \
+  tests/void-stall-snapshot-arm64.go
+sudo install -m 0755 "$work/naseed-stall-snapshot" \
+  "$root/usr/local/bin/naseed-stall-snapshot"
+echo VOID_ARM64_PTRACE_DIAG_INSTALLED
 sudo install -m 0755 tests/void-desktop-observer.sh "$root/root/naseed-void-desktop-observer.sh"
 sudo sed -i '3i /bin/sh /root/naseed-void-desktop-observer.sh \&' "$root/etc/runit/2"
 # Stage a deterministic lab password for the ORIGINAL Void login/PAM chain.
