@@ -206,6 +206,31 @@ while [ "$n" -lt 160 ]; do
         # This is not an acceptance bypass; the host still requires the
         # original KMS scanout to contain genuine nonblack desktop pixels.
         sleep 8
+        # Diagnose why original ARM64 xfwm4 remains alive but has not
+        # claimed X11 SubstructureRedirect / EWMH WM ownership. Read only:
+        # never modify xfconf, wallpaper files, or upstream session state.
+        echo VOID_XFCE_WM_BACKGROUND_DIAG_BEGIN
+        for location in /usr/share/backgrounds /usr/share/xfce4/backdrops; do
+            if [ -d "$location" ]; then
+                echo "VOID_XFCE_WALLPAPER_DIR=$location"
+                find "$location" -maxdepth 2 -type f 2>/dev/null | head -30 || :
+            fi
+        done
+        for config in /etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml \
+                      /home/anon/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml; do
+            if [ -r "$config" ]; then
+                echo "VOID_XFCE_WALLPAPER_CONFIG=$config"
+                grep -E 'image|backdrop|workspace|last-image' "$config" | head -45 || :
+            fi
+        done
+        if command -v xfconf-query >/dev/null 2>&1; then
+            echo VOID_XFCE_LIVE_BACKDROP_QUERY_BEGIN
+            su -s /bin/sh anon -c \
+                'DISPLAY=:0 XAUTHORITY=/home/anon/.Xauthority timeout 12 xfconf-query -c xfce4-desktop -lv' \
+                2>&1 | head -75 || :
+            echo VOID_XFCE_LIVE_BACKDROP_QUERY_END
+        fi
+        echo VOID_XFCE_WM_BACKGROUND_DIAG_END
         echo VOID_PROCESS_SNAPSHOT_AFTER_BEGIN
         if [ -x /usr/local/bin/naseed-stall-snapshot ]; then
             for name in xfwm4 xfdesktop xfce4-panel; do
