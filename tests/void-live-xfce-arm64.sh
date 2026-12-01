@@ -171,7 +171,11 @@ if test "${VOID_ARM64_VENDOR_MESA_AB:-0}" = 1; then
         echo VOID_ARM64_VENDOR_WAYLAND_ABI_REPAIR_FAIL: missing official trust keys >&2; exit 1;
     }
     sudo cp -a "$root/var/db/xbps/keys/." "$stage/var/db/xbps/keys/"
-    sudo chroot "$root" /usr/bin/qemu-aarch64-static /usr/bin/xbps-install \
+    # XBPS in an EMPTY root otherwise guesses aarch64/glibc from uname,
+    # even though our signed publisher image is aarch64-musl. Pin the
+    # architecture explicitly as required by the official Void chroot guide.
+    sudo chroot "$root" /usr/bin/qemu-aarch64-static \
+         -E XBPS_ARCH=aarch64-musl /usr/bin/xbps-install \
          -S -y -R https://repo-default.voidlinux.org/current/aarch64 \
          -r "$stage_rel" wayland
     test -e "$stage/usr/lib/libwayland-client.so.0" || {
