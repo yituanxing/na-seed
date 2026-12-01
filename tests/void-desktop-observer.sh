@@ -132,9 +132,35 @@ while [ "$n" -lt 160 ]; do
         echo VOID_PROCESS_SNAPSHOT_BEFORE_END
         echo VOID_X11_TREE_BEFORE_THUNAR_BEGIN
         if [ -x /usr/local/bin/naseed-x11-window-probe ]; then
-            su -s /bin/sh anon -c 'DISPLAY=:0 XAUTHORITY=/home/anon/.Xauthority timeout 12 /usr/local/bin/naseed-x11-window-probe' 2>&1 || echo VOID_X11_TREE_BEFORE_THUNAR_ERROR
+            su -s /bin/sh anon -c 'DISPLAY=:0 XAUTHORITY=/home/anon/.Xauthority timeout 28 /usr/local/bin/naseed-x11-window-probe' 2>&1 || echo VOID_X11_TREE_BEFORE_THUNAR_ERROR
         fi
         echo VOID_X11_TREE_BEFORE_THUNAR_END
+        # Functional rootfs smoke: non-root writes on the ORIGINAL Void ext3
+        # volume, reads data back, renames, and syncs. A launched Xfce alone
+        # does not prove its home directory is usable.
+        echo VOID_REAL_USER_FILESYSTEM_BEGIN
+        if su -s /bin/sh anon -c '
+            set -eu
+            umask 077
+            dir=/home/anon/.naseed-real-rootfs-io
+            mkdir -p "$dir"
+            cd "$dir"
+            printf "naseed-void-xfce-real-filesystem\\n" > first.txt
+            test "$(cat first.txt)" = "naseed-void-xfce-real-filesystem"
+            mv first.txt renamed.txt
+            test ! -e first.txt
+            test -s renamed.txt
+            test "$(cat renamed.txt)" = "naseed-void-xfce-real-filesystem"
+            sync
+            rm renamed.txt
+            rmdir "$dir"
+        ' 2>&1; then
+            echo VOID_REAL_USER_FILESYSTEM_PASS
+        else
+            echo VOID_REAL_USER_FILESYSTEM_FAIL
+            echo VOID_DESKTOP_OBSERVER_FAIL_REAL_XFCE_PROCESSES
+            exit 1
+        fi
         echo VOID_REAL_THUNAR_WINDOW_REQUEST_BEGIN
         if [ -x /usr/bin/Thunar ]; then
             # Do not put a GUI app in foreground under timeout: when the
@@ -186,7 +212,7 @@ while [ "$n" -lt 160 ]; do
         echo VOID_PROCESS_SNAPSHOT_AFTER_END
         echo VOID_X11_TREE_AFTER_THUNAR_BEGIN
         if [ -x /usr/local/bin/naseed-x11-window-probe ]; then
-            su -s /bin/sh anon -c 'DISPLAY=:0 XAUTHORITY=/home/anon/.Xauthority timeout 12 /usr/local/bin/naseed-x11-window-probe' 2>&1 || echo VOID_X11_TREE_AFTER_THUNAR_ERROR
+            su -s /bin/sh anon -c 'DISPLAY=:0 XAUTHORITY=/home/anon/.Xauthority timeout 28 /usr/local/bin/naseed-x11-window-probe' 2>&1 || echo VOID_X11_TREE_AFTER_THUNAR_ERROR
         fi
         echo VOID_X11_TREE_AFTER_THUNAR_END
         echo VOID_REAL_THUNAR_LAUNCH_LOG

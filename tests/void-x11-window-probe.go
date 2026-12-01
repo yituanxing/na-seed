@@ -139,6 +139,36 @@ func run()error {
  }
  fmt.Printf("VOID_X11_QUERY_TREE_PASS root=0x%x children=%d mapped=%d viewable=%d checked=%d\n",
   root,len(children),mapped,viewable,checked)
+ // QueryTree returns only DIRECT children. Xfwm4 reparents real application
+ // windows below frame windows; root-child counts are not a GUI-window test.
+ // Walk bounded descendants, keep the X11 client read-only, and report
+ // genuinely VIEWABLE windows with substantial geometry.
+ type pendingWindow struct {id uint32; depth int}
+ queue:=make([]pendingWindow,0,len(children))
+ for _,id:=range children {queue=append(queue,pendingWindow{id,1})}
+ seen:=map[uint32]bool{root:true}
+ descendantCount,largeViewable:=0,0
+ for len(queue)>0 && descendantCount<120 {
+  node:=queue[0];queue=queue[1:]
+  if seen[node.id]{continue};seen[node.id]=true
+  descendantCount++
+  state,_,e:=attributes(node.id)
+  if e!=nil {fmt.Printf("VOID_X11_DESCENDANT_ERROR id=0x%x err=%v\n",node.id,e);continue}
+  if state==2 {
+   w,h,geoErr:=geometry(node.id)
+   if geoErr==nil && w>=160 && h>=120 {
+    largeViewable++
+    fmt.Printf("VOID_X11_LARGE_VIEWABLE_WINDOW id=0x%x depth=%d size=%dx%d\n",node.id,node.depth,w,h)
+   }
+  }
+  if node.depth<5 {
+   kids,e:=query(node.id)
+   if e!=nil {fmt.Printf("VOID_X11_DESCENDANT_TREE_ERROR id=0x%x err=%v\n",node.id,e);continue}
+   for _,id:=range kids {if !seen[id] && len(queue)<256 {queue=append(queue,pendingWindow{id,node.depth+1})}}
+  }
+ }
+ fmt.Printf("VOID_X11_DEEP_WINDOW_TREE_PASS visited=%d large_viewable=%d queued=%d\n",
+  descendantCount,largeViewable,len(queue))
  return nil
 }
 func main(){if err:=run();err!=nil{fmt.Fprintln(os.Stderr,"VOID_X11_QUERY_TREE_ERROR:",err);os.Exit(1)}}
