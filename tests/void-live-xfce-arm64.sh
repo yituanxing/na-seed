@@ -207,6 +207,23 @@ if test "${VOID_ARM64_VENDOR_MESA_AB:-0}" = 1; then
         # compilation. This *only* verifies vendor EGL can initialize on a
         # conventional Linux host using the same signed ARM64 Void packages.
         echo "VOID_ARM64_HOST_MESA_EGL_FAST_DIAGNOSTIC_DONE rc=$preflight_rc"
+        # QEMU's authentic Linux guest-syscall trace identifies which
+        # library or vendor JSON GLVND actually tries to open. The original
+        # EGL failure occurs in under a second, so this is far cheaper than
+        # running the entire desktop to reproduce a userspace loader error.
+        sudo chroot "$root" /usr/bin/qemu-aarch64-static -strace \
+            /usr/bin/eglinfo -p surfaceless \
+            >"$work/host-egl-qemu-syscalls.log" 2>&1 || :
+        echo VOID_ARM64_EGL_QEMU_SYSCALL_TRACE_BEGIN
+        grep -E 'libEGL|egl_vendor|libgbm|libdrm|libgallium|libGLdispatch|libglapi|/etc/ld|ENOENT|EINVAL|dlopen|openat|faccessat' \
+             "$work/host-egl-qemu-syscalls.log" | tail -125 || :
+        echo VOID_ARM64_EGL_QEMU_SYSCALL_TRACE_END
+        echo VOID_ARM64_EGL_MESA_ELF_DEPS_BEGIN
+        readelf -d "$root/usr/lib/libEGL_mesa.so.0" 2>&1 |
+            grep -E 'NEEDED|RPATH|RUNPATH|SONAME' || :
+        readelf -d "$root/usr/lib/libEGL.so.1" 2>&1 |
+            grep -E 'NEEDED|RPATH|RUNPATH|SONAME' || :
+        echo VOID_ARM64_EGL_MESA_ELF_DEPS_END
         exit "$preflight_rc"
     fi
     # For this vendor-only A/B, bypass GLVND's implicit filesystem vendor
