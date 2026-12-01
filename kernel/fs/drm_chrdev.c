@@ -351,9 +351,19 @@ static uint64_t drm_cap(uint64_t user_arg,bool is_render) {
     case 0x06U: /* DRM_CAP_TIMESTAMP_MONOTONIC */
         cap.value=1U;
         break;
+    case 0x04U: /* DRM_CAP_DUMB_PREFER_SHADOW */
+        /* Our dumb GEM is CPU RAM; every displayed KMS frame is copied
+         * through original TGOSKits VirtIO-GPU's 2D staging/flush path,
+         * NOT directly scanned out from the user's mapped dumb BO.
+         * Linux's truthful hint tells Xorg modesetting to use its native
+         * ShadowFB/damage-to-KMS path when glamor/EGL is unavailable.
+         * Original VirGL-backed images still use the GPU BO/PRIME path.
+         * The previous zero suppressed Xorg ShadowFB on AArch64 Void,
+         * leaving a black desktop despite live Xfce/Thunar processes. */
+        cap.value=is_render?0U:1U;
+        break;
     case 0x02U: /* DRM_CAP_VBLANK_HIGH_CRTC */
     case 0x03U: /* DRM_CAP_DUMB_PREFERRED_DEPTH */
-    case 0x04U: /* DRM_CAP_DUMB_PREFER_SHADOW */
     case 0x07U: /* DRM_CAP_ASYNC_PAGE_FLIP */
     case 0x10U: /* DRM_CAP_ADDFB2_MODIFIERS */
     case 0x11U: /* DRM_CAP_PAGE_FLIP_TARGET */
