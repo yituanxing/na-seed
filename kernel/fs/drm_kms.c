@@ -558,7 +558,24 @@ static uint64_t add_fb(unsigned slot,uint64_t arg,bool modern) {
         nas_print("[KMS ADDFB GEM] source_pitch=");nas_dec(true_pitch);
         nas_print(" backing_bytes=");nas_dec(bytes);nas_print("\n");
     }
-    if(true_pitch!=pitch || bytes<(uint64_t)KMS_PITCH*KMS_HEIGHT) {
+    /* CPU dumb KMS buffers must keep the exact advertised packed pitch.
+     * An authenticated TGOSKits VirGL resource is different: the Xorg
+     * single-plane XRGB8888 KMS UAPI pitch describes its visible 800x600
+     * pixels, while Mesa's host-backed GEM allocation may have padded
+     * physical rows. The original GPU owner performs SET_SCANOUT by real
+     * resource ID, never by pretending the padded BO is CPU-packed RAM. */
+    bool layout_ok=true_pitch==pitch &&
+                   bytes>=(uint64_t)KMS_PITCH*KMS_HEIGHT;
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+    uint32_t image_width=0,image_height=0;
+    bool gpu_image=nas_drm_gem_tgos_image_info(slot,handle,
+                                              &image_width,&image_height)==0;
+    if(gpu_image) {
+        layout_ok=true_pitch>=pitch && !(true_pitch&3U) &&
+                  bytes>=(uint64_t)true_pitch*KMS_HEIGHT;
+    }
+#endif
+    if(!layout_ok) {
         if(trace)nas_print("[KMS ADDFB REJECT] GEM layout incompatible\n");
         backing->put(backing->context);
         return (uint64_t)-EINVAL;
@@ -567,9 +584,7 @@ static uint64_t add_fb(unsigned slot,uint64_t arg,bool modern) {
     uint32_t gpu_source_slot=(uint32_t)slot,gpu_source_handle=0;
     bool gpu_source_held=false;
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
-    uint32_t image_width=0,image_height=0;
-    if(nas_drm_gem_tgos_image_info(slot,handle,
-                                    &image_width,&image_height)==0) {
+    if(gpu_image) {
         /* DRM_MODE_ADDFB is a legitimate Linux X11 modesetting path for
          * single-plane 32bpp/24depth XRGB8888, not only ADDFB2.  The legacy
          * branch above already validates exact mode, pitch and bit depth.
