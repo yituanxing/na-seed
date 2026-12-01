@@ -100,12 +100,14 @@ firmware = next(Path(p) for p in
 # the published Void distro rootfs, not the guest's desktop applications.
 print("VOID_QEMU_ACCEL_POLICY=tcg (native AArch64 guest on hosted x86)", flush=True)
 # Isolate widespread *real guest* SIGILL on original sshd/ssh-keygen/NetworkManager
-# from older Cortex-A72 optional ISA capabilities. Disable SVE because
-# NaSeed does not yet expose a Linux-compatible SVE/FPSIMD thread ABI;
-# QEMU max would otherwise trap EC=0x19 and kernel-panic at original dbus.
+# with a real CPU lacking SVE and SME. QEMU 8.2's "max,sve=off"
+# triggers an internal sve_access_check assertion on the very first
+# legitimate OpenSSL SIGILL catch, so that configuration is not a valid
+# diagnostic or a production VM profile. Cortex-A72 supports the required
+# original ARM64 userland and exercises the real Linux SIGILL handler.
 # Do not mutate vendor
 # executables or suppress any stock service/desktop acceptance.
-arm_cpu = os.environ.get("VOID_ARM64_QEMU_CPU", "max,sve=off")
+arm_cpu = os.environ.get("VOID_ARM64_QEMU_CPU", "cortex-a72")
 if arm_cpu not in ("max,sve=off", "cortex-a72"):
     raise SystemExit("unsupported diagnostic QEMU CPU model")
 print(f"VOID_ARM64_QEMU_CPU={arm_cpu}", flush=True)
