@@ -49,7 +49,7 @@ func run()error {
  conn,err:=net.DialTimeout("unix","/tmp/.X11-unix/X"+num,5*time.Second)
  if err!=nil{return fmt.Errorf("X11 connect: %w",err)}
  defer conn.Close()
- _=conn.SetDeadline(time.Now().Add(12*time.Second))
+ _=conn.SetDeadline(time.Now().Add(23*time.Second))
  name:="MIT-MAGIC-COOKIE-1"
  setup:=make([]byte,12+padded(len(name))+padded(len(cookie)))
  setup[0]='l'
