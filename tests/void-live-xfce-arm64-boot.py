@@ -98,7 +98,16 @@ firmware = next(Path(p) for p in
 # The existing three-ISA Alpine tests have proved this QEMU virt device
 # model and original TGOSKits VirtIO-MMIO GPU path. This lane changes only
 # the published Void distro rootfs, not the guest's desktop applications.
-print("VOID_QEMU_ACCEL_POLICY=tcg (native AArch64 guest on hosted x86)", flush=True)
+# TCG is currently unavoidable on the standard x86 GitHub host. QEMU
+# defaults to a small JIT translation-block cache; the real Void/Xorg/Mesa
+# workload loads thousands of distinct AArch64 user-space code pages.
+# Use a bounded host-side cache, preserving guest CPU/memory/ABI precisely.
+# This is a PERFORMANCE experiment, never an alternative desktop PASS gate.
+tb_mib = int(os.environ.get("VOID_ARM64_TCG_TB_MIB", "256"))
+if tb_mib not in (32, 128, 256, 512):
+    raise SystemExit("VOID_ARM64_TCG_TB_MIB must be one of 32/128/256/512")
+print(f"VOID_QEMU_ACCEL_POLICY=tcg (x86 host, AArch64 guest); "
+      f"translation_block_cache_mib={tb_mib}", flush=True)
 # Isolate widespread *real guest* SIGILL on original sshd/ssh-keygen/NetworkManager
 # with a real CPU lacking SVE and SME. QEMU 8.2's "max,sve=off"
 # triggers an internal sve_access_check assertion on the very first
@@ -112,6 +121,7 @@ if arm_cpu not in ("max,sve=off", "cortex-a72"):
     raise SystemExit("unsupported diagnostic QEMU CPU model")
 print(f"VOID_ARM64_QEMU_CPU={arm_cpu}", flush=True)
 args = [
+    "-accel", f"tcg,tb-size={tb_mib}",
     "-m", "3072M", "-smp", "1", "-M", "virt", "-cpu", arm_cpu,
     "-global", "virtio-mmio.force-legacy=false",
     "-display", "sdl,gl=on",
