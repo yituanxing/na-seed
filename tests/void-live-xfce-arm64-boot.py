@@ -328,6 +328,12 @@ with (work / "void-serial.log").open("w") as log:
         # 120 seconds for stock xfdesktop/xfce4-panel to finish mapping.
         # A completely blank guest retains the original 120-second cutoff.
         first_real_viewport_attempt = None
+        # Diagnostic A/B only: extend observation AFTER the unchanged strict
+        # window fails. Any late recovery remains a test FAILURE, but gets
+        # its own log marker instead of being misclassified as a permanent
+        # black screen. Never allow this switch to weaken full-desktop PASS.
+        diagnostic_late_observe = os.environ.get("VOID_ARM64_DIAG_LATE_VISUAL", "0") == "1"
+        strict_window_expired = False
         for attempt in range(155):
             if guest_capture_supported and attempt == 0:
                 try:
@@ -400,12 +406,24 @@ with (work / "void-serial.log").open("w") as log:
                               f"post-first-frame-budget=120s", flush=True)
                     if (host_colors >= 80 and host_changed >= 300 and
                             full_desktop_visible(viewport_frame, viewport_w, viewport_h)):
+                        if strict_window_expired:
+                            print(f"VOID_ARM64_LATE_VISUAL_RECOVERY attempt={attempt} colors={host_colors} changed={host_changed} backdrop={guest_backdrop:.3f}",
+                                  flush=True)
+                            raise RuntimeError(
+                                "full genuine Xfce screen recovered AFTER the original "
+                                "strict visual deadline; diagnostic only, not PASS")
                         print(f"VOID_ORIGINAL_XFCE_VIRGL_PIXELS_PASS method=sdl-x11-screen colors={host_colors} changed={host_changed}",
                               flush=True)
                         break
             if (attempt >= 59 and
                     (first_real_viewport_attempt is None or
                      attempt - first_real_viewport_attempt >= 60)):
+                if diagnostic_late_observe and attempt < 119:
+                    if not strict_window_expired:
+                        strict_window_expired = True
+                        print(f"VOID_ARM64_STRICT_VISUAL_WINDOW_FAILED attempt={attempt} first_actual_frame={first_real_viewport_attempt} best_scanout={best_scanout}; observing 120 further bounded attempts without granting PASS",
+                              flush=True)
+                    continue
                 raise RuntimeError(
                     "genuine Xfce GPU visual acceptance failed after real-frame "
                     f"settling window; first_actual_frame={first_real_viewport_attempt}; "
