@@ -475,6 +475,29 @@ pub extern "C" fn nas_tgos_original_gpu_render_close(slot: u32) -> i32 {
     }
 }
 
+/* A real, uncompressed single-plane VirGL image may have padded allocation
+ * bytes even when the transfer's logical row stride is width*4. This shared
+ * validator is used at BOTH RESOURCE_CREATE and TRANSFER_{TO,FROM}_HOST_3D;
+ * otherwise accepting ARM64's page-backed KMS BO while rejecting its genuine
+ * host DMA with EOPNOTSUPP leaves the visible scanout black. No other format
+ * may become a scanout image merely because it has spare bytes. */
+fn checked_image_pitch(width: u32, height: u32, stride: u32, bytes: u32)
+    -> Option<u32> {
+    let minimum = width.checked_mul(4)?;
+    let pitch = if stride == 0 { minimum } else { stride };
+    let maximum = minimum.checked_add(255).map(|v| v & !255)?;
+    let needed = pitch.checked_mul(height)?.checked_add(4095)? & !4095;
+    let maximum_bytes = maximum.checked_mul(height)?
+        .checked_add(4095)? & !4095;
+    if width != 0 && height != 0 &&
+        pitch >= minimum && pitch <= maximum && pitch % 4 == 0 &&
+        bytes >= needed && bytes <= maximum_bytes && bytes % 4096 == 0 {
+        Some(pitch)
+    } else {
+        None
+    }
+}
+
 // Linux VirtGPU RESOURCE_CREATE: kernel-validated struct, not user pointers.
 // Device creation and context attachment are delegated to ORIGINAL upstream
 // VirtIoGpu APIs. This limited stage has HOST 3D objects but NO guest mmap,
@@ -530,21 +553,9 @@ pub extern "C" fn nas_tgos_original_gpu_render_resource_create(
              * and allocation to real page-rounded image storage. Extra
              * size never turns a VBO, mipmapped image or other format into
              * a display framebuffer. */
-            let image_pitch = req.width.checked_mul(4).and_then(|minimum| {
-                let pitch = if req.stride != 0 { req.stride } else { minimum };
-                let maximum = minimum.checked_add(255).map(|v| v & !255)?;
-                let needed = pitch.checked_mul(req.height)?
-                    .checked_add(4095)? & !4095;
-                let maximum_bytes = maximum.checked_mul(req.height)?
-                    .checked_add(4095)? & !4095;
-                if pitch >= minimum && pitch <= maximum && pitch % 4 == 0 &&
-                    req.size >= needed && req.size <= maximum_bytes &&
-                    req.size % 4096 == 0 {
-                    Some(pitch)
-                } else {
-                    None
-                }
-            });
+            let image_pitch = checked_image_pitch(
+                req.width, req.height, req.stride, req.size
+            );
             let render_image = req.target == 2 &&
                 (req.format == 1 || req.format == 2) &&
                 req.depth == 1 && req.array_size == 1 &&
@@ -760,11 +771,16 @@ pub extern "C" fn nas_tgos_original_gpu_render_transfer(
         if width == 0 || height == 0 || size == 0 { return Err(-95); }
         let row = width.checked_mul(4).ok_or(-22)?;
         let logical = row.checked_mul(height).ok_or(-22)?;
-        let rounded = logical.checked_add(4095).ok_or(-22)? & !4095;
+        /* Host-GPU image DMA uses the logical tightly packed transfer
+         * rectangle. Its pinned physical GEM allocation can be larger
+         * (Mesa's 256-byte maximum row alignment, rounded to pages).
+         * Apply the same strict backing validator as RESOURCE_CREATE;
+         * keep rejecting partial boxes, different levels, offset and
+         * nonpacked TRANSFER parameters until supported upstream. */
         if req.box_ != [0, 0, 0, width, height, 1] ||
             req.level != 0 || req.offset != 0 ||
             req.stride != row || req.layer_stride != logical ||
-            size != rounded {
+            checked_image_pitch(width, height, row, size).is_none() {
             return Err(-95);
         }
         if !gpu_async_ok() { return Err(-5); }
