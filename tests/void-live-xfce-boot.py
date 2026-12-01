@@ -385,6 +385,14 @@ with (work / "void-serial.log").open("w") as log:
         if guest.isalive():
             guest.terminate(force=True)
         guest.close()
+# Original XFCE and Thunar must not silently exhaust NaSeed's global
+# shared File descriptions while maintaining a visually plausible desktop.
+# ENFILE broke genuine panel plugin hosts even though wallpaper/pixels passed.
+# The guest serial is copied verbatim, never a synthesized test result.
+if "[FD CAP] operation=" in (work / "void-serial.log").read_text(errors="replace"):
+    errors.append("global OpenFile exhaustion: original Void workload hit ENFILE")
+else:
+    print("VOID_NO_GLOBAL_OPENFILE_EXHAUSTION_PASS", flush=True)
 if errors:
     raise SystemExit("VOID_ORIGINAL_XFCE_FINAL_FAIL: " + "; ".join(errors))
 print(f"VOID_QEMU_TOTAL_SECONDS={time.monotonic()-qemu_started:.1f}", flush=True)

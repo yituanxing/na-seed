@@ -19,9 +19,12 @@ struct nas_chrdev_node;
  *
  * Real Void/Xfce exhausted 256 Files across 41 live FD tables and
  * 378 task descriptors, with only one File lacking a user FD owner.
- * All File slot owners (FD table, epoll, SCM_RIGHTS, DRM/VirGL) therefore
- * carry a widened 16-bit identity. Never silently truncate a slot. */
-#define NAS_OPEN_FILE_LIMIT 512
+ * The later official Void Xfce + Thunar GUI exhausted 512/512 shared
+ * Files with 62 live descriptor tables, 708 task FDs and ZERO unlinked
+ * descriptions: capacity pressure, not evidence of lost kernel owners.
+ * All slot owners (FD tables, epoll, SCM_RIGHTS, DRM/VirGL) already use
+ * 16-bit identities; leave the 64 per-process FD ABI unchanged. */
+#define NAS_OPEN_FILE_LIMIT 2048
 #define NAS_FD_LIMIT 64
 _Static_assert(NAS_OPEN_FILE_LIMIT <= UINT16_MAX + 1U,
                "OpenFile slot needs a wider index before raising limit");
