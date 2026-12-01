@@ -224,6 +224,20 @@ if test "${VOID_ARM64_VENDOR_MESA_AB:-0}" = 1; then
         readelf -d "$root/usr/lib/libEGL.so.1" 2>&1 |
             grep -E 'NEEDED|RPATH|RUNPATH|SONAME' || :
         echo VOID_ARM64_EGL_MESA_ELF_DEPS_END
+        # musl's own dynamic loader diagnoses unresolved symbols and missing
+        # dependencies that GLVND swallows when dlopen(vendor) fails. Run it
+        # against the exact publisher-root + authenticated Mesa binaries,
+        # entirely outside NaSeed, before touching GPU kernel code.
+        echo VOID_ARM64_MUSL_DYNAMIC_LINK_AUDIT_BEGIN
+        for elf in /usr/lib/libEGL_mesa.so.0 /usr/lib/libgallium-26.2.8.so /usr/bin/eglinfo; do
+            echo "VOID_ARM64_MUSL_LINK_CHECK: $elf"
+            sudo timeout 30 chroot "$root" /usr/bin/qemu-aarch64-static \
+                /lib/ld-musl-aarch64.so.1 --list "$elf" 2>&1 | tail -75 || :
+        done
+        echo VOID_ARM64_MUSL_DYNAMIC_LINK_AUDIT_END
+        echo VOID_ARM64_EGL_LAST_SYSCALLS_BEGIN
+        tail -95 "$work/host-egl-qemu-syscalls.log" || :
+        echo VOID_ARM64_EGL_LAST_SYSCALLS_END
         exit "$preflight_rc"
     fi
     # For this vendor-only A/B, bypass GLVND's implicit filesystem vendor
