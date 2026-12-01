@@ -1,0 +1,111 @@
+name: Original Void musl Xfce Live on NaSeed (aarch64)
+on:
+  pull_request:
+    branches:
+      - experiment/alpine-xfce-service-order-20261130
+  workflow_dispatch:
+permissions:
+  contents: read
+  pull-requests: read
+concurrency:
+  group: original-void-arm64-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  void-arm64-vendor-rootfs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native AArch64 QEMU, cross-rootfs and GPU tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends \
+            -o Acquire::Retries=5 -o Acquire::http::Timeout=20 \
+            -o Acquire::https::Timeout=20 \
+            git clang lld make binutils curl python3 python3-pexpect cpio \
+            xorriso squashfs-tools busybox-static qemu-system-arm qemu-system-gui \
+            qemu-efi-aarch64 qemu-user-static dosfstools mtools e2fsprogs fdisk \
+            libvirglrenderer1 libegl1 libgl1-mesa-dri libgl1 \
+            xvfb xauth x11-apps x11-utils imagemagick
+          rustup toolchain install nightly-2026-11-13 --profile minimal \
+            --component rust-src --target aarch64-unknown-none
+          command -v qemu-system-aarch64
+          command -v qemu-aarch64-static
+          test -f /usr/share/AAVMF/AAVMF_CODE.fd
+      - name: Restore compiled original TGOS Rust dependencies
+        id: rust-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            build/tgos-rust-target
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: naseed-void-arm64-rust-nightly20261113-tgos0e790714-v1
+      - name: Restore checksum-pinned unmodified Void ARM64 Xfce ISO
+        id: void-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: build/void-xfce/aarch64/void-live-aarch64-musl-20250202-xfce.iso
+          key: naseed-void-aarch64-musl-20250202-xfce-v1
+      - name: Validate original ARM64 staging and strict visual observer
+        run: |
+          set -euo pipefail
+          bash -n tests/void-live-xfce-arm64.sh
+          python3 -m py_compile tests/void-live-xfce-arm64-boot.py
+          git diff --check
+      - name: Boot publisher-built Void ARM64 Xfce on real NaSeed and VirtIO-MMIO VirGL
+        id: real-void-arm64
+        env:
+          VOID_DIAGNOSTIC_ISOLATE_SERVICE_STORM: '0'
+          VIRGL_LOG_FILE: ${{ github.workspace }}/build/void-xfce/aarch64/virgl-host.log
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p build/void-xfce/aarch64
+          bash tests/void-live-xfce-arm64.sh aarch64 2>&1 | tee build/void-xfce/aarch64/ci.log
+      - name: Preserve compiled TGOS dependencies
+        if: always() && steps.rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            build/tgos-rust-target
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: naseed-void-arm64-rust-nightly20261113-tgos0e790714-v1
+      - name: Verify pristine official ARM64 ISO before caching
+        id: verified-iso
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd build/void-xfce/aarch64
+          iso=void-live-aarch64-musl-20250202-xfce.iso
+          expected=a40556aa54416ef5f31ecd0666ec64e6634620a9473e540e6b3d276237ad8634
+          if test -s "$iso" && test -s sha256sum.txt; then
+            upstream=$(awk -v n="$iso" '$1=="SHA256" && $2=="("n")" && $3=="=" {print $4}' sha256sum.txt)
+            actual=$(sha256sum "$iso" | awk '{print $1}')
+            if test "$upstream" = "$expected" && test "$actual" = "$expected"; then
+              echo 'valid=yes' >> "$GITHUB_OUTPUT"
+            fi
+          fi
+      - name: Cache only verified original Void ISO
+        if: always() && steps.void-cache.outputs.cache-hit != 'true' && steps.verified-iso.outputs.valid == 'yes'
+        uses: actions/cache/save@v4
+        with:
+          path: build/void-xfce/aarch64/void-live-aarch64-musl-20250202-xfce.iso
+          key: naseed-void-aarch64-musl-20250202-xfce-v1
+      - name: Preserve genuine ARM64 guest and GPU visual evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: actual-void-xfce-arm64
+          path: |
+            build/void-xfce/aarch64/void-serial.log
+            build/void-xfce/aarch64/ci.log
+            build/void-xfce/aarch64/virgl-host.log
+            build/void-xfce/aarch64/*.xwd
+            build/void-xfce/aarch64/*.ppm
+            build/void-xfce/aarch64/sha256sum.txt
+          if-no-files-found: ignore
