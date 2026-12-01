@@ -162,6 +162,24 @@ sudo mkdir -p "$root/etc/lightdm/lightdm.conf.d"
 printf '%s\n' '[LightDM]' 'minimum-vt=1' '' '[Seat:*]' \
     'autologin-user=anon' 'autologin-user-timeout=0' 'user-session=xfce' |
     sudo tee "$root/etc/lightdm/lightdm.conf.d/90-naseed-ci.conf" >/dev/null
+# Precise EGL/GBM failure diagnostics, only on the independently marked
+# official-package A/B rootfs. No Xorg, LightDM, Mesa, or DRM executable is
+# substituted. Run the same genuine Xfce process and the same pixel gate.
+if test "${VOID_ARM64_VENDOR_MESA_AB:-0}" = 1; then
+    echo VOID_ARM64_MESA_DRI_INVENTORY_BEGIN
+    sudo find "$root/usr/lib" "$root/usr/lib64" -maxdepth 3 \
+         \( -name '*_dri.so' -o -name 'libEGL*.so*' -o -name 'libgbm*.so*' \) \
+         -printf '%p -> %l\n' 2>/dev/null | head -85 || :
+    echo VOID_ARM64_MESA_DRI_INVENTORY_END
+    lightdm_run="$root/etc/sv/lightdm/run"
+    test -f "$lightdm_run" || {
+        echo "FAIL: original LightDM run script missing for EGL diagnostics";exit 1;
+    }
+    # Environment variables are upstream-supported Mesa diagnostics. The
+    # vendor LightDM run-script command and all user binaries stay untouched.
+    sudo sed -i '2i export EGL_LOG_LEVEL=debug LIBGL_DEBUG=verbose' "$lightdm_run"
+    echo VOID_ARM64_EGL_LOG_DIAGNOSTICS_ENABLED
+fi
 test -L "$root/etc/runit/runsvdir/default/lightdm"
 test -L "$root/etc/runit/runsvdir/default/dbus"
 # A graphical virtual machine has one LightDM-owned VT; six stock gettys
