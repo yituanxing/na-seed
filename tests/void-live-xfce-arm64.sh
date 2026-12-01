@@ -141,6 +141,11 @@ if test "${VOID_ARM64_VENDOR_MESA_AB:-0}" = 1; then
     sudo install -m 0644 /etc/resolv.conf "$root/etc/resolv.conf"
     # Original package manager performs XBPS repository signature checks.
     # Do not set unsigned repository/verification bypass switches.
+    # The signed rolling repository requires the 2025 ISO's XBPS to first
+    # update itself (xbps-install exits 16 otherwise). This is part of the
+    # explicit vendor-package A/B, never of the pristine-image baseline.
+    sudo chroot "$root" /usr/bin/qemu-aarch64-static /usr/bin/xbps-install \
+         -S -y -R https://repo-default.voidlinux.org/current/aarch64 -u xbps
     sudo chroot "$root" /usr/bin/qemu-aarch64-static /usr/bin/xbps-install \
          -S -y -R https://repo-default.voidlinux.org/current/aarch64 mesa-dri
     if ! sudo test -e "$root/usr/lib64/dri/swrast_dri.so"; then
