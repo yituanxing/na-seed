@@ -54,6 +54,9 @@ unsafe extern "C" {
 // without returning it from wait_idle()/wait_fence(). This experiment MUST
 // observe those logs or it would falsely call host-rejected 3D commands PASS.
 static GPU_ASYNC_ERRORS: AtomicU32 = AtomicU32::new(0);
+// Bounded read-only audits for the repeatable Xfce RGB-channel rotation.
+static GPU_TEXTURE_LAYOUT_AUDITS: AtomicU32 = AtomicU32::new(0);
+static GPU_TRANSFER_REJECT_AUDITS: AtomicU32 = AtomicU32::new(0);
 struct GpuAuditLogger;
 static GPU_AUDIT_LOGGER: GpuAuditLogger = GpuAuditLogger;
 impl Log for GpuAuditLogger {
@@ -561,6 +564,26 @@ pub extern "C" fn nas_tgos_original_gpu_render_resource_create(
                 req.depth == 1 && req.array_size == 1 &&
                 req.last_level == 0 && req.nr_samples == 0 &&
                 image_pitch.is_some();
+            if req.target == 2 &&
+                GPU_TEXTURE_LAYOUT_AUDITS.fetch_add(1, Ordering::Relaxed) < 96 {
+                unsafe {
+                    nas_print(b"[TGOS TEXTURE LAYOUT] fmt=\0".as_ptr().cast());
+                    nas_dec(req.format as u64);
+                    nas_print(b" width=\0".as_ptr().cast());
+                    nas_dec(req.width as u64);
+                    nas_print(b" height=\0".as_ptr().cast());
+                    nas_dec(req.height as u64);
+                    nas_print(b" stride=\0".as_ptr().cast());
+                    nas_dec(req.stride as u64);
+                    nas_print(b" bytes=\0".as_ptr().cast());
+                    nas_dec(req.size as u64);
+                    nas_print(b" four_byte_pitch=\0".as_ptr().cast());
+                    nas_dec(req.width.checked_mul(4).unwrap_or(0) as u64);
+                    nas_print(b" transferable=\0".as_ptr().cast());
+                    nas_dec(render_image as u64);
+                    nas_print(b"\n\0".as_ptr().cast());
+                }
+            }
             if render_image {
                 let rc = unsafe { nas_drm_gem_tgos_image_layout(
                     slot, handle, req.width, req.height,
@@ -815,7 +838,24 @@ pub extern "C" fn nas_tgos_original_gpu_render_transfer(
         if !gpu_async_ok() { return Err(-5); }
         Ok(())
     });
-    match outcome { Ok(()) => 0, Err(e) => e }
+    let rc = match outcome { Ok(()) => 0, Err(e) => e };
+    if rc != 0 &&
+       GPU_TRANSFER_REJECT_AUDITS.fetch_add(1, Ordering::Relaxed) < 24 {
+        unsafe {
+            nas_print(b"[TGOS TEXTURE TRANSFER REJECT] errno=\0".as_ptr().cast());
+            nas_dec((-rc) as u64);
+            nas_print(b" handle=\0".as_ptr().cast());
+            nas_dec(req.bo_handle as u64);
+            nas_print(b" to_host=\0".as_ptr().cast());
+            nas_dec(to_host as u64);
+            nas_print(b" stride=\0".as_ptr().cast());
+            nas_dec(req.stride as u64);
+            nas_print(b" layer_stride=\0".as_ptr().cast());
+            nas_dec(req.layer_stride as u64);
+            nas_print(b"\n\0".as_ptr().cast());
+        }
+    }
+    rc
 }
 
 /* Synchronous, fenced original-upstream GPU readback for an already
