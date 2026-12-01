@@ -328,6 +328,7 @@ with (work / "void-serial.log").open("w") as log:
         # 120 seconds for stock xfdesktop/xfce4-panel to finish mapping.
         # A completely blank guest retains the original 120-second cutoff.
         first_real_viewport_attempt = None
+        first_genuine_progress_attempt = None
         # Diagnostic A/B only: extend observation AFTER the unchanged strict
         # window fails. Any late recovery remains a test FAILURE, but gets
         # its own log marker instead of being misclassified as a permanent
@@ -397,6 +398,20 @@ with (work / "void-serial.log").open("w") as log:
                           f"changed={host_changed} guest_area={guest_area:.3f} "
                           f"guest_regions={guest_regions} guest_columns={guest_columns} "
                           f"guest_backdrop={guest_backdrop:.3f} viewport={host_viewport}", flush=True)
+                    # Genuine partial Xfce panels can precede the complete
+                    # wallpaper. Track real guest visual progress for the
+                    # bounded TCG settling window, not for desktop PASS.
+                    # Run 46647024616 showed a partial frame at attempt 40,
+                    # the old timeout at 59, and FULL desktop at 65.
+                    if (first_genuine_progress_attempt is None and
+                            host_colors >= 24 and host_changed >= 300 and
+                            guest_area >= 0.04 and guest_regions >= 3 and
+                            guest_columns >= 3):
+                        first_genuine_progress_attempt = attempt
+                        print(f"VOID_ARM64_FIRST_GENUINE_PROGRESS attempt={attempt} "
+                              f"colors={host_colors} changed={host_changed} "
+                              f"area={guest_area:.3f} deadline_attempt={attempt + 60}",
+                              flush=True)
                     if (first_real_viewport_attempt is None and
                             host_colors >= 80 and host_changed >= 300 and
                             guest_area >= 0.08 and guest_regions >= 3 and
@@ -416,8 +431,8 @@ with (work / "void-serial.log").open("w") as log:
                               flush=True)
                         break
             if (attempt >= 59 and
-                    (first_real_viewport_attempt is None or
-                     attempt - first_real_viewport_attempt >= 60)):
+                    (first_genuine_progress_attempt is None or
+                     attempt - first_genuine_progress_attempt >= 60)):
                 if diagnostic_late_observe and attempt < 119:
                     if not strict_window_expired:
                         strict_window_expired = True
