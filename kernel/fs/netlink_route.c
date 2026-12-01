@@ -713,9 +713,43 @@ int64_t nas_netlink_route_recvmsg(unsigned slot,uint8_t *destination,
     struct netlink_socket *s=live(slot);
     if(!s)return -EBADF;
     struct netlink_reply *r=&s->replies[s->ep.head];
-    return nas_nl_receive_checked(&s->ep,NETLINK_REPLY_QUEUE,
+    const unsigned pending=s->ep.count;
+    const uint32_t reply_pid=pending ? nas_nl_rd32(r->bytes+12U):0U;
+    const uint32_t reply_seq=pending ? nas_nl_rd32(r->bytes+8U):0U;
+    const uint16_t reply_type=pending ? nas_nl_rd16(r->bytes+4U):0U;
+    const uint16_t reply_flags=pending ? nas_nl_rd16(r->bytes+6U):0U;
+    int64_t got=nas_nl_receive_checked(&s->ep,NETLINK_REPLY_QUEUE,
         destination,capacity,r->bytes,r->length,flags,source,
         r->source_groups,source_length,msg_flags,&s->overrun);
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+    /* Read-only, bounded Linux UAPI diagnostic. Distinguish:
+     * (1) peek/consume socket behavior, (2) true rtnetlink header PID
+     * and sequence, (3) the local port retrieved by getsockname(2).
+     * A valid-looking RTM_NEWLINK payload rejected by original iproute2
+     * otherwise produces an unexplained third blocking recvmsg().
+     * No socket, network, or user-request state is changed here. */
+    static unsigned void_reply_trace;
+    if(s->protocol==NETLINK_ROUTE_LINUX && void_reply_trace++<96U) {
+        nas_print("[VOID ROUTE REPLY] pid=");nas_dec(s->ep.owner_pid);
+        nas_print(" local_port=");nas_dec(s->ep.port_id);
+        nas_print(" bound=");nas_dec(s->ep.bound);
+        nas_print(" recv_flags=");nas_dec(flags);
+        nas_print(" before=");nas_dec(pending);
+        nas_print(" after=");nas_dec(s->ep.count);
+        nas_print(" type=");nas_dec(reply_type);
+        nas_print(" hdr_flags=");nas_dec(reply_flags);
+        nas_print(" hdr_seq=");nas_dec(reply_seq);
+        nas_print(" hdr_pid=");nas_dec(reply_pid);
+        nas_print(" result=");
+        if(got<0){nas_print("-");nas_dec((uint64_t)(-got));}
+        else nas_dec((uint64_t)got);
+        nas_print("\n");
+    }
+#else
+    (void)pending;(void)reply_pid;(void)reply_seq;
+    (void)reply_type;(void)reply_flags;
+#endif
+    return got;
 }
 
 static uint64_t read_plan(unsigned slot,uint64_t requested) {

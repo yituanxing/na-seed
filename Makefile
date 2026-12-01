@@ -897,11 +897,8 @@ endif
 
 $(KERNEL): $(H0_HW_OBJS)
 
-$(BINARY_TAR):
-	mkdir -p $(dir $@)
-	curl -fL --retry 3 -o $@.tmp \
-	 https://github.com/Limine-Bootloader/Limine/releases/latest/download/limine-binary.tar.gz
-	mv $@.tmp $@
+$(BINARY_TAR): scripts/fetch-limine-binary.sh
+	sh scripts/fetch-limine-binary.sh "$(OUT)" "$@"
 
 $(BINARY_EFI): $(BINARY_TAR)
 	tar -xzf $(BINARY_TAR) -C $(OUT)/deps
