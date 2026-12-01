@@ -688,12 +688,30 @@ static int64_t proc_read_inode(const struct nas_fs_node *node,uint64_t offset,
     if(length>UINT32_MAX)length=UINT32_MAX;
     return nas_proc_read(proc,offset,dst,(unsigned)length);
 }
+static int64_t proc_write_inode(const struct nas_fs_node *node,uint64_t offset,
+                                 const uint8_t *src,uint64_t length) {
+    if(!node)return -EINVAL;
+    struct nas_proc_node proc;
+    if(!nas_proc_node_from_ino(node->ino,&proc))return -ESTALE;
+    return nas_proc_write(proc,offset,src,length);
+}
+static int proc_resize_inode(const struct nas_fs_node *node,uint64_t size) {
+    if(!node)return -EINVAL;
+    struct nas_proc_node proc;
+    if(!nas_proc_node_from_ino(node->ino,&proc))return -ESTALE;
+    /* open(O_TRUNC) is legal for this live sysctl. Truncating its generated
+     * presentation must not clear the running kernel's hostname. */
+    return proc.kind==NAS_PROC_SYS_HOSTNAME && size==0 ? 0:-EROFS;
+}
 static const struct nas_vfs_type proc_type={
     .name="procfs",.exec_source_label="procfs",
     .root=proc_root,.lookup_child=proc_child,
     .readlink=proc_readlink_node,.follow_magic=proc_follow_magic,
-    .read_at=proc_read_inode,
-    .read_dir=proc_read_dir,.read_only=true
+    .read_at=proc_read_inode,.write_at=proc_write_inode,
+    .resize=proc_resize_inode,
+    /* Linux mounts procfs writable; per-inode mode/provider callback
+     * restrict mutation to the actual root-owned hostname sysctl. */
+    .read_dir=proc_read_dir,.read_only=false
 };
 
 /* The current QEMU targets boot one logical CPU (-smp 1). Expose that

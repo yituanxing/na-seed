@@ -1,5 +1,6 @@
-/* Read-only process information filesystem: no copied task snapshot and no
- * userspace-address access. All three LP64 ports use the same provider. */
+/* Process information filesystem: generated task entries are read-only;
+ * Linux's /proc/sys/kernel/hostname is a real privileged UTS sysctl.
+ * All three LP64 ports use the same provider. */
 #include "procfs.h"
 #include "../task.h"
 #include "../mm/frame.h"
@@ -322,6 +323,7 @@ bool nas_proc_is_dir(struct nas_proc_node node) {
 uint32_t nas_proc_mode(struct nas_proc_node node) {
     if(node.kind==NAS_PROC_FD_LINK || node.kind==NAS_PROC_PID_CWD_LINK)
         return 0120777U;
+    if(node.kind==NAS_PROC_SYS_HOSTNAME)return 0100644U;
     return nas_proc_is_dir(node) ? 0040555U : 0100444U;
 }
 uint64_t nas_proc_ino(struct nas_proc_node node) {
@@ -878,6 +880,24 @@ static int64_t proc_locks_read(uint64_t offset,uint8_t *output,unsigned size) {
         mount_ch(&s,'\n');
         if(s.produced==size)return (int64_t)size;
     }
+}
+/* True Linux /proc/sys/kernel/hostname: one privileged UTS owner shared
+ * with sethostname(2), uname(2) and the procfs read generator. No per-app
+ * pretend hostname and no writes to unrelated procfs diagnostics. */
+int64_t nas_proc_write(struct nas_proc_node node,uint64_t offset,
+                       const uint8_t *source,uint64_t length) {
+    if(node.kind!=NAS_PROC_SYS_HOSTNAME)return -EROFS;
+    if(!source && length)return -EFAULT;
+    if(offset)return -EINVAL;
+    if(!length)return 0;
+    if(length>NAS_UTS_NODENAME_MAX+1U)return -EINVAL;
+    uint64_t n=length;
+    if(source[n-1]=='\n')--n; /* echo(1) supplies one trailing newline */
+    if(!n || n>NAS_UTS_NODENAME_MAX)return -EINVAL;
+    for(uint64_t i=0;i<n;i++)
+        if(!source[i] || source[i]=='\n')return -EINVAL;
+    if(!nas_uts_set_hostname((const char *)source,(size_t)n))return -EINVAL;
+    return (int64_t)length;
 }
 int64_t nas_proc_read(struct nas_proc_node node,uint64_t offset,
                       uint8_t *output,unsigned size) {
