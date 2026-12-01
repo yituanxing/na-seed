@@ -242,7 +242,6 @@ sudo sed -i '3i /bin/sh /root/naseed-void-desktop-observer.sh \&' "$root/etc/run
 printf 'root:naseed-ci-only\n' | sudo chroot "$root" /usr/bin/qemu-aarch64-static /usr/bin/chpasswd
 echo "VOID_VENDOR_XFCE_ROOTFS_PASS: publisher-provided Xfce, runit and LightDM intact"
 # Keep a native ARM64 rescue BusyBox, not the host amd64 executable.
-sudo cp "$root/bin/busybox" "$work/guest-busybox"
 sudo rm -f "$root/usr/bin/qemu-aarch64-static"
 sudo umount "$root"
 mounted=0
@@ -250,9 +249,23 @@ mounted=0
 # its original filesystem contents are preserved. Reuse the already-proven
 # ARM64 Limine/UEFI + VirtIO-MMIO GPU, block and input integration.
 cp --sparse=always "$work/original-rootfs.img" "$work/root.ext4"
-mkdir -p "$work/rescue/bin"
-cp "$work/guest-busybox" "$work/rescue/bin/busybox"
-chmod 0755 "$work/rescue/bin/busybox"
+# Void's genuine Live image has no /bin/busybox. Keep the original Void
+# userspace untouched. For Limine's separate recovery-only initrd, reuse
+# the EXACT signed-release Alpine ARM64 BusyBox + musl-loader profile already
+# used in the existing 3-ISA original-Alpine rootfs acceptance.
+rescue_release=3.23.7
+rescue_archive="alpine-minirootfs-${rescue_release}-aarch64.tar.gz"
+rescue_url="https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/aarch64"
+curl -fLsS --retry 3 -o "$work/$rescue_archive" "$rescue_url/$rescue_archive"
+curl -fLsS --retry 3 -o "$work/$rescue_archive.sha256" "$rescue_url/$rescue_archive.sha256"
+(cd "$work" && sha256sum -c "$rescue_archive.sha256")
+mkdir -p "$work/rescue-upstream" "$work/rescue/bin" "$work/rescue/lib"
+tar -xzf "$work/$rescue_archive" -C "$work/rescue-upstream"
+cat "$work/rescue-upstream/bin/busybox" > "$work/rescue/bin/busybox"
+cat "$work/rescue-upstream/lib/ld-musl-aarch64.so.1" > "$work/rescue/lib/ld-musl-aarch64.so.1"
+chmod 0755 "$work/rescue/bin/busybox" "$work/rescue/lib/ld-musl-aarch64.so.1"
+rm -rf "$work/rescue-upstream"
+echo VOID_ARM64_NATIVE_RESCUE_FROM_VERIFIED_ALPINE_PASS
 (cd "$work/rescue" && find . -print | LC_ALL=C sort |
     cpio -o -H newc --quiet --owner=0:0) > "$work/rescue.cpio"
 make ARCH=aarch64 kernel
