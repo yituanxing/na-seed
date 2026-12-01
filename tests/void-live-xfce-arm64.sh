@@ -171,14 +171,26 @@ if test "${VOID_ARM64_VENDOR_MESA_AB:-0}" = 1; then
          \( -name '*_dri.so' -o -name 'libEGL*.so*' -o -name 'libgbm*.so*' \) \
          -printf '%p -> %l\n' 2>/dev/null | head -85 || :
     echo VOID_ARM64_MESA_DRI_INVENTORY_END
+    vendor_json="$root/usr/share/glvnd/egl_vendor.d/50_mesa.json"
+    if ! sudo test -s "$vendor_json"; then
+        echo VOID_ARM64_EGL_VENDOR_JSON_MISSING: official Mesa GLVND discovery file absent
+        sudo find "$root/usr/share" -path '*/egl_vendor.d/*' -print || :
+        exit 1
+    fi
+    echo VOID_ARM64_EGL_VENDOR_JSON_PRESENT
+    sudo cat "$vendor_json"
+    # For this vendor-only A/B, bypass GLVND's implicit filesystem vendor
+    # enumeration using GLVND's own documented explicit filename override.
+    # This exercises the untouched official Mesa EGL vendor binary directly,
+    # NOT a software renderer substitute, a patched Xorg, or fake GPU.
     lightdm_run="$root/etc/sv/lightdm/run"
     test -f "$lightdm_run" || {
         echo "FAIL: original LightDM run script missing for EGL diagnostics";exit 1;
     }
     # Environment variables are upstream-supported Mesa diagnostics. The
     # vendor LightDM run-script command and all user binaries stay untouched.
-    sudo sed -i '2i export EGL_LOG_LEVEL=debug LIBGL_DEBUG=verbose' "$lightdm_run"
-    echo VOID_ARM64_EGL_LOG_DIAGNOSTICS_ENABLED
+    sudo sed -i '2i export EGL_LOG_LEVEL=debug LIBGL_DEBUG=verbose __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json' "$lightdm_run"
+    echo VOID_ARM64_EGL_VENDOR_EXPLICIT_AB_ENABLED
 fi
 test -L "$root/etc/runit/runsvdir/default/lightdm"
 test -L "$root/etc/runit/runsvdir/default/dbus"
