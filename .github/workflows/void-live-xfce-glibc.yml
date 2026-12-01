@@ -409,7 +409,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          mkdir -p build/void-xfce/x86_64
+          mkdir -p build/void-xfce/x86_64-glibc
           trap 'if test -s "$VIRGL_LOG_FILE"; then
                   echo VOID_VIRGL_HOST_LOG_PRESENT
                   grep -Ei "error|invalid|fail|illegal|incomplete|unhandled" "$VIRGL_LOG_FILE" | tail -80 || true
@@ -432,8 +432,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p build/void-xfce/x86_64
-          cd build/void-xfce/x86_64
+          mkdir -p build/void-xfce/x86_64-glibc
+          cd build/void-xfce/x86_64-glibc
           iso=void-live-x86_64-20250202-xfce.iso
           expected=40ff378e6cbc74680b30eb0af0003af0abc750b2589f18d4733f9f30bcc79d5b
           if test -s "$iso" && test -s sha256sum.txt; then
