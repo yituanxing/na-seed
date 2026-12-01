@@ -311,7 +311,14 @@ with (work / "void-serial.log").open("w") as log:
         # by the kernel's existing ORIGINAL resource readback path.
         # Two post-session real frames with >=80 colors, >=300 nonblack
         # sampled pixels and a successful hardware present are required.
-        for attempt in range(60):
+        # TCG can take most of the initial 120-second viewport window
+        # before the very first authentic Xfce/Thunar GPU image appears.
+        # Do not lower pixel, spatial or process acceptance thresholds.
+        # Once significant real guest coverage starts, grant a further
+        # 120 seconds for stock xfdesktop/xfce4-panel to finish mapping.
+        # A completely blank guest retains the original 120-second cutoff.
+        first_real_viewport_attempt = None
+        for attempt in range(155):
             if guest_capture_supported and attempt == 0:
                 try:
                     guest_frame, guest_w, guest_h = monitor_screen(monitor, "void-desktop-guest")
@@ -374,16 +381,30 @@ with (work / "void-serial.log").open("w") as log:
                           f"changed={host_changed} guest_area={guest_area:.3f} "
                           f"guest_regions={guest_regions} guest_columns={guest_columns} "
                           f"guest_backdrop={guest_backdrop:.3f} viewport={host_viewport}", flush=True)
+                    if (first_real_viewport_attempt is None and
+                            host_colors >= 80 and host_changed >= 300 and
+                            guest_area >= 0.08 and guest_regions >= 3 and
+                            guest_columns >= 3):
+                        first_real_viewport_attempt = attempt
+                        print(f"VOID_ARM64_FIRST_ACTUAL_FRAME attempt={attempt} "
+                              f"post-first-frame-budget=120s", flush=True)
                     if (host_colors >= 80 and host_changed >= 300 and
                             full_desktop_visible(viewport_frame, viewport_w, viewport_h)):
                         print(f"VOID_ORIGINAL_XFCE_VIRGL_PIXELS_PASS method=sdl-x11-screen colors={host_colors} changed={host_changed}",
                               flush=True)
                         break
+            if (attempt >= 59 and
+                    (first_real_viewport_attempt is None or
+                     attempt - first_real_viewport_attempt >= 60)):
+                raise RuntimeError(
+                    "genuine Xfce GPU visual acceptance failed after real-frame "
+                    f"settling window; first_actual_frame={first_real_viewport_attempt}; "
+                    f"best real KMS colors/nonblack/samples={best_scanout}; "
+                    "no broad desktop content in actual captured GPU screen")
         else:
             raise RuntimeError(
-                "genuine Xfce GPU visual acceptance failed; "
-                f"best real KMS colors/nonblack/samples={best_scanout}; "
-                "no broad desktop content in actual captured GPU screen")
+                "genuine Xfce GPU visual acceptance failed by bounded maximum "
+                f"attempt count; best real KMS colors/nonblack/samples={best_scanout}")
     except Exception as exc:
         errors.append(str(exc))
         print(f"VOID_ORIGINAL_XFCE_FAIL: {exc}", flush=True)
