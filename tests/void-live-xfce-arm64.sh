@@ -152,27 +152,45 @@ if test "${VOID_ARM64_VENDOR_MESA_AB:-0}" = 1; then
         echo "VOID_ARM64_VENDOR_MESA_AB_FAIL: signed vendor mesa-dri still lacks swrast_dri.so"
         exit 1
     fi
-    # Mesa 26.x is loaded into the 2025 publisher ISO's older Wayland ABI.
-    # Real Linux/qemu-user musl loader proved that its libEGL_mesa.so.0
-    # cannot resolve BOTH wl_display_dispatch_queue_timeout and
-    # wl_fixes_interface from the shipped libwayland-client.so.0. This is a
-    # distribution library version mismatch, not a NaSeed GPU protocol bug.
-    # Update only Wayland through the same signed official XBPS repository.
-    # Keep the pristine publisher ISO untouched and this as an explicit
-    # vendor-package A/B variant; never synthesize the missing symbols.
+    # The pinned 2025 Void Xfce ISO includes Wayland <1.24. Real musl
+    # dynamic-link audit on standard Linux proved that official Mesa 26.2.8
+    # cannot resolve wl_display_dispatch_queue_timeout/wl_fixes_interface.
+    # An in-place XBPS update is blocked by the 2025 ISO's pre-existing
+    # unrelated libavcodec6/libheif dependency graph. Do NOT bypass XBPS
+    # signature/shlib checks, mutate that dependency graph, or patch Mesa.
+    # Instead install the authentic signed Wayland package in a clean
+    # disposable XBPS root; provide only its ABI-compatible client library
+    # through an explicit A/B LD_LIBRARY_PATH, leaving vendor binaries intact.
     echo VOID_ARM64_VENDOR_WAYLAND_ABI_REPAIR_BEGIN
+    stage_rel=/var/tmp/naseed-signed-wayland-stage
+    stage="$root$stage_rel"
+    overlay_rel=/usr/local/lib/naseed-wayland-ab
+    overlay="$root$overlay_rel"
+    sudo mkdir -p "$stage/var/db/xbps/keys" "$overlay"
+    test -d "$root/var/db/xbps/keys" || {
+        echo VOID_ARM64_VENDOR_WAYLAND_ABI_REPAIR_FAIL: missing official trust keys >&2; exit 1;
+    }
+    sudo cp -a "$root/var/db/xbps/keys/." "$stage/var/db/xbps/keys/"
     sudo chroot "$root" /usr/bin/qemu-aarch64-static /usr/bin/xbps-install \
-         -S -y -R https://repo-default.voidlinux.org/current/aarch64 wayland
+         -S -y -R https://repo-default.voidlinux.org/current/aarch64 \
+         -r "$stage_rel" wayland
+    test -e "$stage/usr/lib/libwayland-client.so.0" || {
+        echo VOID_ARM64_VENDOR_WAYLAND_ABI_REPAIR_FAIL: signed package missing library >&2; exit 1;
+    }
+    sudo cp -a "$stage/usr/lib/libwayland-client.so.0"* "$overlay/"
+    sudo rm -rf "$stage"
     for symbol in wl_display_dispatch_queue_timeout wl_fixes_interface; do
-        if ! readelf -Ws "$root/usr/lib/libwayland-client.so.0" |
+        if ! readelf -Ws "$overlay/libwayland-client.so.0" |
             grep -F " $symbol" >/dev/null; then
             echo "VOID_ARM64_VENDOR_WAYLAND_ABI_REPAIR_FAIL: unresolved $symbol" >&2
             exit 1
         fi
     done
-    # Fail before any expensive kernel build if a hidden loader relocation
-    # still exists. Exact same musl ld.so used by the guest.
+    echo VOID_ARM64_SIGNED_WAYLAND_ABI_OVERLAY_PASS
+    # Fail before any kernel build if even the explicit authentic loader
+    # overlay cannot resolve all the Mesa EGL vendor relocations.
     vendor_link_audit=$(sudo timeout 30 chroot "$root" /usr/bin/qemu-aarch64-static \
+        -E LD_LIBRARY_PATH="$overlay_rel" \
         /lib/ld-musl-aarch64.so.1 --list /usr/lib/libEGL_mesa.so.0 2>&1)
     if printf '%s\n' "$vendor_link_audit" | grep -F 'Error relocating' >/dev/null; then
         printf '%s\n' "$vendor_link_audit" >&2
@@ -223,6 +241,7 @@ if test "${VOID_ARM64_VENDOR_MESA_AB:-0}" = 1; then
     if sudo env EGL_LOG_LEVEL=debug LIBGL_DEBUG=verbose \
         __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json \
         timeout 40 chroot "$root" /usr/bin/qemu-aarch64-static \
+        -E LD_LIBRARY_PATH=/usr/local/lib/naseed-wayland-ab \
         /usr/bin/eglinfo -p surfaceless > "$work/host-egl-preflight.log" 2>&1; then
         preflight_rc=0
     else
@@ -240,6 +259,7 @@ if test "${VOID_ARM64_VENDOR_MESA_AB:-0}" = 1; then
         # EGL failure occurs in under a second, so this is far cheaper than
         # running the entire desktop to reproduce a userspace loader error.
         sudo chroot "$root" /usr/bin/qemu-aarch64-static -strace \
+            -E LD_LIBRARY_PATH=/usr/local/lib/naseed-wayland-ab \
             /usr/bin/eglinfo -p surfaceless \
             >"$work/host-egl-qemu-syscalls.log" 2>&1 || :
         echo VOID_ARM64_EGL_QEMU_SYSCALL_TRACE_BEGIN
@@ -260,6 +280,7 @@ if test "${VOID_ARM64_VENDOR_MESA_AB:-0}" = 1; then
         for elf in /usr/lib/libEGL_mesa.so.0 /usr/lib/libgallium-26.2.8.so /usr/bin/eglinfo; do
             echo "VOID_ARM64_MUSL_LINK_CHECK: $elf"
             sudo timeout 30 chroot "$root" /usr/bin/qemu-aarch64-static \
+                -E LD_LIBRARY_PATH=/usr/local/lib/naseed-wayland-ab \
                 /lib/ld-musl-aarch64.so.1 --list "$elf" 2>&1 | tail -75 || :
         done
         echo VOID_ARM64_MUSL_DYNAMIC_LINK_AUDIT_END
@@ -278,6 +299,7 @@ if test "${VOID_ARM64_VENDOR_MESA_AB:-0}" = 1; then
     }
     # Environment variables are upstream-supported Mesa diagnostics. The
     # vendor LightDM run-script command and all user binaries stay untouched.
+    sudo sed -i '2i export LD_LIBRARY_PATH=/usr/local/lib/naseed-wayland-ab' "$lightdm_run"
     sudo sed -i '2i export EGL_LOG_LEVEL=debug LIBGL_DEBUG=verbose __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json' "$lightdm_run"
     echo VOID_ARM64_EGL_VENDOR_EXPLICIT_AB_ENABLED
 fi
