@@ -398,6 +398,17 @@ static uint64_t render_getparam(uint64_t arg) {
         return (uint64_t)-EFAULT;
     uint64_t original_value=0;
     int rc=nas_tgos_original_gpu_get_param(req.param,&original_value);
+    /* Trace real Mesa's VirtGPU feature negotiation without changing any
+     * returned feature bit. A failed query or missing capset can prevent
+     * GBM/DRI loading long before any render ioctl is submitted. */
+    static unsigned getparam_trace;
+    if(getparam_trace++<48U || rc) {
+        nas_print("[TGOS VIRTGPU GETPARAM] param=");
+        nas_dec(req.param);
+        nas_print(" rc=");nas_dec(rc<0?(uint64_t)(-(int64_t)rc):0U);
+        nas_print(" value=");nas_hex(original_value);
+        nas_print("\n");
+    }
     if(rc)return (uint64_t)(int64_t)rc;
     /* Match Linux's 32-bit result, including the capset-ID mask truncation. */
     uint32_t value=(uint32_t)original_value;
@@ -820,6 +831,15 @@ static uint64_t render_getcaps(uint64_t arg) {
     size_t written=0;
     int rc=nas_tgos_original_gpu_get_caps(req.cap_set_id,req.cap_set_ver,
                                           data,req.size,&written);
+    static unsigned getcaps_trace;
+    if(getcaps_trace++<32U || rc) {
+        nas_print("[TGOS VIRTGPU GET_CAPS] id=");nas_dec(req.cap_set_id);
+        nas_print(" version=");nas_dec(req.cap_set_ver);
+        nas_print(" requested=");nas_dec(req.size);
+        nas_print(" written=");nas_dec(written);
+        nas_print(" rc=");nas_dec(rc<0?(uint64_t)(-(int64_t)rc):0U);
+        nas_print("\n");
+    }
     bool copied=!rc && written>0 && written<=req.size &&
                 nas_user_write_bytes(req.addr,data,written);
     if(!nas_heap_free(data))__builtin_trap();
