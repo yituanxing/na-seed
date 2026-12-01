@@ -117,6 +117,81 @@ func run()error {
   return binary.LittleEndian.Uint16(h[16:18]),
          binary.LittleEndian.Uint16(h[18:20]),nil
  }
+ // X11/EWMH identity audit: a PID alone cannot establish whether the
+ // stock xfdesktop created its 800x600 wallpaper window or whether the
+ // real xfce4-panel's 800x27 window is mapped. All requests are READ ONLY.
+ intern:=func(name string)(uint32,error){
+  q:=make([]byte,8+padded(len(name)));q[0]=16;q[1]=1
+  binary.LittleEndian.PutUint16(q[2:],uint16(len(q)/4))
+  binary.LittleEndian.PutUint16(q[4:],uint16(len(name)))
+  copy(q[8:],name)
+  if err:=send(conn,q);err!=nil{return 0,err}
+  h:=make([]byte,32)
+  if _,err:=io.ReadFull(conn,h);err!=nil{return 0,err}
+  if h[0]!=1{return 0,fmt.Errorf("InternAtom %s X11 status=%d",name,h[0])}
+  return binary.LittleEndian.Uint32(h[8:12]),nil
+ }
+ getProperty:=func(win,atom uint32)(byte,[]byte,error){
+  q:=make([]byte,24);q[0]=20
+  binary.LittleEndian.PutUint16(q[2:],6)
+  binary.LittleEndian.PutUint32(q[4:],win)
+  binary.LittleEndian.PutUint32(q[8:],atom)
+  binary.LittleEndian.PutUint32(q[20:],64) // max 256 bytes
+  if err:=send(conn,q);err!=nil{return 0,nil,err}
+  h:=make([]byte,32)
+  if _,err:=io.ReadFull(conn,h);err!=nil{return 0,nil,err}
+  if h[0]!=1{return 0,nil,fmt.Errorf("GetProperty status=%d code=%d",h[0],h[1])}
+  extra:=int(binary.LittleEndian.Uint32(h[4:8]))*4
+  if extra>4096{return 0,nil,errors.New("property reply too large")}
+  b:=make([]byte,extra)
+  if _,err:=io.ReadFull(conn,b);err!=nil{return 0,nil,err}
+  format:=h[1]
+  count:=int(binary.LittleEndian.Uint32(h[16:20]))
+  unit:=int(format)/8
+  if unit==0{return 0,nil,nil}
+  if count*unit>len(b){return 0,nil,errors.New("X11 property truncated")}
+  return format,b[:count*unit],nil
+ }
+ propertyNames:=[]string{
+  "_NET_SUPPORTING_WM_CHECK","_NET_CLIENT_LIST","_NET_ACTIVE_WINDOW",
+  "_NET_NUMBER_OF_DESKTOPS","_NET_WORKAREA","_NET_SHOWING_DESKTOP",
+  "_XROOTPMAP_ID","ESETROOT_PMAP_ID","WM_CLASS","WM_NAME",
+  "_NET_WM_NAME","_NET_WM_WINDOW_TYPE","_NET_WM_STATE","WM_STATE",
+ }
+ atoms:=map[string]uint32{}
+ for _,name:=range propertyNames{
+  v,e:=intern(name);if e!=nil{return fmt.Errorf("intern %s: %w",name,e)}
+  if v!=0{atoms[name]=v}
+ }
+ dumpProp:=func(win uint32,name string){
+  atom:=atoms[name];if atom==0{return}
+  format,b,e:=getProperty(win,atom)
+  if e!=nil{fmt.Printf("VOID_X11_PROPERTY_ERROR id=0x%x name=%s error=%v\n",win,name,e);return}
+  if len(b)==0{return}
+  if format==8{
+   value:=strings.TrimRight(strings.ReplaceAll(string(b),"\x00","|"),"|")
+   if len(value)>135{value=value[:135]}
+   fmt.Printf("VOID_X11_PROPERTY id=0x%x name=%s string=%q\n",win,name,value)
+  }else if format==32{
+   ids:=make([]string,0,len(b)/4)
+   for i:=0;i+4<=len(b)&&i<48;i+=4{
+    ids=append(ids,fmt.Sprintf("0x%x",binary.LittleEndian.Uint32(b[i:])))
+   }
+   fmt.Printf("VOID_X11_PROPERTY id=0x%x name=%s format=32 values=%s count=%d\n",
+    win,name,strings.Join(ids,","),len(b)/4)
+  }
+ }
+ fmt.Println("VOID_X11_EWMH_ROOT_AUDIT_BEGIN")
+ for _,name:=range propertyNames[:8]{dumpProp(root,name)}
+ fmt.Println("VOID_X11_EWMH_ROOT_AUDIT_END")
+ inspected:=0
+ dumpWindow:=func(id uint32,depth int,w,h uint16,state byte){
+  if inspected>=24{return}
+  inspected++
+  fmt.Printf("VOID_X11_WINDOW_IDENTITY id=0x%x depth=%d size=%dx%d map_state=%d\n",
+   id,depth,w,h,state)
+  for _,name:=range propertyNames[8:]{dumpProp(id,name)}
+ }
  rootState,rootMask,err:=attributes(root)
  if err!=nil{return fmt.Errorf("root attributes: %w",err)}
  fmt.Printf("VOID_X11_ROOT_EVENT_MASK map_state=%d all_events=0x%x substructure_redirect=%d\n",
@@ -134,6 +209,7 @@ func run()error {
     fmt.Printf("VOID_X11_CHILD index=%d id=0x%x map_state=%d geometry_error=%v\n",i,children[i],state,geoErr)
    } else {
     fmt.Printf("VOID_X11_CHILD index=%d id=0x%x map_state=%d size=%dx%d\n",i,children[i],state,w,h)
+    if w>=160 && h>=20 {dumpWindow(children[i],1,w,h,state)}
    }
   }
  }
@@ -159,6 +235,7 @@ func run()error {
    if geoErr==nil && w>=160 && h>=120 {
     largeViewable++
     fmt.Printf("VOID_X11_LARGE_VIEWABLE_WINDOW id=0x%x depth=%d size=%dx%d\n",node.id,node.depth,w,h)
+    dumpWindow(node.id,node.depth,w,h,state)
    }
   }
   if node.depth<5 {
