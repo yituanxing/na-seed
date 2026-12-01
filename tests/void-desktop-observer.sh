@@ -223,12 +223,16 @@ while [ "$n" -lt 160 ]; do
                 grep -E 'image|backdrop|workspace|last-image' "$config" | head -45 || :
             fi
         done
-        if command -v xfconf-query >/dev/null 2>&1; then
-            echo VOID_XFCE_LIVE_BACKDROP_QUERY_BEGIN
-            su -s /bin/sh anon -c \
-                'DISPLAY=:0 XAUTHORITY=/home/anon/.Xauthority timeout 12 xfconf-query -c xfce4-desktop -lv' \
-                2>&1 | head -75 || :
-            echo VOID_XFCE_LIVE_BACKDROP_QUERY_END
+        # Controlled ARM64 A/B: preserve the previous seven-second
+        # observation interval while NOT calling xfconf-query. That tool
+        # may auto-launch a D-Bus session even when reading configuration.
+        # This isolates an observer-induced startup side effect from an
+        # intrinsic kernel/Xfce initialization race. No Xfce binary, service,
+        # user config or acceptance threshold is modified.
+        if [ -f /etc/naseed-arm64-mesa-egl-probe ]; then
+            echo VOID_ARM64_XFCONF_PASSIVE_CONTROL_BEGIN
+            sleep 7
+            echo VOID_ARM64_XFCONF_PASSIVE_CONTROL_END
         fi
         echo VOID_XFCE_WM_BACKGROUND_DIAG_END
         echo VOID_PROCESS_SNAPSHOT_AFTER_BEGIN
