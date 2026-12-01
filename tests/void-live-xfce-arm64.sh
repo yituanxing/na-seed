@@ -162,7 +162,7 @@ if test "${VOID_ARM64_VENDOR_MESA_AB:-0}" = 1; then
     # vendor-package A/B variant; never synthesize the missing symbols.
     echo VOID_ARM64_VENDOR_WAYLAND_ABI_REPAIR_BEGIN
     sudo chroot "$root" /usr/bin/qemu-aarch64-static /usr/bin/xbps-install \
-         -S -y -R https://repo-default.voidlinux.org/current/aarch64 -u wayland
+         -S -y -R https://repo-default.voidlinux.org/current/aarch64 wayland
     for symbol in wl_display_dispatch_queue_timeout wl_fixes_interface; do
         if ! readelf -Ws "$root/usr/lib/libwayland-client.so.0" |
             grep -F " $symbol" >/dev/null; then
