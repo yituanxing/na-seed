@@ -654,6 +654,8 @@ static uint64_t render_resource_create(unsigned slot,uint64_t arg) {
             nas_print(" format=");nas_dec(req.format);
             nas_print(" bind=");nas_hex(req.bind);
             nas_print(" flags=");nas_hex(req.flags);
+            nas_print(" stride=");nas_dec(req.stride);
+            nas_print(" backing_bytes=");nas_dec(req.size);
             nas_print("\n");
         }
     }
