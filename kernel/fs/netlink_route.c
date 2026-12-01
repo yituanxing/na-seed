@@ -12,6 +12,7 @@
 #include "file_ops.h"
 #include "../fd.h"
 #include "../task.h"
+#include "../drivers/serial.h"
 #include "../errno.h"
 #include "../lib/string.h"
 #include "../../ports/lwip/network_boot.h"
@@ -496,6 +497,21 @@ int64_t nas_netlink_route_sendto(unsigned slot,const uint8_t *bytes,
     const uint32_t msg_len=nas_nl_rd32(bytes);
     const uint16_t type=nas_nl_rd16(bytes+4),flags=nas_nl_rd16(bytes+6);
     const uint32_t seq=nas_nl_rd32(bytes+8);
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+    /* Bounded read-only diagnosis of an original Void glibc iproute2
+     * stage-1 stall. Capture actual request types and owner PIDs without
+     * modifying route state, Netlink reply semantics or the vendor image. */
+    static unsigned void_route_trace;
+    if(s->protocol==NETLINK_ROUTE_LINUX && void_route_trace++<96U) {
+        nas_print("[VOID ROUTE REQUEST] pid=");
+        nas_dec(s->ep.owner_pid);
+        nas_print(" type=");nas_dec(type);
+        nas_print(" flags=");nas_dec(flags);
+        nas_print(" seq=");nas_dec(seq);
+        nas_print(" length=");nas_dec(msg_len);
+        nas_print("\n");
+    }
+#endif
     if(msg_len<17 || msg_len>length)return -EINVAL;
     if(s->protocol==NETLINK_SOCK_DIAG_LINUX)
         return send_diag(s,bytes,length,seq);
@@ -532,8 +548,17 @@ int64_t nas_netlink_route_sendto(unsigned slot,const uint8_t *bytes,
         return length;
     }
     if((type!=RTM_GETADDR_LINUX && type!=RTM_GETLINK_LINUX) ||
-       !(flags&NLM_F_REQUEST_LINUX))
+       !(flags&NLM_F_REQUEST_LINUX)) {
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+        if(type==RTM_NEWLINK_LINUX) {
+            nas_print("[VOID ROUTE NEWLINK UNSUPPORTED] pid=");
+            nas_dec(s->ep.owner_pid);
+            nas_print(" seq=");nas_dec(seq);
+            nas_print("\n");
+        }
+#endif
         return -EOPNOTSUPP;
+    }
     if(type==RTM_GETADDR_LINUX && msg_len<20)return -EINVAL;
     if(type==RTM_GETLINK_LINUX && msg_len<32) {
         /* musl getifaddrs() sends the valid 20-byte rtgenmsg form of
