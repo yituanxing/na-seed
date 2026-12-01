@@ -389,6 +389,8 @@ jobs:
         env:
           VOID_DIAGNOSTIC_ISOLATE_SERVICE_STORM: '0'
           VOID_ARM64_VENDOR_MESA_AB: '1'
+          # Diagnostic only: preserve strict 120s PASS cutoff and record late recovery as FAILURE.
+          VOID_ARM64_DIAG_LATE_VISUAL: '1'
           VIRGL_LOG_FILE: ${{ github.workspace }}/build/void-xfce/aarch64/virgl-host.log
         shell: bash
         run: |
