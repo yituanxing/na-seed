@@ -186,6 +186,22 @@ if test "${VOID_ARM64_VENDOR_MESA_AB:-0}" = 1; then
     # Guest-only forensic mark. The observer uses the original vendor EGL
     # tool; success criteria remain the real Xfce desktop and GPU pixels.
     sudo touch "$root/etc/naseed-arm64-mesa-egl-probe"
+    # Distinguish a broken Void musl Mesa/GLVND userland from NaSeed's own
+    # kernel ABI *before* a 10-minute native TCG boot. Run the authentic
+    # signed AArch64 eglinfo under Linux qemu-user with the same verified
+    # ISO-derived rootfs and the official GLVND JSON. EGL surfaceless
+    # requires no fake NaSeed GPU or host DRM node.
+    echo VOID_ARM64_HOST_MESA_EGL_PREFLIGHT_BEGIN
+    if sudo env EGL_LOG_LEVEL=debug LIBGL_DEBUG=verbose \
+        __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json \
+        timeout 40 chroot "$root" /usr/bin/qemu-aarch64-static \
+        /usr/bin/eglinfo -p surfaceless > "$work/host-egl-preflight.log" 2>&1; then
+        preflight_rc=0
+    else
+        preflight_rc=$?
+    fi
+    head -100 "$work/host-egl-preflight.log"
+    echo "VOID_ARM64_HOST_MESA_EGL_PREFLIGHT_END rc=$preflight_rc"
     # For this vendor-only A/B, bypass GLVND's implicit filesystem vendor
     # enumeration using GLVND's own documented explicit filename override.
     # This exercises the untouched official Mesa EGL vendor binary directly,
