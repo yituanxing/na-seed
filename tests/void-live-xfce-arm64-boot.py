@@ -100,10 +100,13 @@ firmware = next(Path(p) for p in
 # the published Void distro rootfs, not the guest's desktop applications.
 print("VOID_QEMU_ACCEL_POLICY=tcg (native AArch64 guest on hosted x86)", flush=True)
 # Isolate widespread *real guest* SIGILL on original sshd/ssh-keygen/NetworkManager
-# from older Cortex-A72 optional ISA capabilities.  Do not mutate vendor
+# from older Cortex-A72 optional ISA capabilities. Disable SVE because
+# NaSeed does not yet expose a Linux-compatible SVE/FPSIMD thread ABI;
+# QEMU max would otherwise trap EC=0x19 and kernel-panic at original dbus.
+# Do not mutate vendor
 # executables or suppress any stock service/desktop acceptance.
-arm_cpu = os.environ.get("VOID_ARM64_QEMU_CPU", "max")
-if arm_cpu not in ("max", "cortex-a72"):
+arm_cpu = os.environ.get("VOID_ARM64_QEMU_CPU", "max,sve=off")
+if arm_cpu not in ("max,sve=off", "cortex-a72"):
     raise SystemExit("unsupported diagnostic QEMU CPU model")
 print(f"VOID_ARM64_QEMU_CPU={arm_cpu}", flush=True)
 args = [
