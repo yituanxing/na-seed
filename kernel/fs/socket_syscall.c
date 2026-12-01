@@ -16,6 +16,7 @@
 #include "../mm/usercopy.h"
 #include "../mm/heap.h"
 #include "../panic.h"
+#include "../drivers/serial.h"
 #include "io.h"
 #include "file_ops.h"
 #include "unix_socket.h"
@@ -1320,6 +1321,23 @@ void nas_fs_netlink_receive_start(enum nas_syscall_op op,const uint64_t *args,
         out->result=(uint64_t)-EBADF;return;
     }
     rc=netlink_rx_execute(&current);
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+    /* Report actual recv-before-park semantics for original Void iproute2.
+     * No replay, synthetic reply, errno rewriting or changed acceptance. */
+    static unsigned void_route_recv_trace;
+    if(nas_netlink_core_protocol(current.slot)==0 &&
+       void_route_recv_trace++<96U) {
+        nas_print("[VOID ROUTE RECV] pid=");
+        nas_dec(TASK.pid);
+        nas_print(" slot=");nas_dec(current.slot);
+        nas_print(" errno_or_bytes=");
+        if((int64_t)rc<0) {
+            nas_print("-");nas_dec((uint64_t)(-(int64_t)rc));
+        } else nas_dec(rc);
+        nas_print(" blocking=");nas_dec(!current.nonblocking);
+        nas_print("\n");
+    }
+#endif
     if((int64_t)rc==-EAGAIN && !current.nonblocking) {
         struct nas_netlink_rx_snapshot *owned=nas_heap_alloc(sizeof(*owned));
         if(owned) {
