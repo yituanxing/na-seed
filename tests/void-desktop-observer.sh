@@ -308,8 +308,45 @@ while [ "$n" -lt 160 ]; do
     fi
     n=$((n+1))
     if [ "$n" = 8 ] || [ "$n" = 16 ] || [ "$n" = 24 ] ||
+       [ "$n" = 32 ] || [ "$n" = 40 ] ||
        [ "$n" = 48 ] || [ "$n" = 80 ] || [ "$n" = 120 ]; then
         echo "VOID_DESKTOP_OBSERVER_PROGRESS iteration=$n"
+        # Diagnose intermittent real LightDM -> Xfce X11 authentication
+        # failures. Read-only: do not change any cookie, session, user,
+        # Xorg binary or acceptance condition. Never print cookie bytes.
+        if [ "$n" = 16 ] || [ "$n" = 24 ] || [ "$n" = 32 ] ||
+           [ "$n" = 40 ] || [ "$n" = 48 ]; then
+            echo "VOID_XAUTH_AUDIT_BEGIN iteration=$n"
+            echo "VOID_XAUTH_CURRENT_HOSTNAME=$(hostname 2>/dev/null || :)"
+            if command -v xauth >/dev/null 2>&1; then
+                for authority in /var/run/lightdm/root/:0 /home/anon/.Xauthority; do
+                    if [ -f "$authority" ]; then
+                        stat -c 'VOID_XAUTH_FILE size=%s uid=%u gid=%g mode=%a name=%n' "$authority" 2>&1 || :
+                        xauth -f "$authority" list 2>/dev/null |
+                            awk 'NF >= 2 {print "VOID_XAUTH_RECORD display=" $1 " type=" $2}' || :
+                    else
+                        echo "VOID_XAUTH_FILE_ABSENT name=$authority"
+                    fi
+                done
+                server_cookie=$(xauth -f /var/run/lightdm/root/:0 list 2>/dev/null |
+                    awk '$2=="MIT-MAGIC-COOKIE-1" {print $3; exit}')
+                user_cookie=$(xauth -f /home/anon/.Xauthority list 2>/dev/null |
+                    awk '$2=="MIT-MAGIC-COOKIE-1" {print $3; exit}')
+                if [ -n "$server_cookie" ] && [ -n "$user_cookie" ]; then
+                    if [ "$server_cookie" = "$user_cookie" ]; then
+                        echo VOID_XAUTH_COOKIE_COMPARE=same
+                    else
+                        echo VOID_XAUTH_COOKIE_COMPARE=different
+                    fi
+                else
+                    echo VOID_XAUTH_COOKIE_COMPARE=missing-record
+                fi
+                unset server_cookie user_cookie
+            else
+                echo VOID_XAUTH_ORIGINAL_TOOL_UNAVAILABLE
+            fi
+            echo "VOID_XAUTH_AUDIT_END iteration=$n"
+        fi
         void_original_service_snapshot "iteration-$n"
         sv status lightdm 2>&1
         ps -ef | grep -E 'lightdm|Xorg|xfce|dbus|elogind|udev' 2>&1
