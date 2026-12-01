@@ -19,6 +19,8 @@ NAS_LINUX_BOTH(fchmodat2, 452U)
 NAS_LINUX_BOTH(fchown, 55U)
 NAS_LINUX_BOTH(fchownat, 54U)
 NAS_LINUX_X86(lchown)
+/* Linux x86-64 legacy time(2) is used by glibc time(NULL) without vDSO. */
+NAS_LINUX_X86(time)
 NAS_LINUX_BOTH(clock_gettime, 113U)
 NAS_LINUX_BOTH(clock_getres, 114U)
 NAS_LINUX_BOTH(adjtimex, 171U)

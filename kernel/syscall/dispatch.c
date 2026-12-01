@@ -208,6 +208,21 @@ static uint64_t nas_time_gettimeofday(uint64_t tv,uint64_t tz) {
     }
     return 0;
 }
+/* Linux x86-64 syscall 201, time(time_t *tloc). Original glibc's
+ * time(NULL) needs this path without a vDSO; -ENOSYS gets converted to
+ * (time_t)-1, and original iproute2 then wraps its Netlink request sequence
+ * to zero and can discard a genuine kernel response indefinitely.
+ * Return real validated UTC, never a synthetic fallback wall clock.
+ * The optional LP64 time_t pointer is written before returning the value. */
+static uint64_t nas_time_legacy_seconds(uint64_t tloc) {
+    uint64_t now;
+    if(!nas_time_realtime_ns(&now))return (uint64_t)-EOPNOTSUPP;
+    int64_t seconds=(int64_t)(now/NAS_NSEC_PER_SEC);
+    if(tloc && !nas_user_write_bytes(tloc,(const uint8_t *)&seconds,
+                                     sizeof(seconds)))
+        return (uint64_t)-EFAULT;
+    return (uint64_t)seconds;
+}
 /* Provider-owned completion. A parked syscall's original C stack resumes
  * here; no syscall-number switch, replay, or device policy in scheduler. */
 static uint64_t finish_sleep(struct nas_task *task) {
@@ -748,6 +763,7 @@ uint64_t syscall_dispatch(const uint64_t *args) {
         return nas_process_prlimit(args[1],args[2],args[3],args[4]);
     if (nr == NAS_SC_prctl)
         return nas_process_prctl(args[1],args[2]);
+    if(nr==NAS_SC_time)return nas_time_legacy_seconds(args[1]);
     if(nr==NAS_SC_clock_gettime)
         return nas_time_read_clock(args[1],args[2],false);
     if(nr==NAS_SC_clock_getres)

@@ -20,6 +20,7 @@ enum nas_syscall_op {
     NAS_SC_fchown,
     NAS_SC_fchownat,
     NAS_SC_lchown,
+    NAS_SC_time, /* x86-64 legacy time(2), genuine UTC timestamp */
     NAS_SC_clock_gettime,
     NAS_SC_clock_getres,
     NAS_SC_adjtimex,
