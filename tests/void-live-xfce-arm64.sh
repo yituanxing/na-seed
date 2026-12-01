@@ -152,6 +152,34 @@ if test "${VOID_ARM64_VENDOR_MESA_AB:-0}" = 1; then
         echo "VOID_ARM64_VENDOR_MESA_AB_FAIL: signed vendor mesa-dri still lacks swrast_dri.so"
         exit 1
     fi
+    # Mesa 26.x is loaded into the 2025 publisher ISO's older Wayland ABI.
+    # Real Linux/qemu-user musl loader proved that its libEGL_mesa.so.0
+    # cannot resolve BOTH wl_display_dispatch_queue_timeout and
+    # wl_fixes_interface from the shipped libwayland-client.so.0. This is a
+    # distribution library version mismatch, not a NaSeed GPU protocol bug.
+    # Update only Wayland through the same signed official XBPS repository.
+    # Keep the pristine publisher ISO untouched and this as an explicit
+    # vendor-package A/B variant; never synthesize the missing symbols.
+    echo VOID_ARM64_VENDOR_WAYLAND_ABI_REPAIR_BEGIN
+    sudo chroot "$root" /usr/bin/qemu-aarch64-static /usr/bin/xbps-install \
+         -S -y -R https://repo-default.voidlinux.org/current/aarch64 -u wayland
+    for symbol in wl_display_dispatch_queue_timeout wl_fixes_interface; do
+        if ! readelf -Ws "$root/usr/lib/libwayland-client.so.0" |
+            grep -F " $symbol" >/dev/null; then
+            echo "VOID_ARM64_VENDOR_WAYLAND_ABI_REPAIR_FAIL: unresolved $symbol" >&2
+            exit 1
+        fi
+    done
+    # Fail before any expensive kernel build if a hidden loader relocation
+    # still exists. Exact same musl ld.so used by the guest.
+    vendor_link_audit=$(sudo timeout 30 chroot "$root" /usr/bin/qemu-aarch64-static \
+        /lib/ld-musl-aarch64.so.1 --list /usr/lib/libEGL_mesa.so.0 2>&1)
+    if printf '%s\n' "$vendor_link_audit" | grep -F 'Error relocating' >/dev/null; then
+        printf '%s\n' "$vendor_link_audit" >&2
+        echo VOID_ARM64_VENDOR_MESA_LINK_ABI_FAIL >&2
+        exit 1
+    fi
+    echo VOID_ARM64_VENDOR_MESA_LINK_ABI_PASS
     echo VOID_ARM64_VENDOR_MESA_AB_PASS signed-distribution-mesa-dri-swrast
 else
     echo VOID_ARM64_PUBLISHER_ORIGINAL_PACKAGE_SET_PASS no-xbps-provisioning
