@@ -601,6 +601,67 @@ int64_t nas_netlink_route_sendto(unsigned slot,const uint8_t *bytes,
                 if(read_rc || put_rc)return read_rc ? read_rc:put_rc;
             }
         }
+        /*
+         * Linux RTM_GETLINK without NLM_F_DUMP is a *single-interface*
+         * lookup, not an enumeration. Original Void glibc's iproute2 issues
+         * NLM_F_REQUEST-only requests (observed length=48, flags=1).
+         * A multipart RTM_NEWLINK + NLMSG_DONE incorrectly keeps its
+         * synchronous one-object query waiting for a different completion.
+         *
+         * Match a real kernel-known ifindex or a bounded IFLA_IFNAME. Ignore
+         * unknown well-formed attributes as Linux does, but never create a
+         * fictitious interface or mutate any NIC state.
+         */
+        if((flags&NLM_F_DUMP_LINUX)!=NLM_F_DUMP_LINUX) {
+            if(flags!=NLM_F_REQUEST_LINUX || msg_len<32U)
+                return -EOPNOTSUPP;
+            const uint32_t requested_index=nas_nl_rd32(bytes+20);
+            const char *requested_name=NULL;
+            unsigned requested_name_len=0;
+            for(unsigned off=32U;off<msg_len;) {
+                if(msg_len-off<4U)return -EINVAL;
+                const unsigned attr_len=nas_nl_rd16(bytes+off);
+                const unsigned attr_type=nas_nl_rd16(bytes+off+2U)&0x3fffU;
+                if(attr_len<4U || attr_len>msg_len-off)return -EINVAL;
+                if(attr_type==IFLA_IFNAME_LINUX) {
+                    if(requested_name)return -EINVAL;
+                    requested_name_len=attr_len-4U;
+                    if(!requested_name_len ||
+                       requested_name_len>NAS_LWIP_DEVICE_NAME_MAX ||
+                       bytes[off+attr_len-1U]!=0)
+                        return -EINVAL;
+                    requested_name=(const char *)(bytes+off+4U);
+                }
+                const unsigned aligned=(attr_len+3U)&~3U;
+                if(aligned>msg_len-off)return -EINVAL;
+                off+=aligned;
+            }
+            if(!requested_index && !requested_name)return -EINVAL;
+            unsigned selected=count;
+            for(unsigned i=0;i<count;i++) {
+                if(requested_index && links[i].ifindex!=requested_index)
+                    continue;
+                if(requested_name &&
+                   ((unsigned)strnlen(links[i].name,
+                                     NAS_LWIP_DEVICE_NAME_MAX)+1U!=
+                    requested_name_len ||
+                    strcmp(links[i].name,requested_name)))
+                    continue;
+                selected=i;
+                break;
+            }
+            if(selected==count)return -ENODEV;
+            if(!can_enqueue(s,1U))return -EAGAIN;
+            if(!s->ep.bound) {
+                rc=allocate_port(s,0);
+                if(rc)return rc;
+            }
+            enqueue_link(s,seq,&links[selected],
+                         links[selected].loopback ? NULL:&stats[selected]);
+            /* A singleton reply must NOT claim NLM_F_MULTI or append DONE. */
+            nas_nl_wr16(newest_reply(s)->bytes+6U,0U);
+            return length;
+        }
         if(!can_enqueue(s,count+1U))return -EAGAIN;
         if(!s->ep.bound) {
             rc=allocate_port(s,0);
