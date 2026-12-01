@@ -75,7 +75,7 @@ while [ "$n" -lt 160 ]; do
             for xp in $(pidof Xorg 2>/dev/null); do
                 echo "VOID_ARM64_EGL_XORG_PID=$xp"
                 if [ -r "/proc/$xp/environ" ]; then
-                    tr '\\000' '\\n' <"/proc/$xp/environ" |
+                    tr '\000' '\n' <"/proc/$xp/environ" |
                         grep -E '^(__EGL_|EGL_|LIBGL_|GBM_|MESA_|LD_)' | head -32 || :
                 fi
                 if [ -r "/proc/$xp/maps" ]; then
