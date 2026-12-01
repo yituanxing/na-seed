@@ -202,6 +202,13 @@ if test "${VOID_ARM64_VENDOR_MESA_AB:-0}" = 1; then
     fi
     head -100 "$work/host-egl-preflight.log"
     echo "VOID_ARM64_HOST_MESA_EGL_PREFLIGHT_END rc=$preflight_rc"
+    if test "${VOID_ARM64_MESA_PREFLIGHT_ONLY:-0}" = 1; then
+        # Dedicated short CI lane: no guest GPU and no unrelated full kernel
+        # compilation. This *only* verifies vendor EGL can initialize on a
+        # conventional Linux host using the same signed ARM64 Void packages.
+        echo "VOID_ARM64_HOST_MESA_EGL_FAST_DIAGNOSTIC_DONE rc=$preflight_rc"
+        exit "$preflight_rc"
+    fi
     # For this vendor-only A/B, bypass GLVND's implicit filesystem vendor
     # enumeration using GLVND's own documented explicit filename override.
     # This exercises the untouched official Mesa EGL vendor binary directly,
