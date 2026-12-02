@@ -434,13 +434,15 @@ printf 'root:naseed-ci-only\n' | sudo chroot "$root" /usr/bin/qemu-aarch64-stati
 if [ "${VOID_ARM64_XFWM_VBLANK_AB:-}" = xpresent ] || [ "${VOID_ARM64_XFWM_VBLANK_AB:-}" = off ]; then
     cfg="$root/home/anon/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml"
     sudo mkdir -p "$(dirname "$cfg")"
-    sudo python3 - "$cfg" "${VOID_ARM64_XFWM_VBLANK_AB}" <<'PY_XFWM_VBLANK'
+    sudo python3 - "$cfg" "${VOID_ARM64_XFWM_VBLANK_AB}" "${VOID_ARM64_XFWM_COMPOSITOR_AB:-default}" <<'PY_XFWM_VBLANK'
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 path=Path(sys.argv[1])
 mode=sys.argv[2]
+compositor=sys.argv[3]
 assert mode in ("xpresent", "off")
+assert compositor in ("default", "off")
 if path.exists():
     tree=ET.parse(path)
     channel=tree.getroot()
@@ -459,8 +461,19 @@ if vblank is None:
     vblank=ET.SubElement(general,"property",{"name":"vblank_mode"})
 vblank.set("type","string")
 vblank.set("value",mode)
+# A/B only: disable xfwm4 compositing without changing the signed
+# xfwm4 binary, Xorg, Mesa, KMS, services or screenshot pass criteria.
+# This isolates compositor Damage/Present behaviour from basic X11 drawing.
+if compositor == "off":
+    prop=next((x for x in general.findall("property")
+               if x.get("name")=="use_compositing"),None)
+    if prop is None:
+        prop=ET.SubElement(general,"property",{"name":"use_compositing"})
+    prop.set("type","bool")
+    prop.set("value","false")
 tree.write(path,encoding="utf-8",xml_declaration=True)
 print(f"VOID_ARM64_XFWM_VBLANK_AB_FILE={mode}")
+print(f"VOID_ARM64_XFWM_COMPOSITOR_AB_FILE={compositor}")
 PY_XFWM_VBLANK
     owner=$(stat -c '%u:%g' "$root/home/anon")
     sudo chown "$owner" "$root/home/anon/.config" \
@@ -469,6 +482,7 @@ PY_XFWM_VBLANK
         "$root/home/anon/.config/xfce4/xfconf/xfce-perchannel-xml" "$cfg"
     sudo touch "$root/etc/naseed-arm64-xfwm-vblank-ab"
     echo "VOID_ARM64_XFWM_VBLANK_AB_STAGED=${VOID_ARM64_XFWM_VBLANK_AB}"
+    echo "VOID_ARM64_XFWM_COMPOSITOR_AB_STAGED=${VOID_ARM64_XFWM_COMPOSITOR_AB:-default}"
 fi
 # Controlled no-ptrace A/B: only the test observer's optional invasive
 # thread snapshots are omitted. Stock Xfce, services, required filesystem
