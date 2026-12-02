@@ -244,6 +244,11 @@ struct mount_slot {
     char covered_name[256];
     uint32_t open_refs,child_refs;
     uint64_t device_id;
+    /* Lazily resolved immutable root inode for Linux statx. Resolve once,
+     * not by an ext4 directory read for every userspace statx call. The
+     * mount slot is zeroed on every detach/reuse and remains address-stable. */
+    uint64_t statx_root_ino;
+    bool statx_root_cached;
     /* Genuine owning attachment anchors: these Paths own parent Dentry,
      * covered Dentry and all corresponding ancestor/mount references.
      * No second legacy inode pin exists beside the Dentry owner. A
@@ -582,14 +587,18 @@ int nas_vfs_statx_mount_identity(uint64_t device,uint64_t ino,
     /* nas_vfs_node_device() reports this immutable attachment incarnation.
      * Re-attaching a filesystem never reuses a previously published ID. */
     for(unsigned i=0;i<mount_slots;i++) {
-        const struct mount_slot *slot=mount_slot_at(i);
+        struct mount_slot *slot=mount_slot_at(i);
         if(!slot->used || slot->device_id!=device)continue;
-        struct nas_fs_node root={0};
-        int rc=slot->superblock.type->root(&slot->superblock,&root);
-        if(rc)return rc;
-        if(!root.is_dir || !root.ino)return -EIO;
+        if(!slot->statx_root_cached) {
+            struct nas_fs_node root={0};
+            int rc=slot->superblock.type->root(&slot->superblock,&root);
+            if(rc)return rc;
+            if(!root.is_dir || !root.ino)return -EIO;
+            slot->statx_root_ino=root.ino;
+            slot->statx_root_cached=true;
+        }
         *mount_id=slot->device_id;
-        *is_mount_root=(root.ino==ino);
+        *is_mount_root=(slot->statx_root_ino==ino);
         return 0;
     }
     return -ENOENT; /* Boot CPIO/device synthetic metadata is not a mount. */

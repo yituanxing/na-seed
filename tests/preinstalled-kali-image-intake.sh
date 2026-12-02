@@ -101,7 +101,7 @@ import struct,sys
 with open(sys.argv[1],'rb',buffering=0) as disk:
     disk.seek(1024+0x5c)
     compat,incompat,rocompat=struct.unpack('<III',disk.read(12))
-supported=0x000003d6 # ext4_types.h: FILETYPE|META_BG|EXTENTS|FLEX_BG|64BIT|RECOVER|MMP
+supported=0x000023d6 # ext4_types.h: FILETYPE|META_BG|EXTENTS|FLEX_BG|64BIT|RECOVER|MMP|CSUM_SEED
 unsupported=incompat & ~supported
 print(f'KALI_EXT4_SUPERBLOCK_FLAGS compatible=0x{compat:08x} incompatible=0x{incompat:08x} rocompat=0x{rocompat:08x} upstream_unsupported_incompat=0x{unsupported:08x}')
 if unsupported: print('KALI_UPSTREAM_LWEXT4_UNSUPPORTED_FEATURE_EVIDENCE=1')
