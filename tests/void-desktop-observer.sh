@@ -378,6 +378,49 @@ while [ "$n" -lt 160 ]; do
             fi
             echo "VOID_ORIGINAL_SERVICE_STABILITY_PASS chronyd=$chronyd_after NetworkManager=$network_after"
         fi
+        # Cross-ISA fault isolation: stock x86 Void Xorg explicitly logs
+        # "Adding input device QEMU Virtio Mouse/Keyboard" while the real
+        # ARM64 Void Xorg log has no such records despite two registered
+        # VirtIO-Input MMIO devices. Query the unchanged distro's actual
+        # eudev database, class symlinks and input_id builtin without
+        # installing tags, emitting synthetic uevents or altering Xfce.
+        if [ -f /etc/naseed-arm64-observer-lightweight ]; then
+            echo VOID_ARM64_REAL_INPUT_UDEV_AUDIT_BEGIN
+            for event in 0 1; do
+                dev="/dev/input/event$event"
+                sys="/sys/class/input/event$event"
+                minor=$((64 + event))
+                echo "VOID_ARM64_INPUT_NODE event=$event"
+                ls -l "$dev" "$sys" 2>&1 || :
+                if [ -r "$sys/device/name" ]; then
+                    cat "$sys/device/name" 2>&1 || :
+                fi
+                for cap in ev key rel abs prop; do
+                    if [ -r "$sys/device/capabilities/$cap" ]; then
+                        echo "VOID_ARM64_INPUT_CAP event=$event kind=$cap"
+                        cat "$sys/device/capabilities/$cap" 2>&1 || :
+                    fi
+                done
+                db="/run/udev/data/c13:$minor"
+                if [ -r "$db" ]; then
+                    echo "VOID_ARM64_INPUT_UDEV_DB_PRESENT event=$event"
+                    grep -E '^(E:(ID_INPUT|ID_SEAT|DEVNAME|TAGS)|G:)' "$db" 2>&1 || :
+                else
+                    echo "VOID_ARM64_INPUT_UDEV_DB_ABSENT event=$event"
+                fi
+                if [ -e "$dev" ] && command -v udevadm >/dev/null 2>&1; then
+                    echo "VOID_ARM64_INPUT_UDEV_INFO_BEGIN event=$event"
+                    timeout 8 udevadm info --query=property --name="$dev" 2>&1 |
+                        grep -E '^(ID_INPUT|ID_SEAT|DEVNAME|SUBSYSTEM|DEVPATH|TAGS)=' || :
+                    echo "VOID_ARM64_INPUT_UDEV_INFO_END event=$event"
+                    echo "VOID_ARM64_INPUT_ID_BUILTIN_BEGIN event=$event"
+                    timeout 8 udevadm test-builtin input_id "$sys" 2>&1 |
+                        grep -E 'ID_INPUT|error|Error|Unknown|failed' | head -30 || :
+                    echo "VOID_ARM64_INPUT_ID_BUILTIN_END event=$event"
+                fi
+            done
+            echo VOID_ARM64_REAL_INPUT_UDEV_AUDIT_END
+        fi
         echo VOID_DESKTOP_OBSERVER_PASS_REAL_XFCE_PROCESSES
         ps -ef
         sv status lightdm
