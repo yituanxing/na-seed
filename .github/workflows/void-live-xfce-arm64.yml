@@ -437,6 +437,8 @@ jobs:
           # Controlled vblank=off A/B after xpresent produced a real but late
           # desktop frame. Leave the compositor ON and strict GPU gates intact.
           VOID_ARM64_XFWM_VBLANK_AB: 'off'
+          # Isolate optional ptrace-stop overhead in the existing single-vCPU TCG guest.
+          VOID_ARM64_NO_PTRACE_AB: '1'
           # Diagnostic only: preserve strict 120s PASS cutoff and record late recovery as FAILURE.
           VOID_ARM64_DIAG_LATE_VISUAL: '1'
           VIRGL_LOG_FILE: ${{ github.workspace }}/build/void-xfce/aarch64/virgl-host.log

@@ -126,8 +126,12 @@ while [ "$n" -lt 160 ]; do
         # upstream X11 client from the installed Void desktop, not a synthetic
         # test pattern or altered compositor. Thunar is already installed and
         # its per-user daemon is started by the original Xfce session.
+        if [ -f /etc/naseed-arm64-observer-no-ptrace ]; then
+            echo VOID_ARM64_PTRACE_OBSERVER_AB_SKIPPED=before-thunar
+        fi
         echo VOID_PROCESS_SNAPSHOT_BEFORE_BEGIN
-        if [ -x /usr/local/bin/naseed-stall-snapshot ]; then
+        if [ -x /usr/local/bin/naseed-stall-snapshot ] &&
+           [ ! -f /etc/naseed-arm64-observer-no-ptrace ]; then
             for name in xfwm4 xfdesktop xfce4-panel; do
                 for taskpid in $(pidof "$name" 2>/dev/null); do
                     echo "VOID_PROCESS_SNAPSHOT_BEFORE_TASK name=$name pid=$taskpid"
@@ -235,8 +239,12 @@ while [ "$n" -lt 160 ]; do
             echo VOID_ARM64_XFCONF_PASSIVE_CONTROL_END
         fi
         echo VOID_XFCE_WM_BACKGROUND_DIAG_END
+        if [ -f /etc/naseed-arm64-observer-no-ptrace ]; then
+            echo VOID_ARM64_PTRACE_OBSERVER_AB_SKIPPED=after-thunar
+        fi
         echo VOID_PROCESS_SNAPSHOT_AFTER_BEGIN
-        if [ -x /usr/local/bin/naseed-stall-snapshot ]; then
+        if [ -x /usr/local/bin/naseed-stall-snapshot ] &&
+           [ ! -f /etc/naseed-arm64-observer-no-ptrace ]; then
             for name in xfwm4 xfdesktop xfce4-panel; do
                 for taskpid in $(pidof "$name" 2>/dev/null); do
                     echo "VOID_PROCESS_SNAPSHOT_AFTER_TASK name=$name pid=$taskpid"

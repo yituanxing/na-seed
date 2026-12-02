@@ -470,6 +470,13 @@ PY_XFWM_VBLANK
     sudo touch "$root/etc/naseed-arm64-xfwm-vblank-ab"
     echo "VOID_ARM64_XFWM_VBLANK_AB_STAGED=${VOID_ARM64_XFWM_VBLANK_AB}"
 fi
+# Controlled no-ptrace A/B: only the test observer's optional invasive
+# thread snapshots are omitted. Stock Xfce, services, required filesystem
+# and host GPU spatial-pixel acceptance stay completely unchanged.
+if [ "${VOID_ARM64_NO_PTRACE_AB:-0}" = 1 ]; then
+    sudo touch "$root/etc/naseed-arm64-observer-no-ptrace"
+    echo VOID_ARM64_NO_PTRACE_AB_STAGED=1
+fi
 echo "VOID_VENDOR_XFCE_ROOTFS_PASS: publisher-provided Xfce, runit and LightDM intact"
 # Keep a native ARM64 rescue BusyBox, not the host amd64 executable.
 sudo rm -f "$root/usr/bin/qemu-aarch64-static"
