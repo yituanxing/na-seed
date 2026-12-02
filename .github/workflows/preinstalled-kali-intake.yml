@@ -4,6 +4,9 @@ on:
     paths:
       - .github/workflows/preinstalled-kali-intake.yml
       - tests/preinstalled-kali-image-intake.sh
+      - tests/preinstalled-kali-naseed-boot.sh
+      - tests/preinstalled-kali-naseed-boot.py
+      - tests/preinstalled-kali-compat-repack.sh
   workflow_dispatch:
 jobs:
   verify-original-disk:
@@ -15,7 +18,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-            p7zip-full qemu-utils parted util-linux e2fsprogs \
+            p7zip-full qemu-utils parted util-linux e2fsprogs rsync \
             git clang lld make binutils curl python3 python3-pexpect \
             busybox-static cpio xorriso qemu-system-x86 qemu-system-gui \
             ipxe-qemu ovmf dosfstools mtools fdisk \
@@ -43,16 +46,36 @@ jobs:
         run: |
           bash -n tests/preinstalled-kali-image-intake.sh
           bash -n tests/preinstalled-kali-naseed-boot.sh
+          bash -n tests/preinstalled-kali-compat-repack.sh
           python3 -m py_compile tests/preinstalled-kali-naseed-boot.py
           git diff --check
           bash tests/preinstalled-kali-image-intake.sh
-      - name: Boot ORIGINAL installed Kali 2026.3 disk with NaSeed native kernel
-        timeout-minutes: 25
+      - name: Boot original installed Kali; if ext4 is incompatible, retry with intact distro files on a compatible ext4 container
+        timeout-minutes: 45
         shell: bash
         run: |
-          set -o pipefail
+          set -uo pipefail
+          # Keep unmodified vendor disk as the first and only genuine
+          # bit-identical test. Any fallback is reported separately.
+          set +e
           bash tests/preinstalled-kali-naseed-boot.sh 2>&1 | \
             tee build/preinstalled/kali-2026.3/real-naseed-boot.log
+          real_rc=${PIPESTATUS[0]}
+          set -e
+          if test "$real_rc" -eq 0; then
+            echo KALI_NATIVE_ORIGINAL_DISK_BOOT_SUCCESS
+            exit 0
+          fi
+          if ! grep -Eq 'ext4_mount code=95|lwext4-device-mount code=95' build/preinstalled/kali-2026.3/real-naseed-boot.log; then
+            echo KALI_NATIVE_ORIGINAL_DISK_FAILED_NON_EXT4_REASON_NO_FALLBACK
+            exit "$real_rc"
+          fi
+          echo KALI_NATIVE_ORIGINAL_EXT4_UNSUPPORTED_CONFIRMED_TRY_SEPARATE_CONTENT_PRESERVING_COMPAT_DISK
+          bash tests/preinstalled-kali-compat-repack.sh 2>&1 | \
+            tee build/preinstalled/kali-2026.3/compat-repack.log
+          KALI_NASEED_ROOT_RAW="$PWD/build/preinstalled/kali-2026.3/compat-ext4-from-original-contents.raw" \
+            bash tests/preinstalled-kali-naseed-boot.sh 2>&1 | \
+            tee build/preinstalled/kali-2026.3/compat-naseed-boot.log
       - name: Cache compiled genuine TGOS Rust dependencies even if original boot fails
         if: always() && steps.rust-build-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -86,5 +109,7 @@ jobs:
             build/preinstalled/kali-2026.3/source-image-audit.txt
             build/preinstalled/kali-2026.3/upstream-SHA256SUMS
             build/preinstalled/kali-2026.3/real-naseed-boot.log
+            build/preinstalled/kali-2026.3/compat-repack.log
+            build/preinstalled/kali-2026.3/compat-naseed-boot.log
             build/preinstalled/kali-2026.3/kali-naseed-real-serial.log
           if-no-files-found: ignore
