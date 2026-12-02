@@ -311,11 +311,16 @@ while [ "$n" -lt 160 ]; do
        [ "$n" = 32 ] || [ "$n" = 40 ] ||
        [ "$n" = 48 ] || [ "$n" = 80 ] || [ "$n" = 120 ]; then
         echo "VOID_DESKTOP_OBSERVER_PROGRESS iteration=$n"
-        # Diagnose intermittent real LightDM -> Xfce X11 authentication
-        # failures. Read-only: do not change any cookie, session, user,
-        # Xorg binary or acceptance condition. Never print cookie bytes.
-        if [ "$n" = 16 ] || [ "$n" = 24 ] || [ "$n" = 32 ] ||
-           [ "$n" = 40 ] || [ "$n" = 48 ]; then
+        # Diagnostic-only Xauthority inspection is unusually expensive
+        # under QEMU AArch64 TCG (multiple xauth/awk/hostname subprocesses).
+        # Keep it opt-in to compare real desktop progress without probe
+        # contention. This changes no X11 cookies, original services,
+        # process/pixel acceptance gate or fail-closed visual deadline.
+        # Enable VOID_XAUTH_DIAGNOSTICS=1 explicitly for an auth-debug run.
+        if [ "${VOID_XAUTH_DIAGNOSTICS:-0}" = 1 ] &&
+           { [ "$n" = 16 ] || [ "$n" = 24 ] ||
+             [ "$n" = 32 ] || [ "$n" = 40 ] ||
+             [ "$n" = 48 ]; }; then
             echo "VOID_XAUTH_AUDIT_BEGIN iteration=$n"
             echo "VOID_XAUTH_CURRENT_HOSTNAME=$(hostname 2>/dev/null || :)"
             if command -v xauth >/dev/null 2>&1; then
