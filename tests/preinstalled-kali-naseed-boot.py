@@ -74,6 +74,11 @@ with log.open("w") as archive:
             r"Kernel panic[^\r\n]*[\r\n]+",
             r"\[M1\] entering actual ring 3",
             r"Freezing execution\.",
+            # A kernel-authored exact PID1 syscall trace: once the
+            # original systemd PID1 has entered pause() before any service
+            # exec, a 300-second wait cannot produce a real Xfce desktop.
+            # Preserve all earlier original systemd console diagnostics.
+            r"\\[ORIGINAL_PID1_PAUSE_SYSCALL_RING_BEGIN\\]",
             pexpect.EOF, pexpect.TIMEOUT,
         ]
         deadline = start + 300
@@ -115,6 +120,11 @@ with log.open("w") as archive:
                 print("KALI_NASEED_SYSTEMD_FROZEN_PSEUDOMOUNT_ABI",flush=True)
                 break
             elif index == 7:
+                fatal = ("original systemd PID1 entered pause() before "
+                         "starting any LightDM or Xfce service")
+                print("KALI_NASEED_ORIGINAL_PID1_EARLY_PAUSE_FAIL", flush=True)
+                break
+            elif index == 8:
                 fatal = "QEMU guest serial EOF"
                 break
             if (found["pid1"] and all(found[key] for key in
