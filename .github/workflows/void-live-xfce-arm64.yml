@@ -458,6 +458,9 @@ jobs:
           # Controlled vblank=off A/B after xpresent produced a real but late
           # desktop frame. Leave the compositor ON and strict GPU gates intact.
           VOID_ARM64_XFWM_VBLANK_AB: 'off'
+          # Controlled A/B: keep xfwm4 binary, switch off compositing only.
+          # A PASS here is a diagnostic, not a stock-default Xfce claim.
+          VOID_ARM64_XFWM_COMPOSITOR_AB: 'off'
           # Isolate optional ptrace-stop overhead in the existing single-vCPU TCG guest.
           VOID_ARM64_NO_PTRACE_AB: '1'
           # Controlled incremental A/B: drop only optional EGL and deep-X11 diagnostics.
