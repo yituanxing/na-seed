@@ -283,6 +283,50 @@ jobs:
           diag=r"""
              static unsigned naseed_post_draw = 0;
              unsigned ns_frame = ++naseed_post_draw;
+             /*
+              * Evidence gap in ARM64 black-screen CI:
+              * the first 32 and every 16th draw are already inspected,
+              * but an unsampled front-image draw could be missed. Count
+              * EVERY actual GL draw targeting the KMS front texture.
+              * Original Xorg binds its one 800x600 VirGL BO as texture 4;
+              * verify this identity against the independent
+              * NASEED_POST_SUBMIT_RESOURCE ... bo=1 tex=4 log.
+              * This is host-only read-only inspection, never substitutes
+              * pixels, changes the selected BO, or weakens visual PASS.
+              */
+             {
+                 GLint ns_fb = 0, ns_type = 0, ns_name = 0;
+                 glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &ns_fb);
+                 if (ns_fb &&
+                     glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) ==
+                         GL_FRAMEBUFFER_COMPLETE) {
+                     glGetFramebufferAttachmentParameteriv(
+                         GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                         GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &ns_type);
+                     if (ns_type == GL_TEXTURE)
+                         glGetFramebufferAttachmentParameteriv(
+                             GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                             GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &ns_name);
+                 }
+                 if (ns_type == GL_TEXTURE && ns_name == 4) {
+                     static unsigned ns_front_draws = 0;
+                     ++ns_front_draws;
+                     if (ns_front_draws <= 12u ||
+                         (ns_front_draws % 32u) == 0u) {
+                         GLint ns_program = 0, ns_scissor[4] = {0};
+                         glGetIntegerv(GL_CURRENT_PROGRAM, &ns_program);
+                         glGetIntegerv(GL_SCISSOR_BOX, ns_scissor);
+                         fprintf(stderr,
+                             "NASEED_FRONT_TEXTURE_DRAW count=%u seq=%u "
+                             "fbo=%d texture=%d program=%d "
+                             "scissor=%d,%d,%d,%d\\n",
+                             ns_front_draws, ns_frame, ns_fb, ns_name,
+                             ns_program, ns_scissor[0], ns_scissor[1],
+                             ns_scissor[2], ns_scissor[3]);
+                         fflush(stderr);
+                     }
+                 }
+             }
              if (ns_frame <= 32u || (ns_frame % 16u) == 0u) {
                 GLint draw_fb = 0, current_program = 0;
                 GLint viewport[4] = {0}, scissor[4] = {0};
