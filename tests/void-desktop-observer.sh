@@ -4,6 +4,27 @@
 # and prints diagnostic logs on the physical serial console.
 exec >/dev/console 2>&1
 echo VOID_DESKTOP_OBSERVER_BEGIN
+# Opt-in passive X11 event tracing. Attach once, early, before the Xfce
+# process gate; unlike periodic xwininfo/ptrace this waits for server events.
+# It never supplies visual PASS and it does not modify stock Xfce or Xorg.
+if [ -f /etc/naseed-arm64-x11-event-trace ] && \
+   [ -x /usr/local/bin/naseed-x11-window-probe ]; then
+    (
+        trace_retry=0
+        while [ "$trace_retry" -lt 180 ]; do
+            if [ -S /tmp/.X11-unix/X0 ] && [ -r /home/anon/.Xauthority ]; then
+                echo VOID_X11_EVENT_TRACE_STARTING
+                su -s /bin/sh anon -c 'DISPLAY=:0 XAUTHORITY=/home/anon/.Xauthority timeout 780 /usr/local/bin/naseed-x11-window-probe --watch'
+                echo "VOID_X11_EVENT_TRACE_CHILD_EXIT status=$?"
+                exit 0
+            fi
+            trace_retry=$((trace_retry+1))
+            sleep 3
+        done
+        echo VOID_X11_EVENT_TRACE_NOT_READY
+    ) </dev/null >/dev/console 2>&1 &
+    echo VOID_X11_EVENT_TRACE_MONITOR_LAUNCHED
+fi
 # Regress the original Void install -d failure on /tmp/.ICE-unix:
 # /proc/<pid>/fd/N MUST follow an actual File-backed VFS inode, not
 # chmod the read-only procfs magic-link object itself.
