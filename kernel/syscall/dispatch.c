@@ -539,6 +539,47 @@ uint64_t nas_ptrace_syscall_dispatch(uint64_t *args) {
         return nas_arch_saved_return(original);
     }
     uint64_t result=syscall_dispatch(args);
+#if defined(__x86_64__) && defined(NAS_ENABLE_M191_ALPINE_ROOT)
+    /* Authentic unmodified Kali systemd PID1 enters pause() after closing
+     * its logging FDs. Its existing entry-only syscall ring cannot tell
+     * whether Linux mount/statx/namespace operations actually succeeded.
+     * Capture real, bounded return values on the same live Task/VM before
+     * diagnosing the FIRST fatal pause. This never changes the syscall
+     * result, errno, Linux ABI or any original distribution content. */
+    if(original && nas_current_task==original && original->tgid==1 &&
+       original->state==NAS_TASK_RUNNING) {
+        static unsigned original_pid1_sysret_printed;
+        const uint64_t linux_nr=args[0];
+        const int64_t signed_result=(int64_t)result;
+        if(original_pid1_sysret_printed<240U &&
+           ((signed_result<0 && signed_result>=-4095) ||
+            linux_nr==332U || linux_nr==258U || linux_nr==165U)) {
+            original_pid1_sysret_printed++;
+            nas_print("[ORIGINAL_PID1_SYSRET] nr=");nas_dec(linux_nr);
+            nas_print(" result=");nas_hex(result);
+            nas_print(" a1=");nas_hex(args[1]);
+            nas_print(" a2=");nas_hex(args[2]);
+            nas_print(" a3=");nas_hex(args[3]);
+            /* Read pathname from the real userspace only for syscalls
+             * whose second argument is a pathname. A failed user-memory
+             * read is reported as unavailable, never a guessed path. */
+            if(linux_nr==257U || linux_nr==258U ||
+               linux_nr==262U || linux_nr==332U) {
+                char name[128]={0};
+                bool readable=true;
+                for(unsigned i=0;i<sizeof(name)-1;i++) {
+                    if(!nas_user_read_bytes(args[2]+i,(uint8_t *)&name[i],1)) {
+                        readable=false;break;
+                    }
+                    if(!name[i])break;
+                }
+                nas_print(" path=");
+                nas_print(readable?name:"<unreadable>");
+            }
+            nas_print("\n");
+        }
+    }
+#endif
     /* Temporary cross-ISA diagnostic: identify what upstream Openbox
      * actually reads from fd 6 after publishing EWMH. Filename is copied
      * from its own live user VM only after a successful openat. No syscall
