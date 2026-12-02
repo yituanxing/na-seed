@@ -331,6 +331,19 @@ while [ "$n" -lt 160 ]; do
        [ "$n" = 32 ] || [ "$n" = 40 ] ||
        [ "$n" = 48 ] || [ "$n" = 80 ] || [ "$n" = 120 ]; then
         echo "VOID_DESKTOP_OBSERVER_PROGRESS iteration=$n"
+        # ARM64 TCG runs the real Xfce and all original runit services on a
+        # software-emulated boot CPU. The full early-boot forensic sweep below
+        # spawns dozens of stat/ps/tail/udevadm/xauth processes and competes
+        # with the actual Xorg/xfdesktop renderer for minutes. In the
+        # explicitly opted-in lightweight A/B, keep a cheap PID heartbeat at
+        # each progress milestone. The full original service snapshot and
+        # its 15-second PID-stability assertion STILL execute at desktop
+        # readiness; no publisher service, ABI, GPU or pixel gate is skipped.
+        if [ -f /etc/naseed-arm64-observer-lightweight ]; then
+            cpid=$(pidof chronyd 2>/dev/null || :)
+            npid=$(pidof NetworkManager 2>/dev/null || :)
+            echo "VOID_ARM64_LIGHT_OBSERVER_PROGRESS_AUDIT iteration=$n chronyd=$cpid NetworkManager=$npid"
+        else
         # Diagnostic-only Xauthority inspection is unusually expensive
         # under QEMU AArch64 TCG (multiple xauth/awk/hostname subprocesses).
         # Keep it opt-in to compare real desktop progress without probe
@@ -435,6 +448,7 @@ while [ "$n" -lt 160 ]; do
                 tail -70 "$f"
             fi
         done
+        fi
     fi
     sleep 1
 done
