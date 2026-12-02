@@ -1144,6 +1144,20 @@ uint64_t syscall_dispatch(const uint64_t *args) {
     if (nr == NAS_SC_pause) {
         /* Unlike sigsuspend, pause retains the calling thread's mask.
          * Completion only occurs after a caught, unmasked signal. */
+#if defined(__x86_64__) && defined(NAS_ENABLE_M191_ALPINE_ROOT)
+        /* Original Kali systemd may freeze PID1 here after an earlier
+         * Linux ABI failure, having already closed its log descriptors.
+         * Reuse the kernel's existing bounded REAL Linux syscall ring,
+         * captured at dispatch entry. One diagnostic only: no syscall,
+         * task, service or init behavior is changed by this observer. */
+        static bool native_pid1_pause_dumped;
+        if(TASK.tgid==1 && !native_pid1_pause_dumped) {
+            native_pid1_pause_dumped=true;
+            nas_print("[ORIGINAL_PID1_PAUSE_SYSCALL_RING_BEGIN]\n");
+            nas_x86_debug_recent_syscalls(TASK.pid);
+            nas_print("[ORIGINAL_PID1_PAUSE_SYSCALL_RING_END]\n");
+        }
+#endif
         if(nas_signal_user_pending(&TASK))return (uint64_t)-EINTR;
         return nas_task_block((uint64_t *)(uintptr_t)args,nr,0,0,0,0,
                               finish_sigsuspend);
