@@ -319,7 +319,7 @@ jobs:
                          fprintf(stderr,
                              "NASEED_FRONT_TEXTURE_DRAW count=%u seq=%u "
                              "fbo=%d texture=%d program=%d "
-                             "scissor=%d,%d,%d,%d\\n",
+                             "scissor=%d,%d,%d,%d\n",
                              ns_front_draws, ns_frame, ns_fb, ns_name,
                              ns_program, ns_scissor[0], ns_scissor[1],
                              ns_scissor[2], ns_scissor[3]);
