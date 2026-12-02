@@ -477,6 +477,14 @@ if [ "${VOID_ARM64_NO_PTRACE_AB:-0}" = 1 ]; then
     sudo touch "$root/etc/naseed-arm64-observer-no-ptrace"
     echo VOID_ARM64_NO_PTRACE_AB_STAGED=1
 fi
+# Controlled lightweight-observer A/B: omit only optional vendor EGL probe
+# and deep X11 window introspection during single-vCPU guest startup.
+# Preserve original processes/services, verified filesystem I/O,
+# and strictly measured host GPU screenshot/spatial acceptance.
+if [ "${VOID_ARM64_LIGHT_OBSERVER_AB:-0}" = 1 ]; then
+    sudo touch "$root/etc/naseed-arm64-observer-lightweight"
+    echo VOID_ARM64_LIGHT_OBSERVER_AB_STAGED=1
+fi
 echo "VOID_VENDOR_XFCE_ROOTFS_PASS: publisher-provided Xfce, runit and LightDM intact"
 # Keep a native ARM64 rescue BusyBox, not the host amd64 executable.
 sudo rm -f "$root/usr/bin/qemu-aarch64-static"

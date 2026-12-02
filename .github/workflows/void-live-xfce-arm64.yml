@@ -439,6 +439,8 @@ jobs:
           VOID_ARM64_XFWM_VBLANK_AB: 'off'
           # Isolate optional ptrace-stop overhead in the existing single-vCPU TCG guest.
           VOID_ARM64_NO_PTRACE_AB: '1'
+          # Controlled incremental A/B: drop only optional EGL and deep-X11 diagnostics.
+          VOID_ARM64_LIGHT_OBSERVER_AB: '1'
           # Diagnostic only: preserve strict 120s PASS cutoff and record late recovery as FAILURE.
           VOID_ARM64_DIAG_LATE_VISUAL: '1'
           VIRGL_LOG_FILE: ${{ github.workspace }}/build/void-xfce/aarch64/virgl-host.log

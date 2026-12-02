@@ -70,7 +70,8 @@ while [ "$n" -lt 160 ]; do
         # Run the original distribution's signed Mesa eglinfo against
         # NaSeed's real render node, with the SAME vendor selection as Xorg.
         # Never paint a test pattern, replace LightDM, or adjust pixel gates.
-        if [ -f /etc/naseed-arm64-mesa-egl-probe ]; then
+        if [ -f /etc/naseed-arm64-mesa-egl-probe ] &&
+           [ ! -f /etc/naseed-arm64-observer-lightweight ]; then
             echo VOID_ARM64_EGL_INDEPENDENT_PROBE_BEGIN
             for xp in $(pidof Xorg 2>/dev/null); do
                 echo "VOID_ARM64_EGL_XORG_PID=$xp"
@@ -89,6 +90,9 @@ while [ "$n" -lt 160 ]; do
                 timeout 35 /usr/bin/eglinfo -p gbm 2>&1 |
                 head -115 || :
             echo VOID_ARM64_EGL_INDEPENDENT_PROBE_END
+        fi
+        if [ -f /etc/naseed-arm64-observer-lightweight ]; then
+            echo VOID_ARM64_LIGHT_OBSERVER_SKIPPED=eglinfo-and-deep-x11-probes
         fi
         echo VOID_REAL_X11_WINDOWS_BEGIN
         if command -v xwininfo >/dev/null 2>&1; then
@@ -157,8 +161,12 @@ while [ "$n" -lt 160 ]; do
             done
         fi
         echo VOID_PROCESS_SNAPSHOT_BEFORE_END
+        if [ -f /etc/naseed-arm64-observer-lightweight ]; then
+            echo VOID_ARM64_LIGHT_OBSERVER_SKIPPED=deep-tree-before-thunar
+        fi
         echo VOID_X11_TREE_BEFORE_THUNAR_BEGIN
-        if [ -x /usr/local/bin/naseed-x11-window-probe ]; then
+        if [ -x /usr/local/bin/naseed-x11-window-probe ] &&
+           [ ! -f /etc/naseed-arm64-observer-lightweight ]; then
             su -s /bin/sh anon -c 'DISPLAY=:0 XAUTHORITY=/home/anon/.Xauthority timeout 28 /usr/local/bin/naseed-x11-window-probe' 2>&1 || echo VOID_X11_TREE_BEFORE_THUNAR_ERROR
         fi
         echo VOID_X11_TREE_BEFORE_THUNAR_END
@@ -270,8 +278,12 @@ while [ "$n" -lt 160 ]; do
             done
         fi
         echo VOID_PROCESS_SNAPSHOT_AFTER_END
+        if [ -f /etc/naseed-arm64-observer-lightweight ]; then
+            echo VOID_ARM64_LIGHT_OBSERVER_SKIPPED=deep-tree-after-thunar
+        fi
         echo VOID_X11_TREE_AFTER_THUNAR_BEGIN
-        if [ -x /usr/local/bin/naseed-x11-window-probe ]; then
+        if [ -x /usr/local/bin/naseed-x11-window-probe ] &&
+           [ ! -f /etc/naseed-arm64-observer-lightweight ]; then
             su -s /bin/sh anon -c 'DISPLAY=:0 XAUTHORITY=/home/anon/.Xauthority timeout 28 /usr/local/bin/naseed-x11-window-probe' 2>&1 || echo VOID_X11_TREE_AFTER_THUNAR_ERROR
         fi
         echo VOID_X11_TREE_AFTER_THUNAR_END
