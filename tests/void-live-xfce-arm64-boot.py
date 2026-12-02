@@ -120,9 +120,17 @@ arm_cpu = os.environ.get("VOID_ARM64_QEMU_CPU", "cortex-a72")
 if arm_cpu not in ("max,sve=off", "cortex-a72"):
     raise SystemExit("unsupported diagnostic QEMU CPU model")
 print(f"VOID_ARM64_QEMU_CPU={arm_cpu}", flush=True)
+# Controlled TCG scheduling A/B. Two AArch64 vCPUs + multi-threaded TCG
+# test whether the original single-vCPU guest starves desktop X11/GL
+# presentation. Not a production kernel change or weaker screenshot gate.
+smp = int(os.environ.get("VOID_ARM64_TCG_SMP_AB", "1"))
+if smp not in (1, 2):
+    raise SystemExit("VOID_ARM64_TCG_SMP_AB must be 1 or 2")
+accel = f"tcg,tb-size={tb_mib}" + (",thread=multi" if smp == 2 else "")
+print(f"VOID_ARM64_TCG_SMP_AB={smp} accel={accel}", flush=True)
 args = [
-    "-accel", f"tcg,tb-size={tb_mib}",
-    "-m", "3072M", "-smp", "1", "-M", "virt", "-cpu", arm_cpu,
+    "-accel", accel,
+    "-m", "3072M", "-smp", str(smp), "-M", "virt", "-cpu", arm_cpu,
     "-global", "virtio-mmio.force-legacy=false",
     "-display", "sdl,gl=on",
     "-monitor", f"unix:{monitor_path},server,nowait",

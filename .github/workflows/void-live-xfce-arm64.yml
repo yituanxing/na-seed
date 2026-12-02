@@ -462,6 +462,8 @@ jobs:
           VOID_ARM64_NO_PTRACE_AB: '1'
           # Controlled incremental A/B: drop only optional EGL and deep-X11 diagnostics.
           VOID_ARM64_LIGHT_OBSERVER_AB: '1'
+          # Controlled CPU-scheduling A/B: 2 guest vCPUs with MTTCG, same display gates.
+          VOID_ARM64_TCG_SMP_AB: '2'
           # Diagnostic only: preserve strict 120s PASS cutoff and record late recovery as FAILURE.
           VOID_ARM64_DIAG_LATE_VISUAL: '1'
           VIRGL_LOG_FILE: ${{ github.workspace }}/build/void-xfce/aarch64/virgl-host.log
