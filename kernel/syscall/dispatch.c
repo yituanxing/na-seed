@@ -576,6 +576,30 @@ uint64_t nas_ptrace_syscall_dispatch(uint64_t *args) {
                 nas_print(" path=");
                 nas_print(readable?name:"<unreadable>");
             }
+            if(linux_nr==165U) {
+                /* systemd's first fatal mount may fail even though its
+                 * earlier statx(/sys) succeeded. Report the ORIGINAL
+                 * mount(2) strings instead of three opaque user pointers.
+                 * No mount behaviour, outcome, userspace policy or task
+                 * ordering is changed by this bounded one-time audit. */
+                const uint64_t pointers[3]={args[1],args[2],args[3]};
+                const char *const labels[3]={"source","target","fstype"};
+                for(unsigned field=0;field<3;field++) {
+                    char name[96]={0};
+                    bool readable=pointers[field]!=0;
+                    if(readable)for(unsigned i=0;i<sizeof(name)-1;i++) {
+                        if(!nas_user_read_bytes(pointers[field]+i,
+                                                (uint8_t *)&name[i],1)) {
+                            readable=false;break;
+                        }
+                        if(!name[i])break;
+                    }
+                    nas_print(" ");nas_print(labels[field]);nas_print("=");
+                    nas_print(!pointers[field]?"<null>":
+                              readable?name:"<unreadable>");
+                }
+                nas_print(" flags=");nas_hex(args[4]);
+            }
             nas_print("\n");
         }
     }
