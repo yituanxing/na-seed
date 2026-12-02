@@ -69,6 +69,20 @@ void_original_service_snapshot() {
     done
     echo "VOID_ORIGINAL_SERVICE_SNAPSHOT_END stage=$snapshot_stage"
 }
+# Runit's original supervisor owns authoritative daemon identity. A
+# transient pidof failure under heavy guest load must not claim that a
+# daemon died when 'sv status' still shows the SAME living process.
+# This remains fail-closed: demand an active runit PID, stable identity,
+# and real kernel kill(pid,0) liveness at both observation boundaries.
+void_original_service_live_pid() {
+    service_name=$1
+    service_status=$(sv status "$service_name" 2>/dev/null) || return 1
+    service_pid=$(printf '%s\n' "$service_status" |
+        sed -n 's/^run: [^:]*: (pid \([0-9][0-9]*\)).*/\\1/p' | head -1)
+    [ -n "$service_pid" ] || return 1
+    kill -0 "$service_pid" 2>/dev/null || return 1
+    printf '%s\n' "$service_pid"
+}
 n=0
 stable=0
 # The real stock Xorg takes 70+ guest seconds under QEMU before LightDM
@@ -326,12 +340,12 @@ while [ "$n" -lt 160 ]; do
         void_original_service_snapshot desktop-ready
         if [ -L /etc/runit/runsvdir/default/chronyd ] &&
            [ -L /etc/runit/runsvdir/default/NetworkManager ]; then
-            chronyd_before=$(pidof chronyd 2>/dev/null | awk '{print $1}')
-            network_before=$(pidof NetworkManager 2>/dev/null | awk '{print $1}')
-            echo "VOID_ORIGINAL_SERVICE_STABILITY_BEGIN chronyd=$chronyd_before NetworkManager=$network_before"
+            chronyd_before=$(void_original_service_live_pid chronyd || :)
+            network_before=$(void_original_service_live_pid NetworkManager || :)
+            echo "VOID_ORIGINAL_SERVICE_STABILITY_BEGIN chronyd=$chronyd_before NetworkManager=$network_before source=runit-supervisor+kill0"
             sleep 15
-            chronyd_after=$(pidof chronyd 2>/dev/null | awk '{print $1}')
-            network_after=$(pidof NetworkManager 2>/dev/null | awk '{print $1}')
+            chronyd_after=$(void_original_service_live_pid chronyd || :)
+            network_after=$(void_original_service_live_pid NetworkManager || :)
             void_original_service_snapshot stability-check
             if [ -z "$chronyd_before" ] || [ -z "$network_before" ] ||
                [ "$chronyd_before" != "$chronyd_after" ] ||
