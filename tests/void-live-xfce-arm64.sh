@@ -431,14 +431,16 @@ printf 'root:naseed-ci-only\n' | sudo chroot "$root" /usr/bin/qemu-aarch64-stati
 # Preserve the original xfwm4 binary, other publisher services and entire
 # strict KMS+SDL visual gate. This is an explicitly MODIFIED user preference
 # and must never be represented as pristine original Void acceptance.
-if [ "${VOID_ARM64_XFWM_VBLANK_AB:-}" = xpresent ]; then
+if [ "${VOID_ARM64_XFWM_VBLANK_AB:-}" = xpresent ] || [ "${VOID_ARM64_XFWM_VBLANK_AB:-}" = off ]; then
     cfg="$root/home/anon/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml"
     sudo mkdir -p "$(dirname "$cfg")"
-    sudo python3 - "$cfg" <<'PY_XFWM_VBLANK'
+    sudo python3 - "$cfg" "${VOID_ARM64_XFWM_VBLANK_AB}" <<'PY_XFWM_VBLANK'
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 path=Path(sys.argv[1])
+mode=sys.argv[2]
+assert mode in ("xpresent", "off")
 if path.exists():
     tree=ET.parse(path)
     channel=tree.getroot()
@@ -456,17 +458,17 @@ vblank=next((x for x in general.findall("property")
 if vblank is None:
     vblank=ET.SubElement(general,"property",{"name":"vblank_mode"})
 vblank.set("type","string")
-vblank.set("value","xpresent")
+vblank.set("value",mode)
 tree.write(path,encoding="utf-8",xml_declaration=True)
-print("VOID_ARM64_XFWM_VBLANK_AB_FILE=xpresent")
+print(f"VOID_ARM64_XFWM_VBLANK_AB_FILE={mode}")
 PY_XFWM_VBLANK
     owner=$(stat -c '%u:%g' "$root/home/anon")
     sudo chown "$owner" "$root/home/anon/.config" \
         "$root/home/anon/.config/xfce4" \
         "$root/home/anon/.config/xfce4/xfconf" \
         "$root/home/anon/.config/xfce4/xfconf/xfce-perchannel-xml" "$cfg"
-    sudo touch "$root/etc/naseed-arm64-xfwm-xpresent-ab"
-    echo VOID_ARM64_XFWM_XPRESENT_AB_STAGED
+    sudo touch "$root/etc/naseed-arm64-xfwm-vblank-ab"
+    echo "VOID_ARM64_XFWM_VBLANK_AB_STAGED=${VOID_ARM64_XFWM_VBLANK_AB}"
 fi
 echo "VOID_VENDOR_XFCE_ROOTFS_PASS: publisher-provided Xfce, runit and LightDM intact"
 # Keep a native ARM64 rescue BusyBox, not the host amd64 executable.
