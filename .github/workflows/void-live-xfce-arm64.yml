@@ -476,6 +476,10 @@ jobs:
           VOID_ARM64_TCG_SMP_AB: '1'
           # Diagnostic only: preserve strict 120s PASS cutoff and record late recovery as FAILURE.
           VOID_ARM64_DIAG_LATE_VISUAL: '1'
+          # Controlled A/B: real virtio-mouse movement prevents stock Xfce
+          # screensaver idle blanking during slow ARM64 TCG first render.
+          # Never disables the original saver or weakens real pixel gating.
+          VOID_ARM64_REAL_INPUT_AB: '1'
           # Event-driven and read-only root X11 MapNotify/CreateNotify timeline.
           # No ptrace/polling, no desktop or strict pixel gate relaxation.
           VOID_ARM64_X11_EVENT_TRACE_AB: '1'
