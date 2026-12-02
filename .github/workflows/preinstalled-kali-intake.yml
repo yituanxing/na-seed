@@ -1,0 +1,31 @@
+name: Preinstalled Kali Xfce QEMU image compatibility intake
+on:
+  pull_request:
+    paths:
+      - .github/workflows/preinstalled-kali-intake.yml
+      - tests/preinstalled-kali-image-intake.sh
+  workflow_dispatch:
+jobs:
+  verify-original-disk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install image inspection utilities
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            p7zip-full qemu-utils libguestfs-tools
+      - name: Audit official installed Kali 2026.3 Xfce QCOW2
+        run: |
+          bash -n tests/preinstalled-kali-image-intake.sh
+          bash tests/preinstalled-kali-image-intake.sh
+      - name: Preserve factual source-image audit
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: preinstalled-kali-qcow2-intake
+          path: |
+            build/preinstalled/kali-2026.3/source-image-audit.txt
+            build/preinstalled/kali-2026.3/upstream-SHA256SUMS
+          if-no-files-found: ignore
