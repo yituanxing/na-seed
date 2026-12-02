@@ -66,7 +66,7 @@ test -f "$compat_mount/usr/share/xsessions/xfce.desktop"
 if grep -q '^kali:' "$compat_mount/etc/passwd" && \
    test -d "$compat_mount/etc/lightdm"; then
   sudo mkdir -p "$compat_mount/etc/lightdm/lightdm.conf.d"
-  printf '[Seat:*]\\nautologin-user=kali\\nautologin-user-timeout=0\\nautologin-session=xfce\\n' | \
+  printf '[Seat:*]\nautologin-user=kali\nautologin-user-timeout=0\nautologin-session=xfce\n' | \
     sudo tee "$compat_mount/etc/lightdm/lightdm.conf.d/99-naseed-ci-automatic-login.conf" >/dev/null
   echo KALI_COMPAT_LAB_LIGHTDM_AUTOLOGIN_CONFIG_ADDED=1
 else
