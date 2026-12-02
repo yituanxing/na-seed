@@ -476,6 +476,9 @@ jobs:
           VOID_ARM64_TCG_SMP_AB: '1'
           # Diagnostic only: preserve strict 120s PASS cutoff and record late recovery as FAILURE.
           VOID_ARM64_DIAG_LATE_VISUAL: '1'
+          # Event-driven and read-only root X11 MapNotify/CreateNotify timeline.
+          # No ptrace/polling, no desktop or strict pixel gate relaxation.
+          VOID_ARM64_X11_EVENT_TRACE_AB: '1'
           VIRGL_LOG_FILE: ${{ github.workspace }}/build/void-xfce/aarch64/virgl-host.log
         shell: bash
         run: |
