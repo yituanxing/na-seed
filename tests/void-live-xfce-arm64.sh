@@ -503,6 +503,12 @@ if [ "${VOID_ARM64_LIGHT_OBSERVER_AB:-0}" = 1 ]; then
     sudo touch "$root/etc/naseed-arm64-observer-lightweight"
     echo VOID_ARM64_LIGHT_OBSERVER_AB_STAGED=1
 fi
+# Isolated passive X11 root event monitor: runs only on opt-in ARM64 CI.
+# Original guest/Xfce binaries and strict GPU screenshot criteria are unchanged.
+if [ "${VOID_ARM64_X11_EVENT_TRACE_AB:-0}" = 1 ]; then
+    sudo touch "$root/etc/naseed-arm64-x11-event-trace"
+    echo VOID_ARM64_X11_EVENT_TRACE_AB_STAGED=1
+fi
 echo "VOID_VENDOR_XFCE_ROOTFS_PASS: publisher-provided Xfce, runit and LightDM intact"
 # Keep a native ARM64 rescue BusyBox, not the host amd64 executable.
 sudo rm -f "$root/usr/bin/qemu-aarch64-static"
