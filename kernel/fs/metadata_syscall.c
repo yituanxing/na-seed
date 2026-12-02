@@ -658,8 +658,9 @@ static uint64_t write_linux_statx(const struct nas_linux_stat *st,
      * /proc, /sys and /dev are genuinely attached. */
     uint64_t mount_id=0;
     bool mount_root=false;
-    int mrc=nas_vfs_statx_mount_identity(st->dev,st->ino,
-                                         &mount_id,&mount_root);
+    int mrc=(st->dev && st->ino) ?
+        nas_vfs_statx_mount_identity(st->dev,st->ino,
+                                     &mount_id,&mount_root) : -ENOENT;
     if(mrc && mrc!=-ENOENT)return (uint64_t)(int64_t)mrc;
     if(!mrc) {
         sx.mask|=0x1000U; /* STATX_MNT_ID, actual VFS attachment ID. */

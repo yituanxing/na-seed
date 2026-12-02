@@ -72,6 +72,8 @@ with log.open("w") as archive:
             r"\[EXEC\] replaced process with lwext4 ELF: [^\r\n]*[\r\n]+",
             r"\[FAIL\] [^\r\n]*[\r\n]+",
             r"Kernel panic[^\r\n]*[\r\n]+",
+            r"\[M1\] entering actual ring 3",
+            r"Freezing execution\.",
             pexpect.EOF, pexpect.TIMEOUT,
         ]
         deadline = start + 300
@@ -102,6 +104,17 @@ with log.open("w") as archive:
                 print("KALI_NASEED_REAL_KERNEL_FATAL=" + fatal, flush=True)
                 break
             elif index == 5:
+                # The boot selected /sbin/init from the real ext4 root;
+                # NaSeed has now actually transferred to user mode.  This
+                # is stronger than a pathname probe but does not claim
+                # systemd service startup or a complete graphical session.
+                found["pid1"] = True
+                print("KALI_NASEED_ORIGINAL_PID1_ENTERED_RING3",flush=True)
+            elif index == 6:
+                fatal = "original systemd PID1 froze during required mount ABI setup"
+                print("KALI_NASEED_SYSTEMD_FROZEN_PSEUDOMOUNT_ABI",flush=True)
+                break
+            elif index == 7:
                 fatal = "QEMU guest serial EOF"
                 break
             if (found["pid1"] and all(found[key] for key in
