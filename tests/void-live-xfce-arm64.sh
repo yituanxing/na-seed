@@ -442,7 +442,7 @@ path=Path(sys.argv[1])
 mode=sys.argv[2]
 compositor=sys.argv[3]
 assert mode in ("xpresent", "off")
-assert compositor in ("default", "off")
+assert compositor in ("default", "on", "off")
 if path.exists():
     tree=ET.parse(path)
     channel=tree.getroot()
@@ -464,16 +464,20 @@ vblank.set("value",mode)
 # A/B only: disable xfwm4 compositing without changing the signed
 # xfwm4 binary, Xorg, Mesa, KMS, services or screenshot pass criteria.
 # This isolates compositor Damage/Present behaviour from basic X11 drawing.
-if compositor == "off":
+if compositor in ("on", "off"):
     prop=next((x for x in general.findall("property")
                if x.get("name")=="use_compositing"),None)
     if prop is None:
         prop=ET.SubElement(general,"property",{"name":"use_compositing"})
     prop.set("type","bool")
-    prop.set("value","false")
+    prop.set("value","true" if compositor=="on" else "false")
 tree.write(path,encoding="utf-8",xml_declaration=True)
 print(f"VOID_ARM64_XFWM_VBLANK_AB_FILE={mode}")
 print(f"VOID_ARM64_XFWM_COMPOSITOR_AB_FILE={compositor}")
+prop=next((x for x in general.findall("property")
+           if x.get("name")=="use_compositing"), None)
+print("VOID_ARM64_XFWM_COMPOSITOR_STAGED_VALUE="+
+      (prop.get("value","missing") if prop is not None else "absent"))
 PY_XFWM_VBLANK
     owner=$(stat -c '%u:%g' "$root/home/anon")
     sudo chown "$owner" "$root/home/anon/.config" \
