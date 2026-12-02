@@ -7,6 +7,7 @@ host/GPU pixels in later acceptance work. This pilot identifies first ABI
 boot failure and prints a concise milestone timeline.
 """
 import os
+import importlib.util
 import pathlib
 import pexpect
 import re
@@ -49,7 +50,9 @@ class Tee:
         sys.stdout.flush()
 
 found = {"native_kernel": False, "pid1": False, "xfwm4": False,
-         "xfdesktop": False, "panel": False, "lightdm": False}
+         "xfdesktop": False, "panel": False, "lightdm": False,
+         "xorg": False, "session": False}
+visual_pass = False
 fatal = ""
 start = time.monotonic()
 log = work / "kali-naseed-real-serial.log"
@@ -88,7 +91,8 @@ with log.open("w") as archive:
                     if not found["pid1"]:
                         print(f"KALI_NASEED_ORIGINAL_INIT_EXEC_OBSERVED at_seconds={time.monotonic()-start:.1f}", flush=True)
                     found["pid1"] = True
-                for key, name in (("xfwm4","xfwm4"),("xfdesktop","xfdesktop"),
+                for key, name in (("xorg","xorg"),("session","xfce4-session"),
+                                  ("xfwm4","xfwm4"),("xfdesktop","xfdesktop"),
                                   ("panel","xfce4-panel"),("lightdm","lightdm")):
                     if name in lower:
                         found[key] = True
@@ -99,6 +103,17 @@ with log.open("w") as archive:
                 break
             elif index == 5:
                 fatal = "QEMU guest serial EOF"
+                break
+            if (found["pid1"] and all(found[key] for key in
+                    ("xorg","session","xfwm4","xfdesktop","panel","lightdm"))):
+                print("KALI_NASEED_REAL_ORIGINAL_XFCE_PROCESS_GATE_PASS",flush=True)
+                mod = pathlib.Path(__file__).with_name(
+                    "preinstalled-kali-visual-gate.py")
+                spec = importlib.util.spec_from_file_location(
+                    "naseed_kali_visual_gate",mod)
+                visual = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(visual)
+                visual_pass = visual.validate(work,guest,log)
                 break
         print("KALI_NASEED_BOOT_MILESTONES " +
               " ".join(f"{key}={int(value)}" for key,value in found.items()) +
@@ -113,9 +128,11 @@ if not found["native_kernel"]:
     raise SystemExit("KALI_NASEED_NATIVE_BOOT_FAILED: no genuine NaSeed kernel signal")
 if not found["pid1"]:
     raise SystemExit("KALI_NASEED_ORIGINAL_PID1_NOT_CONFIRMED: preserve serial for ABI diagnosis")
-# Deliberately fail closed until full ORIGINAL Xfce process and authentic
-# framebuffer visual assertions are implemented. Reaching PID1 is progress,
-# not the requested complete desktop compatibility result.
-if not all(found[k] for k in ("xfwm4","xfdesktop","panel","lightdm")):
-    raise SystemExit("KALI_NASEED_DESKTOP_NOT_YET_CONFIRMED: original session process gate incomplete")
-raise SystemExit("KALI_NASEED_DESKTOP_NOT_YET_VERIFIED: genuine GPU pixel gate pending")
+# Keep process gate and GPU real-pixel gate independent. An original
+# greeter, partial window, or mere ELF execution NEVER grants desktop PASS.
+if not all(found[k] for k in
+           ("xorg","session","xfwm4","xfdesktop","panel","lightdm")):
+    raise SystemExit("KALI_NASEED_DESKTOP_PROCESS_GATE_FAILED: original Xfce incomplete")
+if not visual_pass:
+    raise SystemExit("KALI_NASEED_DESKTOP_REAL_GPU_VISUAL_GATE_FAILED")
+print("KALI_NASEED_ORIGINAL_XFCE_FULL_DESKTOP_PASS",flush=True)
