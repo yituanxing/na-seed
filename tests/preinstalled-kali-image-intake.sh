@@ -8,7 +8,7 @@ mkdir -p "$work"
 work=$(realpath "$work")
 release=2026.3
 filename="kali-linux-${release}-qemu-amd64.7z"
-mirror="https://archive.kali.org/kali-images/${release}"
+mirror="https://archive.kali.org/kali-images/kali-${release}"
 expected="6a73c8496064cc5e6b26a82084b7a7e6d0aea92047e555af34a9208fd430bae8"
 report="$work/source-image-audit.txt"
 exec > >(tee "$report") 2>&1
