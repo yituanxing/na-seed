@@ -6,13 +6,19 @@
 set -Eeuo pipefail
 work="${1:-build/preinstalled/kali-2026.3}"
 work=$(realpath "$work")
-raw="$work/original-kali-raw.img"
-test -s "$raw" || { echo KALI_NASEED_ORIGINAL_RAW_MISSING; exit 1; }
+raw="${KALI_NASEED_ROOT_RAW:-$work/original-kali-raw.img}"
+raw=$(realpath "$raw")
+test -s "$raw" || { echo KALI_NASEED_ROOT_RAW_MISSING; exit 1; }
+if test "$raw" = "$work/original-kali-raw.img"; then
+    echo KALI_NASEED_BOOT_SOURCE=pristine-original-vendor-disk
+else
+    echo KALI_NASEED_BOOT_SOURCE=original-vendor-content-repacked-compat-ext4
+fi
 # Preserve untouched published disk bytes on every boot.
 overlay="$work/naseed-boot-disposable.qcow2"
 rm -f "$overlay"
 qemu-img create -f qcow2 -F raw -b "$raw" "$overlay"
-echo KALI_NASEED_ORIGINAL_DISK_PRESERVED_DISPOSABLE_OVERLAY=1
+echo KALI_NASEED_READONLY_BASE_PRESERVED_DISPOSABLE_OVERLAY=1
 # Exactly the same tested x86 NaSeed kernel features/boot protocol used
 # by the original Void musl + glibc desktop lanes; no Kali-specific ABI hacks.
 out="$work/naseed-kernel"
