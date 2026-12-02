@@ -32,7 +32,7 @@ cp /bin/busybox "$rescue/bin/busybox"
 (cd "$rescue" && find . -print | LC_ALL=C sort | \
  cpio -o -H newc --quiet --owner=0:0) >"$work/rescue.cpio"
 cp "$work/rescue.cpio" "$out/iso/boot/rootfs.cpio"
-printf 'timeout: 0\n/NaSeed\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: naseed.argv=/sbin/init\n    module_path: boot():/boot/rootfs.cpio\n' \
+printf 'timeout: 0\n/NaSeed\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: naseed.argv=/sbin/init --log-target=console --log-level=debug\n    module_path: boot():/boot/rootfs.cpio\n' \
  >"$out/iso/boot/limine/limine.conf"
 xorriso -as mkisofs -R -r -J \
  --efi-boot boot/limine/limine-uefi-cd.bin --efi-boot-part \
