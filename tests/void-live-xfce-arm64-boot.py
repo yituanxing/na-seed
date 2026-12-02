@@ -198,6 +198,20 @@ def monitor_screen(sock, stage):
         raise RuntimeError(f"invalid QEMU RGB frame: {width}x{height}, {len(pixels)} bytes")
     return pixels, width, height
 
+def arm64_idle_mouse_activity(sock, movement):
+    """Send genuine QEMU virtio-mouse input so stock Xfce can reset its own
+    inactivity timer. Never edit vendor screensaver/power settings, inject
+    pixels or count this host input as visual acceptance."""
+    sock.sendall(f"mouse_move {movement} 0\n".encode("ascii"))
+    reply = monitor_read_prompt(sock).decode("utf-8", "replace")
+    if ("unknown command" in reply.lower() or "invalid" in reply.lower() or
+            "error" in reply.lower()):
+        raise RuntimeError("QEMU HMP rejected original virtio-mouse event: "
+                           + reply[-200:])
+    print(f"VOID_ARM64_REAL_VIRTIO_MOUSE_ACTIVITY_SENT dx={movement}",
+          flush=True)
+
+
 def sample_changed(reference, current):
     # Sample complete pixels. A mode switch must not turn a blank image into
     # a pass: the resulting guest image still needs genuine color diversity.
@@ -361,6 +375,19 @@ with (work / "void-serial.log").open("w") as log:
         # black screen. Never allow this switch to weaken full-desktop PASS.
         diagnostic_late_observe = os.environ.get("VOID_ARM64_DIAG_LATE_VISUAL", "0") == "1"
         strict_window_expired = False
+        # A first genuine Void Xfce framebuffer may take >10 minutes of
+        # host time on single-vCPU ARM64 TCG. The ORIGINAL xfce4-screensaver
+        # and xfce4-power-manager remain active, and their own idle blanking
+        # must not be mistaken for a broken GPU scanout. Controlled A/B:
+        # generate ordinary physical input through the existing virtio-mouse,
+        # exactly as a person testing this desktop would do. No guest
+        # binaries, policies, display settings or PASS criteria are changed.
+        keep_guest_awake = os.environ.get("VOID_ARM64_REAL_INPUT_AB", "0") == "1"
+        next_mouse_activity = time.monotonic() if keep_guest_awake else float("inf")
+        mouse_activity_count = 0
+        if keep_guest_awake:
+            print("VOID_ARM64_REAL_INPUT_IDLE_AB_ENABLED "
+                  "method=QEMU-HMP-virtio-mouse cadence_seconds=45", flush=True)
         # Enforce hard real elapsed-time bounds. Counting serial events as
         # seconds is unsound: a genuine Mesa command burst may produce many
         # EXECBUFFER markers in a few milliseconds on ARM64 QEMU TCG.
@@ -372,6 +399,11 @@ with (work / "void-serial.log").open("w") as log:
                     f"wall-clock bound; front_gpu_attempt="
                     f"{first_sustained_front_gpu_attempt}; "
                     f"best_scanout={best_scanout}")
+            if now >= next_mouse_activity:
+                arm64_idle_mouse_activity(
+                    monitor, 6 if (mouse_activity_count % 2 == 0) else -6)
+                mouse_activity_count += 1
+                next_mouse_activity = time.monotonic() + 45
             if guest_capture_supported and attempt == 0:
                 try:
                     guest_frame, guest_w, guest_h = monitor_screen(monitor, "void-desktop-guest")
