@@ -345,22 +345,33 @@ with (work / "void-serial.log").open("w") as log:
         # A completely blank guest retains the original 120-second cutoff.
         first_real_viewport_attempt = None
         first_genuine_progress_attempt = None
+        first_genuine_progress_time = None
         first_sustained_front_gpu_attempt = None
+        first_sustained_front_gpu_time = None
+        visual_started = time.monotonic()
         # Bound a REAL late-starting front-render by guest GPU work rather
         # than time since the shell/process gate. An idle GPU still uses
         # the original strict cutoff; no dummy frame or service override
         # can extend the pass window.
-        front_gpu_settle_attempts = 78
+        front_gpu_settle_seconds = 135
+        maximum_visual_seconds = 600
         # Diagnostic A/B only: extend observation AFTER the unchanged strict
         # window fails. Any late recovery remains a test FAILURE, but gets
         # its own log marker instead of being misclassified as a permanent
         # black screen. Never allow this switch to weaken full-desktop PASS.
         diagnostic_late_observe = os.environ.get("VOID_ARM64_DIAG_LATE_VISUAL", "0") == "1"
         strict_window_expired = False
-        # Absolute bound prevents a hung display from running forever.
-        # This cap is larger solely to permit a late but proven real front
-        # buffer to render and map its original panel/wallpaper.
-        for attempt in range(220):
+        # Enforce hard real elapsed-time bounds. Counting serial events as
+        # seconds is unsound: a genuine Mesa command burst may produce many
+        # EXECBUFFER markers in a few milliseconds on ARM64 QEMU TCG.
+        for attempt in range(4000):
+            now = time.monotonic()
+            if now - visual_started >= maximum_visual_seconds:
+                raise RuntimeError(
+                    "full Xfce pixel acceptance exceeded hard 600s "
+                    f"wall-clock bound; front_gpu_attempt="
+                    f"{first_sustained_front_gpu_attempt}; "
+                    f"best_scanout={best_scanout}")
             if guest_capture_supported and attempt == 0:
                 try:
                     guest_frame, guest_w, guest_h = monitor_screen(monitor, "void-desktop-guest")
@@ -396,6 +407,7 @@ with (work / "void-serial.log").open("w") as log:
                     int(guest.match.group(i)) for i in range(1, 3))
                 if kms_submits >= 2 and first_sustained_front_gpu_attempt is None:
                     first_sustained_front_gpu_attempt = attempt
+                    first_sustained_front_gpu_time = time.monotonic()
                     # A process-only visual deadline cannot reject a GPU
                     # that demonstrably JUST started drawing the front BO.
                     # This changes ONLY the bounded observation clock,
@@ -406,7 +418,7 @@ with (work / "void-serial.log").open("w") as log:
                         strict_window_expired = False
                     print(f"VOID_ARM64_FIRST_SUSTAINED_FRONT_GPU_DRAW attempt={attempt} "
                           f"submits={submits} kms_submits={kms_submits} "
-                          f"gpu_settle_deadline_attempt={attempt + front_gpu_settle_attempts}",
+                          f"gpu_settle_seconds={front_gpu_settle_seconds}",
                           flush=True)
             if matched == 0:
                 fb, samples, colors, nonblack, checksum, presented = (
@@ -450,6 +462,7 @@ with (work / "void-serial.log").open("w") as log:
                             guest_area >= 0.04 and guest_regions >= 3 and
                             guest_columns >= 3):
                         first_genuine_progress_attempt = attempt
+                        first_genuine_progress_time = time.monotonic()
                         print(f"VOID_ARM64_FIRST_GENUINE_PROGRESS attempt={attempt} "
                               f"colors={host_colors} changed={host_changed} "
                               f"area={guest_area:.3f} deadline_attempt={attempt + 60}",
@@ -476,22 +489,27 @@ with (work / "void-serial.log").open("w") as log:
             # least twice. The initial setup submit (kms_submits=1) is
             # frequently followed by minutes without a drawn front plane,
             # so it must NOT extend a completely blank run.
-            if first_sustained_front_gpu_attempt is not None:
-                if attempt >= first_sustained_front_gpu_attempt + front_gpu_settle_attempts:
+            if first_sustained_front_gpu_time is not None:
+                if time.monotonic() - first_sustained_front_gpu_time >= front_gpu_settle_seconds:
                     raise RuntimeError(
                         "original Mesa rendered the KMS front buffer but "
                         "full genuine Xfce pixels did not appear inside "
-                        f"bounded front-GPU settling window; front_attempt="
-                        f"{first_sustained_front_gpu_attempt}; "
+                        f"bounded {front_gpu_settle_seconds}s real-time settling "
+                        f"window; front_attempt={first_sustained_front_gpu_attempt}; "
                         f"best_scanout={best_scanout}")
                 continue
-            if (attempt >= 59 and
-                    (first_genuine_progress_attempt is None or
-                     attempt - first_genuine_progress_attempt >= 60)):
-                if diagnostic_late_observe and attempt < 119:
+            visual_elapsed = time.monotonic() - visual_started
+            if (visual_elapsed >= 120 and
+                    (first_genuine_progress_time is None or
+                     time.monotonic() - first_genuine_progress_time >= 120)):
+                if diagnostic_late_observe and visual_elapsed < 240:
                     if not strict_window_expired:
                         strict_window_expired = True
-                        print(f"VOID_ARM64_STRICT_VISUAL_WINDOW_FAILED attempt={attempt} first_actual_frame={first_real_viewport_attempt} best_scanout={best_scanout}; observing 120 further bounded attempts without granting PASS",
+                        print(f"VOID_ARM64_PROCESS_ONLY_WINDOW_EXPIRED attempt={attempt} "
+                              f"elapsed_s={visual_elapsed:.1f} "
+                              f"first_actual_frame={first_real_viewport_attempt} "
+                              f"best_scanout={best_scanout}; diagnostic-only extra 120s "
+                              "unless genuine KMS front drawing begins",
                               flush=True)
                     continue
                 raise RuntimeError(
