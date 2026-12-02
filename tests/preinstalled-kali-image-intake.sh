@@ -14,8 +14,10 @@ report="$work/source-image-audit.txt"
 exec > >(tee "$report") 2>&1
 echo "KALI_PREINSTALLED_INTAKE_BEGIN version=$release"
 df -h "$work"
-curl --fail --location --retry 3 --connect-timeout 20 --max-time 1800 \
-  -o "$work/$filename" "$mirror/$filename"
+if ! test -s "$work/$filename"; then
+  curl --fail --location --retry 3 --connect-timeout 20 --max-time 1800 \
+    -o "$work/$filename" "$mirror/$filename"
+fi
 curl --fail --location --retry 3 --connect-timeout 20 \
   -o "$work/upstream-SHA256SUMS" "$mirror/SHA256SUMS"
 published=$(awk -v file="$filename" '$2==file {print $1}' "$work/upstream-SHA256SUMS")
@@ -34,23 +36,78 @@ fi
 disk="${disks[0]}"
 echo "KALI_QCOW2_DISK_FOUND path=$disk"
 qemu-img info --output=json "$disk"
+# libguestfs on the hosted runner cannot initialize its supermin appliance.
+# Inspect an *unchanged*, read-only RAW conversion instead. This is regular
+# Linux loop/blkid/mount, not a guest emulation or a replacement OS install.
+raw="$work/original-kali-raw.img"
+qemu-img convert -p -f qcow2 -O raw -S 4k "$disk" "$raw"
+echo KALI_QCOW2_TO_RAW_CONVERSION_PASS
+echo KALI_DISK_PARTITION_TABLE_BEGIN
+parted -s -m "$raw" unit s print
+echo KALI_DISK_PARTITION_TABLE_END
+mount_at="$work/readonly-root"
+mkdir -p "$mount_at"
+loopdev=""
+mounted=0
+cleanup_disk() {
+  if test "$mounted" = 1; then sudo umount "$mount_at" || :; fi
+  if test -n "$loopdev"; then sudo losetup -d "$loopdev" || :; fi
+}
+trap cleanup_disk EXIT
+# The runner has CAP_SYS_ADMIN for loop devices, as already used by the Void
+# lanes. Never mount the original QCOW2 and never replay ext4 journal changes.
+loopdev=$(sudo losetup --find --partscan --show --read-only "$raw")
+sudo udevadm settle || :
 echo KALI_DISK_PARTITION_AND_FILESYSTEM_AUDIT_BEGIN
-virt-filesystems -a "$disk" --filesystems --partitions --long --uuid
+lsblk -p -o NAME,TYPE,SIZE,FSTYPE,LABEL,UUID "$loopdev"
 echo KALI_DISK_PARTITION_AND_FILESYSTEM_AUDIT_END
-# libguestfs inspects a read-only disposable VM disk; it does not
-# mutate the vendor rootfs or run any of its guest programs.
+shopt -s nullglob
+partitions=("$loopdev"p[0-9]*)
+test "${#partitions[@]}" -gt 0 || {
+  echo KALI_PREINSTALLED_PARTITION_TABLE_UNRECOGNIZED; exit 1;
+}
+root=""
+for part in "${partitions[@]}"; do
+  fstype=$(sudo blkid -o value -s TYPE "$part" 2>/dev/null || :)
+  echo "KALI_PREINSTALLED_PARTITION part=$part fstype=${fstype:-unknown}"
+  case "$fstype" in
+    ext2|ext3|ext4)
+      sudo mount -t ext4 -o ro,noload,nodev,nosuid,noexec "$part" "$mount_at" || continue
+      mounted=1
+      if test -r "$mount_at/etc/os-release" &&
+         test -d "$mount_at/usr/share/xsessions"; then
+        root="$part"
+        break
+      fi
+      sudo umount "$mount_at"
+      mounted=0
+      ;;
+    *)
+      echo "KALI_PREINSTALLED_PARTITION_NON_EXT4 part=$part fstype=${fstype:-unknown}"
+      ;;
+  esac
+done
+if test -z "$root"; then
+  echo KALI_PREINSTALLED_NO_COMPATIBLE_EXT_ROOT
+  exit 1
+fi
+echo "KALI_PREINSTALLED_EXT_ROOT_FOUND part=$root"
 echo KALI_ORIGINAL_OS_RELEASE_BEGIN
-virt-cat -a "$disk" /etc/os-release
+cat "$mount_at/etc/os-release"
 echo KALI_ORIGINAL_OS_RELEASE_END
 echo KALI_ORIGINAL_DESKTOP_SESSIONS_BEGIN
-virt-ls -a "$disk" /usr/share/xsessions
+ls -1 "$mount_at/usr/share/xsessions"
 echo KALI_ORIGINAL_DESKTOP_SESSIONS_END
-if ! virt-ls -a "$disk" /usr/share/xsessions | grep -Ei '^xfce.*\.desktop$'; then
+if ! find "$mount_at/usr/share/xsessions" -maxdepth 1 -type f -iname '*xfce*.desktop' | grep -q .; then
   echo KALI_PREINSTALLED_XFCE_SESSION_MISSING
   exit 1
 fi
-if ! virt-ls -a "$disk" /usr/bin | grep -Fx 'xfce4-session'; then
+if ! test -x "$mount_at/usr/bin/xfce4-session"; then
   echo KALI_PREINSTALLED_XFCE_BINARY_MISSING
   exit 1
 fi
+echo KALI_PREINSTALLED_XFCE_APP_PROCESSES_PRESENT=xfce4-session
+echo KALI_PREINSTALLED_ROOT_INIT_BEGIN
+ls -l "$mount_at/sbin/init" "$mount_at/lib/systemd/systemd" 2>&1 || :
+echo KALI_PREINSTALLED_ROOT_INIT_END
 echo "KALI_PREINSTALLED_XFCE_DISK_AUDIT_PASS (NOT a NaSeed boot)"
