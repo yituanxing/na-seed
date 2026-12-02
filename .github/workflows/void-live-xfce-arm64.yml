@@ -459,12 +459,11 @@ jobs:
           # disables compositing only in a disposable ARM64 diagnostic rootfs.
           # Keep the original xfwm4 binary and strict GPU gates intact.
           VOID_ARM64_XFWM_VBLANK_AB: 'off'
-          # Paired control for the two finished compositor-OFF runs
-          # 46812986204 and 46813023095. Preserve vblank=off, no ptrace,
-          # lightweight observer, two TCG CPUs and strict real-screen gate.
-          # "default" writes no use_compositing preference: keep original
-          # publisher xfwm4 compositor configuration intact.
-          VOID_ARM64_XFWM_COMPOSITOR_AB: 'default'
+          # Explicit compositor ON control against the two previous OFF runs
+          # 46812986204 and 46813023095, to avoid an ambiguous inherited
+          # xfwm4 setting. Keep vblank=off, no ptrace, lightweight observer,
+          # two TCG CPUs and the strict original real-screen gate unchanged.
+          VOID_ARM64_XFWM_COMPOSITOR_AB: 'on'
           # Isolate optional ptrace-stop overhead in the existing single-vCPU TCG guest.
           VOID_ARM64_NO_PTRACE_AB: '1'
           # Controlled incremental A/B: drop only optional EGL and deep-X11 diagnostics.
