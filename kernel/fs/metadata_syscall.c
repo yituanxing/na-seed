@@ -650,7 +650,23 @@ static uint32_t linux_dev_minor(uint64_t dev) {
 static uint64_t write_linux_statx(const struct nas_linux_stat *st,
                                   uint64_t destination) {
     struct nas_linux_statx sx={0};
-    sx.mask=0x7ffU; /* STATX_BASIC_STATS, BTime deliberately unavailable. */
+    sx.mask=0x7ffU; /* STATX_BASIC_STATS; no fictitious birth time. */
+    /* systemd >=260 asks for STATX_ATTR_MOUNT_ROOT to distinguish real
+     * VFS mount roots. Returning zero supported-attribute bits is not
+     * equivalent to reporting 'not a mount root': xstatx_full() rejects
+     * that as EUNATCH, freezing the original systemd PID1 even though
+     * /proc, /sys and /dev are genuinely attached. */
+    uint64_t mount_id=0;
+    bool mount_root=false;
+    int mrc=nas_vfs_statx_mount_identity(st->dev,st->ino,
+                                         &mount_id,&mount_root);
+    if(mrc && mrc!=-ENOENT)return (uint64_t)(int64_t)mrc;
+    if(!mrc) {
+        sx.mask|=0x1000U; /* STATX_MNT_ID, actual VFS attachment ID. */
+        sx.mnt_id=mount_id;
+        sx.attributes_mask|=0x2000ULL; /* STATX_ATTR_MOUNT_ROOT */
+        if(mount_root)sx.attributes|=0x2000ULL;
+    }
     sx.blksize=(uint32_t)st->blksize;
     sx.nlink=(uint32_t)st->nlink;
     sx.uid=st->uid;sx.gid=st->gid;

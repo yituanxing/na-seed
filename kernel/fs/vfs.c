@@ -573,6 +573,27 @@ int nas_vfs_create_anonymous(const struct nas_vfs_type *type,uint64_t mode,
     }
     return found_mount ? -EROFS:-ENODEV;
 }
+int nas_vfs_statx_mount_identity(uint64_t device,uint64_t ino,
+                                 uint64_t *mount_id,bool *is_mount_root) {
+    if(!device || !ino || !mount_id || !is_mount_root)return -EINVAL;
+    *mount_id=0;
+    *is_mount_root=false;
+    ensure_defaults();
+    /* nas_vfs_node_device() reports this immutable attachment incarnation.
+     * Re-attaching a filesystem never reuses a previously published ID. */
+    for(unsigned i=0;i<mount_slots;i++) {
+        const struct mount_slot *slot=mount_slot_at(i);
+        if(!slot->used || slot->device_id!=device)continue;
+        struct nas_fs_node root={0};
+        int rc=slot->superblock.type->root(&slot->superblock,&root);
+        if(rc)return rc;
+        if(!root.is_dir || !root.ino)return -EIO;
+        *mount_id=slot->device_id;
+        *is_mount_root=(root.ino==ino);
+        return 0;
+    }
+    return -ENOENT; /* Boot CPIO/device synthetic metadata is not a mount. */
+}
 int nas_vfs_mount_snapshot(unsigned ordinal,
                            struct nas_vfs_mount_snapshot *out) {
     if(!out)return -EINVAL;

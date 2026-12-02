@@ -243,6 +243,12 @@ struct nas_vfs_mount_snapshot {
  * All strings are copied and remain caller-owned after this returns. */
 int nas_vfs_mount_snapshot(unsigned ordinal,
                            struct nas_vfs_mount_snapshot *out);
+/* Translate a real mounted inode's VFS device incarnation to Linux statx
+ * mount identity and STATX_ATTR_MOUNT_ROOT. No guessed path prefixes or
+ * matching bare inode numbers across separate superblocks. -ENOENT means
+ * unmounted bootstrap metadata has no mount relationship to advertise. */
+int nas_vfs_statx_mount_identity(uint64_t device,uint64_t ino,
+                                 uint64_t *mount_id,bool *is_mount_root);
 /* Remount the existing root attachment through its real provider. This
  * changes the live superblock, not a second mount or an alias. */
 int nas_vfs_remount_root(const char *linux_fstype,bool read_only);
