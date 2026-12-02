@@ -102,11 +102,20 @@ if ! find "$mount_at/usr/share/xsessions" -maxdepth 1 -type f -iname '*xfce*.des
   echo KALI_PREINSTALLED_XFCE_SESSION_MISSING
   exit 1
 fi
-if ! test -x "$mount_at/usr/bin/xfce4-session"; then
+# This audit deliberately uses -o noexec on the pristine vendor root.
+# access(X_OK) can reject an otherwise executable file on that mount.
+# Verify the actual on-disk regular file and ELF mode bits instead.
+if ! test -f "$mount_at/usr/bin/xfce4-session"; then
   echo KALI_PREINSTALLED_XFCE_BINARY_MISSING
+  ls -l "$mount_at/usr/bin/xfce4-session" || :
   exit 1
 fi
-echo KALI_PREINSTALLED_XFCE_APP_PROCESSES_PRESENT=xfce4-session
+xfce_mode=$(stat -Lc '%a' "$mount_at/usr/bin/xfce4-session")
+if (( (8#$xfce_mode & 0111) == 0 )); then
+  echo "KALI_PREINSTALLED_XFCE_BINARY_NOT_EXECUTABLE_ON_DISK mode=$xfce_mode"
+  exit 1
+fi
+echo "KALI_PREINSTALLED_XFCE_BINARY_VERIFIED mode=$xfce_mode"
 echo KALI_PREINSTALLED_ROOT_INIT_BEGIN
 ls -l "$mount_at/sbin/init" "$mount_at/lib/systemd/systemd" 2>&1 || :
 echo KALI_PREINSTALLED_ROOT_INIT_END
