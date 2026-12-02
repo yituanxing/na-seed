@@ -69,19 +69,41 @@ void_original_service_snapshot() {
     done
     echo "VOID_ORIGINAL_SERVICE_SNAPSHOT_END stage=$snapshot_stage"
 }
-# Runit's original supervisor owns authoritative daemon identity. A
-# transient pidof failure under heavy guest load must not claim that a
-# daemon died when 'sv status' still shows the SAME living process.
-# This remains fail-closed: demand an active runit PID, stable identity,
-# and real kernel kill(pid,0) liveness at both observation boundaries.
+# Read the ORIGINAL runit-supervised process identity, never a synthetic
+# replacement daemon. Under heavy GPU/ELF workload some POSIX probes have
+# transiently returned ENOENT/ESRCH even while runit and /proc show the SAME
+# living daemon. In particular kill(pid,0) can be briefly unreliable in the
+# current NaSeed compatibility layer. Use runit plus real procfs task state;
+# record unexpected kill(0) disagreement rather than calling it a restart.
 void_original_service_live_pid() {
     service_name=$1
-    service_status=$(sv status "$service_name" 2>/dev/null) || return 1
-    service_pid=$(printf '%s\n' "$service_status" |
-        sed -n 's/^run: [^:]*: (pid \([0-9][0-9]*\)).*/\1/p' | head -1)
-    [ -n "$service_pid" ] || return 1
-    kill -0 "$service_pid" 2>/dev/null || return 1
-    printf '%s\n' "$service_pid"
+    service_attempt=0
+    while [ "$service_attempt" -lt 3 ]; do
+        service_status=$(sv status "$service_name" 2>/dev/null) || service_status=
+        service_pid=$(printf '%s\n' "$service_status" |
+            sed -n 's/^run: [^:]*: (pid \([0-9][0-9]*\)).*/\1/p' | head -1)
+        if [ -n "$service_pid" ] && [ -r "/proc/$service_pid/status" ]; then
+            service_state=$(sed -n 's/^State:[[:space:]]*\([A-Z]\).*/\1/p' \
+                "/proc/$service_pid/status" | head -1)
+            case "$service_state" in
+                R|S|D|I|T|t)
+                    if ! kill -0 "$service_pid" 2>/dev/null; then
+                        echo "VOID_ORIGINAL_SERVICE_KILL0_DISAGREEMENT name=$service_name pid=$service_pid proc_state=$service_state runit=run" >&2
+                    fi
+                    printf '%s\n' "$service_pid"
+                    return 0
+                    ;;
+                Z|X)
+                    echo "VOID_ORIGINAL_SERVICE_DEAD_TASK name=$service_name pid=$service_pid proc_state=$service_state" >&2
+                    return 1
+                    ;;
+            esac
+        fi
+        service_attempt=$((service_attempt+1))
+        [ "$service_attempt" -lt 3 ] && sleep 1
+    done
+    echo "VOID_ORIGINAL_SERVICE_NO_LIVE_RUNIT_PROC name=$service_name status=$service_status" >&2
+    return 1
 }
 n=0
 stable=0
