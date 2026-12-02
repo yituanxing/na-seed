@@ -78,7 +78,7 @@ void_original_service_live_pid() {
     service_name=$1
     service_status=$(sv status "$service_name" 2>/dev/null) || return 1
     service_pid=$(printf '%s\n' "$service_status" |
-        sed -n 's/^run: [^:]*: (pid \([0-9][0-9]*\)).*/\\1/p' | head -1)
+        sed -n 's/^run: [^:]*: (pid \([0-9][0-9]*\)).*/\1/p' | head -1)
     [ -n "$service_pid" ] || return 1
     kill -0 "$service_pid" 2>/dev/null || return 1
     printf '%s\n' "$service_pid"
