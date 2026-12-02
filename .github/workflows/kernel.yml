@@ -51,7 +51,15 @@ jobs:
           key: ${{ steps.apt-cache.outputs.cache-primary-key }}
       - name: Validate shell entry points
         run: |
-          for script in scripts/*.sh tests/*.sh; do sh -n "$script"; done
+          # Syntax-check each script with its declared interpreter. The
+          # preinstalled Kali intake uses Bash process substitution/arrays;
+          # forcing dash on a #!/usr/bin/env bash script falsely fails CI.
+          for script in scripts/*.sh tests/*.sh; do
+            case "$(head -n 1 "$script")" in
+              *bash*) bash -n "$script" ;;
+              *) sh -n "$script" ;;
+            esac
+          done
       - name: Build kernel
         run: make ARCH=${{ matrix.arch }} kernel
       - name: Build native DT VirtIO variant
