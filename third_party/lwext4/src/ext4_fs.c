@@ -502,20 +502,6 @@ static ext4_fsblk_t ext4_fs_get_descriptor_block(struct ext4_sblock *s,
  * @param bg   Block group to compute checksum for
  * @return Checksum value
  */
-/* Linux ext4 INCOMPAT_CSUM_SEED (0x2000) stores a fixed CRC32C seed in
- * the superblock. Use it instead of recalculating the seed from the UUID;
- * changing a filesystem UUID must not invalidate existing metadata CRCs.
- * The old UUID-derived path remains byte-for-byte equivalent otherwise. */
-#if CONFIG_META_CSUM_ENABLE
-static uint32_t ext4_fs_metadata_csum_seed(struct ext4_sblock *sb)
-{
-	if (ext4_sb_feature_incom(sb, EXT4_FINCOM_CSUM_SEED))
-		return ext4_get32(sb, checksum_seed);
-	return ext4_crc32c(EXT4_CRC32_INIT, sb->uuid,
-			  sizeof(sb->uuid));
-}
-#endif
-
 static uint16_t ext4_fs_bg_checksum(struct ext4_sblock *sb, uint32_t bgid,
 				    struct ext4_bgroup *bg)
 {
@@ -533,7 +519,7 @@ static uint16_t ext4_fs_bg_checksum(struct ext4_sblock *sb, uint32_t bgid,
 		bg->checksum = 0;
 
 		/* First calculate crc32 checksum against fs uuid */
-		checksum = ext4_fs_metadata_csum_seed(sb);
+		checksum = ext4_sb_metadata_csum_seed(sb);
 		/* Then calculate crc32 checksum against bgid */
 		checksum = ext4_crc32c(checksum, &le32_bgid, sizeof(bgid));
 		/* Finally calculate crc32 checksum against block_group_desc */
@@ -694,7 +680,7 @@ static uint32_t ext4_fs_inode_checksum(struct ext4_inode_ref *inode_ref)
 		ext4_inode_set_csum(sb, inode_ref->inode, 0);
 
 		/* First calculate crc32 checksum against fs uuid */
-		checksum = ext4_fs_metadata_csum_seed(sb);
+		checksum = ext4_sb_metadata_csum_seed(sb);
 		/* Then calculate crc32 checksum against inode number
 		 * and inode generation */
 		checksum = ext4_crc32c(checksum, &ino_index, sizeof(ino_index));

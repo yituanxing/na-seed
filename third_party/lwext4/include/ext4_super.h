@@ -50,6 +50,10 @@ extern "C" {
 #include <ext4_types.h>
 #include <ext4_misc.h>
 
+/* Linux ext4 INCOMPAT_CSUM_SEED: share the on-disk fixed CRC32C seed
+ * across all filesystem metadata; JBD2 checksums use separate rules. */
+uint32_t ext4_sb_metadata_csum_seed(struct ext4_sblock *s);
+
 /**@brief   Blocks count get stored in superblock.
  * @param   s superblock descriptor
  * @return  count of blocks*/
