@@ -426,6 +426,48 @@ sudo sed -i '3i /bin/sh /root/naseed-void-desktop-observer.sh \&' "$root/etc/run
 # Stage a deterministic lab password for the ORIGINAL Void login/PAM chain.
 # Do not bypass agetty, login, or LightDM authentication.
 printf 'root:naseed-ci-only\n' | sudo chroot "$root" /usr/bin/qemu-aarch64-static /usr/bin/chpasswd
+# Controlled Xfwm4 compositor A/B: reports of real VirGL + Xfce black
+# screens identify GLX-vblank as a separate failure from GPU rendering.
+# Preserve the original xfwm4 binary, other publisher services and entire
+# strict KMS+SDL visual gate. This is an explicitly MODIFIED user preference
+# and must never be represented as pristine original Void acceptance.
+if [ "${VOID_ARM64_XFWM_VBLANK_AB:-}" = xpresent ]; then
+    cfg="$root/home/anon/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml"
+    sudo mkdir -p "$(dirname "$cfg")"
+    sudo python3 - "$cfg" <<'PY_XFWM_VBLANK'
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+path=Path(sys.argv[1])
+if path.exists():
+    tree=ET.parse(path)
+    channel=tree.getroot()
+    if channel.tag!="channel" or channel.get("name")!="xfwm4":
+        raise SystemExit("unexpected preexisting xfwm4 user channel; refuse overlay")
+else:
+    channel=ET.Element("channel", {"name":"xfwm4", "version":"1.0"})
+    tree=ET.ElementTree(channel)
+general=next((x for x in channel.findall("property")
+              if x.get("name")=="general"),None)
+if general is None:
+    general=ET.SubElement(channel,"property",{"name":"general","type":"empty"})
+vblank=next((x for x in general.findall("property")
+             if x.get("name")=="vblank_mode"),None)
+if vblank is None:
+    vblank=ET.SubElement(general,"property",{"name":"vblank_mode"})
+vblank.set("type","string")
+vblank.set("value","xpresent")
+tree.write(path,encoding="utf-8",xml_declaration=True)
+print("VOID_ARM64_XFWM_VBLANK_AB_FILE=xpresent")
+PY_XFWM_VBLANK
+    owner=$(stat -c '%u:%g' "$root/home/anon")
+    sudo chown "$owner" "$root/home/anon/.config" \
+        "$root/home/anon/.config/xfce4" \
+        "$root/home/anon/.config/xfce4/xfconf" \
+        "$root/home/anon/.config/xfce4/xfconf/xfce-perchannel-xml" "$cfg"
+    sudo touch "$root/etc/naseed-arm64-xfwm-xpresent-ab"
+    echo VOID_ARM64_XFWM_XPRESENT_AB_STAGED
+fi
 echo "VOID_VENDOR_XFCE_ROOTFS_PASS: publisher-provided Xfce, runit and LightDM intact"
 # Keep a native ARM64 rescue BusyBox, not the host amd64 executable.
 sudo rm -f "$root/usr/bin/qemu-aarch64-static"
