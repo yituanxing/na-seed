@@ -61,18 +61,26 @@ with log.open("w") as archive:
         # Real native kernel diagnostics and original binaries, never a host
         # process or a generated synthetic PASS marker.
         patterns = [
-            r"\[M[0-9]+[^\r\n]*",
-            r"\[EXEC\] replaced process with lwext4 ELF: [^\r\n]*",
+            # Must catch real physical-root failures immediately: an early
+            # generic M191 prefix match otherwise consumes the error line
+            # before a full ext4 error can be classified.
+            r"\[M191 ROOT FAIL\] [^\r\n]*[\r\n]+",
+            r"\[BOOT\] memory map entries=",
+            r"\[EXEC\] replaced process with lwext4 ELF: [^\r\n]*[\r\n]+",
             r"\[FAIL\] [^\r\n]*[\r\n]+",
-            r"Kernel panic[^\r\n]*",
+            r"Kernel panic[^\r\n]*[\r\n]+",
             pexpect.EOF, pexpect.TIMEOUT,
         ]
         deadline = start + 300
         while time.monotonic() < deadline:
             index = guest.expect(patterns, timeout=min(12, max(1,deadline-time.monotonic())))
             if index == 0:
-                found["native_kernel"] = True
+                fatal = guest.match.group(0).strip()
+                print("KALI_NASEED_REAL_ROOT_MOUNT_ERROR=" + fatal, flush=True)
+                break
             elif index == 1:
+                found["native_kernel"] = True
+            elif index == 2:
                 entry = guest.match.group(0)
                 lower = entry.lower()
                 if ("/sbin/init" in lower or "/lib/systemd/systemd" in lower
@@ -85,11 +93,11 @@ with log.open("w") as archive:
                     if name in lower:
                         found[key] = True
                         print(f"KALI_NASEED_REAL_PROCESS_EXEC name={name} at_seconds={time.monotonic()-start:.1f}", flush=True)
-            elif index in (2, 3):
+            elif index in (3, 4):
                 fatal = guest.match.group(0)
                 print("KALI_NASEED_REAL_KERNEL_FATAL=" + fatal, flush=True)
                 break
-            elif index == 4:
+            elif index == 5:
                 fatal = "QEMU guest serial EOF"
                 break
         print("KALI_NASEED_BOOT_MILESTONES " +
