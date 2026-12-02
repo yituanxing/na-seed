@@ -11,15 +11,36 @@ jobs:
     timeout-minutes: 80
     steps:
       - uses: actions/checkout@v4
-      - name: Install image inspection utilities
+      - name: Install minimal host disk-inspection utilities
         run: |
           sudo apt-get update -qq
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-            p7zip-full qemu-utils libguestfs-tools
+            p7zip-full qemu-utils parted util-linux e2fsprogs
+      - name: Restore SHA-pinned original Kali archive
+        id: original-archive-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: build/preinstalled/kali-2026.3/kali-linux-2026.3-qemu-amd64.7z
+          key: original-kali-2026.3-qemu-amd64-6a73c849-v1
       - name: Audit official installed Kali 2026.3 Xfce QCOW2
         run: |
           bash -n tests/preinstalled-kali-image-intake.sh
           bash tests/preinstalled-kali-image-intake.sh
+      - name: Verify official archive before storing checksum-pinned cache
+        id: verified-archive
+        if: always()
+        shell: bash
+        run: |
+          file=build/preinstalled/kali-2026.3/kali-linux-2026.3-qemu-amd64.7z
+          if test -s "$file" && echo "6a73c8496064cc5e6b26a82084b7a7e6d0aea92047e555af34a9208fd430bae8  $file" | sha256sum -c -; then
+            echo 'valid=yes' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Cache only verified original Kali 2026.3 archive
+        if: always() && steps.original-archive-cache.outputs.cache-hit != 'true' && steps.verified-archive.outputs.valid == 'yes'
+        uses: actions/cache/save@v4
+        with:
+          path: build/preinstalled/kali-2026.3/kali-linux-2026.3-qemu-amd64.7z
+          key: original-kali-2026.3-qemu-amd64-6a73c849-v1
       - name: Preserve factual source-image audit
         if: always()
         uses: actions/upload-artifact@v4
