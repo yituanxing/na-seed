@@ -59,9 +59,25 @@ sudo rsync -aHAX --numeric-ids --one-file-system \
 sudo cmp "$source_mount/usr/bin/xfce4-session" \
          "$compat_mount/usr/bin/xfce4-session"
 test -f "$compat_mount/usr/share/xsessions/xfce.desktop"
+# Preinstalled publisher VMs normally stop at the stock LightDM greeter.
+# CI cannot click through that login. Add one explicitly LAB-ONLY
+# autologin configuration on this disposable compatibility filesystem;
+# no upstream service, library, binary or existing config is modified.
+if grep -q '^kali:' "$compat_mount/etc/passwd" && \
+   test -d "$compat_mount/etc/lightdm"; then
+  sudo mkdir -p "$compat_mount/etc/lightdm/lightdm.conf.d"
+  printf '[Seat:*]\\nautologin-user=kali\\nautologin-user-timeout=0\\nautologin-session=xfce\\n' | \
+    sudo tee "$compat_mount/etc/lightdm/lightdm.conf.d/99-naseed-ci-automatic-login.conf" >/dev/null
+  echo KALI_COMPAT_LAB_LIGHTDM_AUTOLOGIN_CONFIG_ADDED=1
+else
+  echo KALI_COMPAT_LAB_AUTLOGIN_USER_OR_LIGHTDM_ABSENT
+fi
 sync
 sudo umount "$compat_mount"
 dst_mounted=0
-sudo e2fsck -fn "$target_part" || :
+sudo e2fsck -fn "$target_part" || {
+  echo KALI_COMPAT_REPACK_EXT4_NOT_CLEAN_FAIL
+  exit 1
+}
 echo KALI_COMPAT_REPACK_ORIGINAL_FILES_PRESERVED=1
 echo KALI_COMPAT_REPACK_DISK_READY="$compat"
