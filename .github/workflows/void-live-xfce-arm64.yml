@@ -468,8 +468,12 @@ jobs:
           VOID_ARM64_NO_PTRACE_AB: '1'
           # Controlled incremental A/B: drop only optional EGL and deep-X11 diagnostics.
           VOID_ARM64_LIGHT_OBSERVER_AB: '1'
-          # Controlled CPU-scheduling A/B: 2 guest vCPUs with MTTCG, same display gates.
-          VOID_ARM64_TCG_SMP_AB: '2'
+          # Reproduce the proven single-vCPU ARM64 strict desktop PASS
+          # (run 46794215442). NaSeed ARM64 currently routes the generic
+          # timer/GIC to its boot CPU only, so a second QEMU vCPU is not a
+          # supported guest SMP optimization. Isolate SMP as the sole changed
+          # variable against explicit compositor ON run 46822862972.
+          VOID_ARM64_TCG_SMP_AB: '1'
           # Diagnostic only: preserve strict 120s PASS cutoff and record late recovery as FAILURE.
           VOID_ARM64_DIAG_LATE_VISUAL: '1'
           VIRGL_LOG_FILE: ${{ github.workspace }}/build/void-xfce/aarch64/virgl-host.log
