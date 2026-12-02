@@ -455,8 +455,9 @@ jobs:
           VOID_DIAGNOSTIC_ISOLATE_SERVICE_STORM: '0'
           VOID_ARM64_VENDOR_MESA_AB: '1'
           # A/B root-cause verification, not a pristine-publisher baseline.
-          # Controlled vblank=off A/B after xpresent produced a real but late
-          # desktop frame. Leave the compositor ON and strict GPU gates intact.
+          # Controlled vblank=off baseline. The following independent switch
+          # disables compositing only in a disposable ARM64 diagnostic rootfs.
+          # Keep the original xfwm4 binary and strict GPU gates intact.
           VOID_ARM64_XFWM_VBLANK_AB: 'off'
           # Controlled A/B: keep xfwm4 binary, switch off compositing only.
           # A PASS here is a diagnostic, not a stock-default Xfce claim.
