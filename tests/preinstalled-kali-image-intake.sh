@@ -92,6 +92,20 @@ if test -z "$root"; then
   exit 1
 fi
 echo "KALI_PREINSTALLED_EXT_ROOT_FOUND part=$root"
+# Read the *original disk* ext4 superblock. NaSeed's pinned upstream
+# lwext4 rejects any incompatible bit outside CONFIG_SUPPORTED_FINCOM.
+# Report exact raw bits, rather than guessing at filesystem corruption.
+sudo tune2fs -l "$root" | grep -E 'Filesystem features:|Filesystem state:|Filesystem flags:|Block size:|Inode size:|Filesystem created:|Journal features:' || :
+sudo python3 - "$root" <<'PY'
+import struct,sys
+with open(sys.argv[1],'rb',buffering=0) as disk:
+    disk.seek(1024+0x5c)
+    compat,incompat,rocompat=struct.unpack('<III',disk.read(12))
+supported=0x000003d6 # ext4_types.h: FILETYPE|META_BG|EXTENTS|FLEX_BG|64BIT|RECOVER|MMP
+unsupported=incompat & ~supported
+print(f'KALI_EXT4_SUPERBLOCK_FLAGS compatible=0x{compat:08x} incompatible=0x{incompat:08x} rocompat=0x{rocompat:08x} upstream_unsupported_incompat=0x{unsupported:08x}')
+if unsupported: print('KALI_UPSTREAM_LWEXT4_UNSUPPORTED_FEATURE_EVIDENCE=1')
+PY
 echo KALI_ORIGINAL_OS_RELEASE_BEGIN
 cat "$mount_at/etc/os-release"
 echo KALI_ORIGINAL_OS_RELEASE_END
