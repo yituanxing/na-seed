@@ -420,6 +420,40 @@ while [ "$n" -lt 160 ]; do
                 fi
             done
             echo VOID_ARM64_REAL_INPUT_UDEV_AUDIT_END
+            # Controlled coldplug recovery against the real original udevd.
+            # Previous immutable ARM64 CI proved the real /dev/input/eventN
+            # and /sys/class/input/eventN objects exist, but BOTH persisted
+            # /run/udev/data/c13:64,65 records are absent. Unlike synthetic
+            # ID_INPUT tags or Xorg InputClass overlays, this invokes the
+            # publisher's unmodified udevadm trigger: its real sysfs uevent
+            # writes must reach NaSeed's genuine kobject netlink emitter and
+            # then the running stock udevd. A kernel/udev failure stays a
+            # failure; no visual pixels or desktop PASS are synthesized.
+            echo VOID_ARM64_GENUINE_UDEV_INPUT_COLDPLUG_REPLAY_BEGIN
+            if command -v udevadm >/dev/null 2>&1; then
+                timeout 20 udevadm trigger --action=add --subsystem-match=input \
+                    --verbose 2>&1 | head -36 || :
+                echo VOID_ARM64_GENUINE_UDEV_INPUT_TRIGGER_RETURNED
+                timeout 24 udevadm settle --timeout=20 2>&1 || :
+                for event in 0 1; do
+                    minor=$((64+event))
+                    db="/run/udev/data/c13:$minor"
+                    if [ -r "$db" ]; then
+                        echo "VOID_ARM64_UDEV_REPLAY_DB_PASS event=$event"
+                        grep -E '^(E:ID_INPUT|E:ID_SEAT|E:DEVNAME|G:)' "$db" 2>&1 || :
+                    else
+                        echo "VOID_ARM64_UDEV_REPLAY_DB_MISSING event=$event"
+                    fi
+                done
+                if [ -r /var/log/Xorg.0.log ]; then
+                    echo VOID_ARM64_UDEV_REPLAY_REAL_XORG_INPUT_LOG
+                    grep -E 'config/udev: Adding input device|Using input driver.*libinput|No input driver' \
+                        /var/log/Xorg.0.log | tail -25 || :
+                fi
+            else
+                echo VOID_ARM64_GENUINE_UDEV_INPUT_COLDPLUG_UNAVAILABLE
+            fi
+            echo VOID_ARM64_GENUINE_UDEV_INPUT_COLDPLUG_REPLAY_END
         fi
         echo VOID_DESKTOP_OBSERVER_PASS_REAL_XFCE_PROCESSES
         ps -ef
