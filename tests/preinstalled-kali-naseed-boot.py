@@ -63,7 +63,7 @@ with log.open("w") as archive:
         patterns = [
             r"\[M[0-9]+[^\r\n]*",
             r"\[EXEC\] replaced process with lwext4 ELF: [^\r\n]*",
-            r"\[FAIL\] [^\r\n]*",
+            r"\[FAIL\] [^\r\n]*[\r\n]+",
             r"Kernel panic[^\r\n]*",
             pexpect.EOF, pexpect.TIMEOUT,
         ]
