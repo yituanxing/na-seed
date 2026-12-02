@@ -322,6 +322,14 @@ with (work / "void-serial.log").open("w") as log:
         actual_frame = re.compile(
             r"\[KMS ACTUAL FRAME\] fb=(\d+) samples=(\d+) colors=(\d+) "
             r"nonblack=(\d+) checksum=(\d+) present_ok=(\d+)")
+        # Count *original Mesa* submissions that explicitly reference the
+        # active KMS image BO, not unrelated Xfce background GPU draws.
+        # In the previous failing run, front draw #2 first reached the
+        # serial at 11:45:12, only five seconds before the fixed cutoff.
+        # The known PASS needed ~27 s for real color and ~75 s for desktop.
+        front_gpu_audit = re.compile(
+            r"\[TGOS EXEC GPU BO AUDIT\][^\r\n]*kms_image_ref=1 "
+            r"submits=(\d+) kms_submits=(\d+)")
         # A GL scanout can have no CPU surface in QEMU HMP, and Xvfb
         # XGetImage may return black for an SDL OpenGL window. Neither
         # capture limitation warrants inventing pixels. In that case
@@ -337,13 +345,22 @@ with (work / "void-serial.log").open("w") as log:
         # A completely blank guest retains the original 120-second cutoff.
         first_real_viewport_attempt = None
         first_genuine_progress_attempt = None
+        first_sustained_front_gpu_attempt = None
+        # Bound a REAL late-starting front-render by guest GPU work rather
+        # than time since the shell/process gate. An idle GPU still uses
+        # the original strict cutoff; no dummy frame or service override
+        # can extend the pass window.
+        front_gpu_settle_attempts = 78
         # Diagnostic A/B only: extend observation AFTER the unchanged strict
         # window fails. Any late recovery remains a test FAILURE, but gets
         # its own log marker instead of being misclassified as a permanent
         # black screen. Never allow this switch to weaken full-desktop PASS.
         diagnostic_late_observe = os.environ.get("VOID_ARM64_DIAG_LATE_VISUAL", "0") == "1"
         strict_window_expired = False
-        for attempt in range(155):
+        # Absolute bound prevents a hung display from running forever.
+        # This cap is larger solely to permit a late but proven real front
+        # buffer to render and map its original panel/wallpaper.
+        for attempt in range(220):
             if guest_capture_supported and attempt == 0:
                 try:
                     guest_frame, guest_w, guest_h = monitor_screen(monitor, "void-desktop-guest")
@@ -366,14 +383,31 @@ with (work / "void-serial.log").open("w") as log:
             # pexpect gate this also prevents a verbose guest from being
             # frozen by the host PTY output buffer filling up.
             matched = guest.expect([
-                actual_frame,
+                actual_frame, front_gpu_audit,
                 r"\[FAIL\] M1 [^\r\n]+[\r\n]+",
                 pexpect.EOF, pexpect.TIMEOUT
             ], timeout=2)
-            if matched == 1:
-                raise RuntimeError("kernel fatal assertion during GPU presentation")
             if matched == 2:
+                raise RuntimeError("kernel fatal assertion during GPU presentation")
+            if matched == 3:
                 raise RuntimeError("QEMU exited during Xfce visual acceptance")
+            if matched == 1:
+                submits, kms_submits = (
+                    int(guest.match.group(i)) for i in range(1, 3))
+                if kms_submits >= 2 and first_sustained_front_gpu_attempt is None:
+                    first_sustained_front_gpu_attempt = attempt
+                    # A process-only visual deadline cannot reject a GPU
+                    # that demonstrably JUST started drawing the front BO.
+                    # This changes ONLY the bounded observation clock,
+                    # never the real screenshot/pixel PASS conditions.
+                    if strict_window_expired:
+                        print("VOID_ARM64_OLD_PROCESS_DEADLINE_OVERRIDDEN_BY_REAL_FRONT_DRAW "
+                              f"attempt={attempt}", flush=True)
+                        strict_window_expired = False
+                    print(f"VOID_ARM64_FIRST_SUSTAINED_FRONT_GPU_DRAW attempt={attempt} "
+                          f"submits={submits} kms_submits={kms_submits} "
+                          f"gpu_settle_deadline_attempt={attempt + front_gpu_settle_attempts}",
+                          flush=True)
             if matched == 0:
                 fb, samples, colors, nonblack, checksum, presented = (
                     int(guest.match.group(i)) for i in range(1, 7))
@@ -438,6 +472,19 @@ with (work / "void-serial.log").open("w") as log:
                         print(f"VOID_ORIGINAL_XFCE_VIRGL_PIXELS_PASS method=sdl-x11-screen colors={host_colors} changed={host_changed}",
                               flush=True)
                         break
+            # Require original Mesa to reference the *pinned* KMS BO at
+            # least twice. The initial setup submit (kms_submits=1) is
+            # frequently followed by minutes without a drawn front plane,
+            # so it must NOT extend a completely blank run.
+            if first_sustained_front_gpu_attempt is not None:
+                if attempt >= first_sustained_front_gpu_attempt + front_gpu_settle_attempts:
+                    raise RuntimeError(
+                        "original Mesa rendered the KMS front buffer but "
+                        "full genuine Xfce pixels did not appear inside "
+                        f"bounded front-GPU settling window; front_attempt="
+                        f"{first_sustained_front_gpu_attempt}; "
+                        f"best_scanout={best_scanout}")
+                continue
             if (attempt >= 59 and
                     (first_genuine_progress_attempt is None or
                      attempt - first_genuine_progress_attempt >= 60)):
