@@ -37,6 +37,71 @@ func send(c net.Conn,b []byte)error{
  for len(b)>0 {n,e:=c.Write(b);if e!=nil{return e};if n==0{return io.ErrShortWrite};b=b[n:]}
  return nil
 }
+
+func watchRootEvents(conn net.Conn, root uint32) error {
+ // This diagnostic subscribes to the root window's SubstructureNotify
+ // and PropertyChange events. It never grabs input, redirects subwindows,
+ // changes an Xfce window, or sends polling requests to the X server.
+ // SubstructureRedirect (exclusive WM ownership) is intentionally NOT set.
+ const substructureNotify uint32 = 1 << 19
+ const propertyChange uint32 = 1 << 22
+ const cwEventMask uint32 = 1 << 11
+ request := make([]byte, 16)
+ request[0] = 2 // ChangeWindowAttributes
+ binary.LittleEndian.PutUint16(request[2:], 4)
+ binary.LittleEndian.PutUint32(request[4:], root)
+ binary.LittleEndian.PutUint32(request[8:], cwEventMask)
+ binary.LittleEndian.PutUint32(request[12:], substructureNotify|propertyChange)
+ if err := send(conn, request); err != nil { return err }
+ start := time.Now()
+ if err := conn.SetDeadline(start.Add(780*time.Second)); err != nil { return err }
+ fmt.Printf("VOID_X11_EVENT_TRACE_ATTACHED root=0x%x masks=substructure-notify,property-change\n", root)
+ event := make([]byte, 32)
+ tracked := map[uint32]bool{}
+ printed := 0
+ propertyPrinted := 0
+ for total := 0; total < 1600 && printed < 180; total++ {
+  if _, err := io.ReadFull(conn, event); err != nil {
+   fmt.Printf("VOID_X11_EVENT_TRACE_FINISHED processed=%d printed=%d err=%v\n", total, printed, err)
+   return nil // best-effort diagnosis; cannot grant the Xfce desktop PASS
+  }
+  code := event[0] & 0x7f
+  elapsed := time.Since(start).Milliseconds()
+  switch code {
+  case 0:
+   fmt.Printf("VOID_X11_EVENT_ERROR elapsed_ms=%d code=%d major=%d minor=%d\n", elapsed, event[1], event[10], binary.LittleEndian.Uint16(event[8:10]))
+   return fmt.Errorf("X11 event subscription rejected")
+  case 16: // CreateNotify: event-parent at 4, new window at 8
+   id := binary.LittleEndian.Uint32(event[8:12])
+   width := binary.LittleEndian.Uint16(event[16:18])
+   height := binary.LittleEndian.Uint16(event[18:20])
+   tracked[id] = width >= 120 && height >= 20
+   if tracked[id] {
+    fmt.Printf("VOID_X11_EVENT_CREATE elapsed_ms=%d window=0x%x width=%d height=%d\n", elapsed, id, width, height)
+    printed++
+   }
+  case 17,18,19,21,22: // Destroy, Unmap, Map, Reparent, Configure
+   id := binary.LittleEndian.Uint32(event[8:12])
+   if tracked[id] || code == 19 {
+    label := map[byte]string{17:"destroy",18:"unmap",19:"map",21:"reparent",22:"configure"}[code]
+    fmt.Printf("VOID_X11_EVENT_WINDOW elapsed_ms=%d event=%s window=0x%x tracked=%t\n", elapsed, label, id, tracked[id])
+    printed++
+   }
+   if code == 17 { delete(tracked,id) }
+  case 28: // PropertyNotify: root properties are useful EWMH milestones
+   id := binary.LittleEndian.Uint32(event[4:8])
+   if id == root && propertyPrinted < 35 {
+    atom := binary.LittleEndian.Uint32(event[8:12])
+    fmt.Printf("VOID_X11_EVENT_ROOT_PROPERTY elapsed_ms=%d atom=%d x11_time=%d state=%d\n", elapsed, atom, binary.LittleEndian.Uint32(event[12:16]), event[16])
+    propertyPrinted++
+    printed++
+   }
+  }
+ }
+ fmt.Printf("VOID_X11_EVENT_TRACE_LIMIT reached=1 printed=%d\n", printed)
+ return nil
+}
+
 func run()error {
  display:=os.Getenv("DISPLAY");if display==""{display=":0"}
  if !strings.HasPrefix(display,":"){return fmt.Errorf("local DISPLAY required: %s",display)}
@@ -73,6 +138,7 @@ func run()error {
  if roots<1 || 32+vendor>len(body) || offset+4>len(body){return errors.New("X11 root screen absent")}
  root:=binary.LittleEndian.Uint32(body[offset:])
  fmt.Printf("VOID_X11_PROBE_AUTH_PASS root=0x%x roots=%d vendor=%q\n",root,roots,body[32:32+vendor])
+ if len(os.Args)>1 && os.Args[1]=="--watch" { return watchRootEvents(conn,root) }
  query:=func(window uint32)([]uint32,error){
   q:=make([]byte,8);q[0]=15
   binary.LittleEndian.PutUint16(q[2:],2)
