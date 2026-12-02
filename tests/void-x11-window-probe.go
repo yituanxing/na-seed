@@ -46,6 +46,7 @@ func watchRootEvents(conn net.Conn, root uint32) error {
  const substructureNotify uint32 = 1 << 19
  const propertyChange uint32 = 1 << 22
  const cwEventMask uint32 = 1 << 11
+ const structureNotify uint32 = 1 << 17
  request := make([]byte, 16)
  request[0] = 2 // ChangeWindowAttributes
  binary.LittleEndian.PutUint16(request[2:], 4)
@@ -58,6 +59,23 @@ func watchRootEvents(conn net.Conn, root uint32) error {
  fmt.Printf("VOID_X11_EVENT_TRACE_ATTACHED root=0x%x masks=substructure-notify,property-change\n", root)
  event := make([]byte, 32)
  tracked := map[uint32]bool{}
+ subscribed := map[uint32]bool{}
+ // Root SubstructureNotify stops covering a child after the WM reparents
+ // it into a frame. StructureNotify on THAT window follows it across
+ // reparenting; it is nonexclusive and does not interfere with xfwm4.
+ follow := func(window uint32) error {
+  if subscribed[window] || len(subscribed) >= 24 { return nil }
+  q := make([]byte, 16)
+  q[0] = 2 // ChangeWindowAttributes, event-mask only
+  binary.LittleEndian.PutUint16(q[2:], 4)
+  binary.LittleEndian.PutUint32(q[4:], window)
+  binary.LittleEndian.PutUint32(q[8:], cwEventMask)
+  binary.LittleEndian.PutUint32(q[12:], structureNotify|propertyChange)
+  if err := send(conn,q); err != nil { return err }
+  subscribed[window] = true
+  fmt.Printf("VOID_X11_EVENT_FOLLOW window=0x%x structure-notify=1\n",window)
+  return nil
+ }
  printed := 0
  propertyPrinted := 0
  for total := 0; total < 1600 && printed < 180; total++ {
@@ -70,6 +88,9 @@ func watchRootEvents(conn net.Conn, root uint32) error {
   switch code {
   case 0:
    fmt.Printf("VOID_X11_EVENT_ERROR elapsed_ms=%d code=%d major=%d minor=%d\n", elapsed, event[1], event[10], binary.LittleEndian.Uint16(event[8:10]))
+   // A tracked client may destroy its own window between CreateNotify and
+   // the follow request; X11 BadWindow is a benign race for this probe.
+   if event[1] == 3 && event[10] == 2 { continue }
    return fmt.Errorf("X11 event subscription rejected")
   case 16: // CreateNotify: event-parent at 4, new window at 8
    id := binary.LittleEndian.Uint32(event[8:12])
@@ -78,13 +99,16 @@ func watchRootEvents(conn net.Conn, root uint32) error {
    tracked[id] = width >= 120 && height >= 20
    if tracked[id] {
     fmt.Printf("VOID_X11_EVENT_CREATE elapsed_ms=%d window=0x%x width=%d height=%d\n", elapsed, id, width, height)
+    // Attach to all substantial desktop candidates, not only the root
+    // parent; a later MapNotify under a WM frame remains observable.
+    if err := follow(id); err != nil { return err }
     printed++
    }
   case 17,18,19,21,22: // Destroy, Unmap, Map, Reparent, Configure
    id := binary.LittleEndian.Uint32(event[8:12])
    if tracked[id] || code == 19 {
     label := map[byte]string{17:"destroy",18:"unmap",19:"map",21:"reparent",22:"configure"}[code]
-    fmt.Printf("VOID_X11_EVENT_WINDOW elapsed_ms=%d event=%s window=0x%x tracked=%t\n", elapsed, label, id, tracked[id])
+    fmt.Printf("VOID_X11_EVENT_WINDOW elapsed_ms=%d event=%s window=0x%x tracked=%t receiver=0x%x parent=0x%x\n", elapsed, label, id, tracked[id],binary.LittleEndian.Uint32(event[4:8]),binary.LittleEndian.Uint32(event[12:16]))
     printed++
    }
    if code == 17 { delete(tracked,id) }
