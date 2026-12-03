@@ -540,6 +540,52 @@ uint64_t nas_ptrace_syscall_dispatch(uint64_t *args) {
     }
     uint64_t result=syscall_dispatch(args);
 #if defined(__x86_64__) && defined(NAS_ENABLE_M191_ALPINE_ROOT)
+    /* The genuine Alpine LightDM session child may return 1 before its
+     * first fork/exec of the original Xsession wrapper. Capture the REAL
+     * upstream stderr (PAM / D-Bus / Xauthority) and only bounded failed
+     * Linux calls from the unchanged lightdm binary, without altering
+     * file contents, credentials, return values, or the visual gate. */
+    if(original && nas_current_task==original &&
+       original->state==NAS_TASK_RUNNING &&
+       !strcmp(original->comm,"lightdm")) {
+        static unsigned lightdm_err_lines,lightdm_failed_calls;
+        if(args[0]==1U && args[1]==2U && args[3] &&
+           lightdm_err_lines<48U) {
+            const unsigned wanted=args[3]<240U?(unsigned)args[3]:240U;
+            char message[241]={0};
+            unsigned n=0;
+            for(;n<wanted;n++) {
+                if(!nas_user_read_bytes(args[2]+n,(uint8_t *)&message[n],1))
+                    break;
+                unsigned char c=(unsigned char)message[n];
+                if(c==0)break;
+                if(c=='\r'||c=='\n')message[n]=' ';
+                else if(c<32U || c>126U)message[n]='?';
+            }
+            message[n]=0;
+            if(n) {
+                lightdm_err_lines++;
+                nas_print("[ALPINE REAL LIGHTDM STDERR] pid=");
+                nas_dec(original->tgid);nas_print(" ret=");
+                nas_hex(result);nas_print(" text=");nas_print(message);
+                nas_print("\n");
+            }
+        }
+        if((int64_t)result<0 && (int64_t)result>=-4095 &&
+           lightdm_failed_calls<100U) {
+            lightdm_failed_calls++;
+            nas_print("[ALPINE REAL LIGHTDM ERRNO] pid=");
+            nas_dec(original->tgid);
+            nas_print(" euid=");nas_dec(original->credentials.euid);
+            nas_print(" syscall=");nas_dec(args[0]);
+            nas_print(" errno=");nas_dec((uint64_t)(-(int64_t)result));
+            nas_print(" arg1=");nas_hex(args[1]);
+            nas_print(" arg2=");nas_hex(args[2]);
+            nas_print("\n");
+        }
+    }
+#endif
+#if defined(__x86_64__) && defined(NAS_ENABLE_M191_ALPINE_ROOT)
     /* Authentic unmodified Kali systemd PID1 enters pause() after closing
      * its logging FDs. Its existing entry-only syscall ring cannot tell
      * whether Linux mount/statx/namespace operations actually succeeded.
