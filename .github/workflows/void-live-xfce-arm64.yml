@@ -478,14 +478,15 @@ jobs:
               if (!restore) {
                   *(void **)(&restore) =
                       dlsym(RTLD_DEFAULT, "virgl_renderer_force_ctx_0");
-                  if (!restore) {
-                      fputs("NASEED_QEMU_CTX0_SYMBOL_MISSING\n", stderr);
-                      abort();
-                  }
+                  if (!restore && count == 0U)
+                      fputs("NASEED_QEMU_CTX0_SYMBOL_UNAVAILABLE_AT_FIRST_SWAP\n", stderr);
               }
-              restore();
-              if (++count <= 4U || (count % 256U) == 0U)
-                  fprintf(stderr, "NASEED_QEMU_SDL_CTX0_RESTORED count=%u\n", count);
+              ++count;
+              if (restore) {
+                  restore();
+                  if (count <= 4U || (count % 256U) == 0U)
+                      fprintf(stderr, "NASEED_QEMU_SDL_CTX0_RESTORED count=%u\n", count);
+              }
           }
           C
           cc -O2 -fPIC -shared -Wall -Wextra -Werror \
@@ -536,7 +537,9 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p build/void-xfce/aarch64
-          export LD_PRELOAD="${GITHUB_WORKSPACE}/build/void-xfce/aarch64/qemu-sdl-ctx0.so"
+          # Confine the host instrumentation to QEMU itself, not Python,
+          # rootfs tooling, Xvfb, or the rest of the entire workflow.
+          export VOID_ARM64_QEMU_SDL_CTX0_PRELOAD="${GITHUB_WORKSPACE}/build/void-xfce/aarch64/qemu-sdl-ctx0.so"
           bash tests/void-live-xfce-arm64.sh aarch64 2>&1 | tee build/void-xfce/aarch64/ci.log
       - name: Preserve compiled TGOS dependencies
         if: always() && steps.rust-cache.outputs.cache-hit != 'true'
