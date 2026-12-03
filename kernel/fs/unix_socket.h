@@ -25,6 +25,19 @@ bool nas_unix_socket_connected(unsigned slot);
 bool nas_unix_socket_listening(unsigned slot);
 bool nas_unix_socket_readable(unsigned slot);
 unsigned nas_unix_socket_name(unsigned slot,bool peer,uint8_t out[108]);
+/* Read-only /proc/net/unix snapshot of an actual live AF_UNIX File slot.
+ * The inode matches /proc/<pid>/fd socket:[slot+1] and the refcount is the
+ * shared OpenFile owner count; no fabricated registry or socket is added.
+ * false means this File slot does not own a live AF_UNIX endpoint. */
+struct nas_unix_proc_record {
+    uint64_t inode;
+    uint32_t references,flags,type,state;
+    uint8_t name[109];
+    unsigned name_length;
+    bool abstract;
+};
+bool nas_unix_socket_proc_snapshot(unsigned slot,
+                                   struct nas_unix_proc_record *out);
 /* Linux SO_PEERCRED: connection-time credentials, never the caller's. */
 int nas_unix_socket_peercred(unsigned slot,uint32_t credentials[3]);
 #define NAS_UNIX_MAX_RIGHTS 12U
