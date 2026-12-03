@@ -492,95 +492,7 @@ jobs:
             -o build/void-xfce/aarch64/qemu-sdl-ctx0.so \
             build/void-xfce/aarch64/qemu-sdl-ctx0.c -ldl
           nm -D build/void-xfce/aarch64/qemu-sdl-ctx0.so |
-            grep ' T SDL_GL_SwapWindow
-        id: real-void-arm64
-        env:
-          VOID_DIAGNOSTIC_ISOLATE_SERVICE_STORM: '0'
-          VOID_ARM64_VENDOR_MESA_AB: '1'
-          # A/B root-cause verification, not a pristine-publisher baseline.
-          # Controlled vblank=off baseline. The following independent switch
-          # disables compositing only in a disposable ARM64 diagnostic rootfs.
-          # Keep the original xfwm4 binary and strict GPU gates intact.
-          VOID_ARM64_XFWM_VBLANK_AB: 'off'
-          # Explicit compositor ON control against the two previous OFF runs
-          # 46812986204 and 46813023095, to avoid an ambiguous inherited
-          # xfwm4 setting. Keep vblank=off, no ptrace, lightweight observer,
-          # two TCG CPUs and the strict original real-screen gate unchanged.
-          VOID_ARM64_XFWM_COMPOSITOR_AB: 'on'
-          # Isolate optional ptrace-stop overhead in the existing single-vCPU TCG guest.
-          VOID_ARM64_NO_PTRACE_AB: '1'
-          # Controlled incremental A/B: drop only optional EGL and deep-X11 diagnostics.
-          VOID_ARM64_LIGHT_OBSERVER_AB: '1'
-          # Reproduce the proven single-vCPU ARM64 strict desktop PASS
-          # (run 46794215442). NaSeed ARM64 currently routes the generic
-          # timer/GIC to its boot CPU only, so a second QEMU vCPU is not a
-          # supported guest SMP optimization. Isolate SMP as the sole changed
-          # variable against explicit compositor ON run 46822862972.
-          VOID_ARM64_TCG_SMP_AB: '1'
-          # Diagnostic only: preserve strict 120s PASS cutoff and record late recovery as FAILURE.
-          VOID_ARM64_DIAG_LATE_VISUAL: '1'
-          # Restore the known FULL_DESKTOP_PASS control (run 46915993550):
-          # it used REAL_INPUT_AB=0. The failing comparison 46916026001
-          # and 47074600708 both injected HMP virtio-mouse events every
-          # 45 seconds, yet never reached the second KMS-front BO submit.
-          # A/B isolate the input-injection path, not the real desktop;
-          # preserve original saver, compositor, strict pixels and rootfs.
-          VOID_ARM64_REAL_INPUT_AB: '0'
-          # Event-driven and read-only root X11 MapNotify/CreateNotify timeline.
-          # No ptrace/polling, no desktop or strict pixel gate relaxation.
-          VOID_ARM64_X11_EVENT_TRACE_AB: '1'
-          VIRGL_LOG_FILE: ${{ github.workspace }}/build/void-xfce/aarch64/virgl-host.log
-        shell: bash
-        run: |
-          set -o pipefail
-          mkdir -p build/void-xfce/aarch64
-          export LD_PRELOAD="${GITHUB_WORKSPACE}/build/void-xfce/aarch64/qemu-sdl-ctx0.so"
-          bash tests/void-live-xfce-arm64.sh aarch64 2>&1 | tee build/void-xfce/aarch64/ci.log
-      - name: Preserve compiled TGOS dependencies
-        if: always() && steps.rust-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            build/tgos-rust-target
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: naseed-void-arm64-rust-nightly20261113-tgos0e790714-v1
-      - name: Verify pristine official ARM64 ISO before caching
-        id: verified-iso
-        if: always()
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd build/void-xfce/aarch64
-          iso=void-live-aarch64-musl-20250202-xfce.iso
-          expected=a40556aa54416ef5f31ecd0666ec64e6634620a9473e540e6b3d276237ad8634
-          if test -s "$iso" && test -s sha256sum.txt; then
-            upstream=$(awk -v n="$iso" '$1=="SHA256" && $2=="("n")" && $3=="=" {print $4}' sha256sum.txt)
-            actual=$(sha256sum "$iso" | awk '{print $1}')
-            if test "$upstream" = "$expected" && test "$actual" = "$expected"; then
-              echo 'valid=yes' >> "$GITHUB_OUTPUT"
-            fi
-          fi
-      - name: Cache only verified original Void ISO
-        if: always() && steps.void-cache.outputs.cache-hit != 'true' && steps.verified-iso.outputs.valid == 'yes'
-        uses: actions/cache/save@v4
-        with:
-          path: build/void-xfce/aarch64/void-live-aarch64-musl-20250202-xfce.iso
-          key: naseed-void-aarch64-musl-20250202-xfce-v1
-      - name: Preserve genuine ARM64 guest and GPU visual evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: actual-void-xfce-arm64
-          path: |
-            build/void-xfce/aarch64/void-serial.log
-            build/void-xfce/aarch64/ci.log
-            build/void-xfce/aarch64/virgl-host.log
-            build/void-xfce/aarch64/*.xwd
-            build/void-xfce/aarch64/*.ppm
-            build/void-xfce/aarch64/sha256sum.txt
-          if-no-files-found: ignore
-
+            grep ' T SDL_GL_SwapWindow$'
           echo NASEED_QEMU_SDL_CTX0_SHIM_BUILT=1
       - name: Boot publisher-built Void ARM64 Xfce on real NaSeed and VirtIO-MMIO VirGL
         id: real-void-arm64
@@ -624,6 +536,7 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p build/void-xfce/aarch64
+          export LD_PRELOAD="${GITHUB_WORKSPACE}/build/void-xfce/aarch64/qemu-sdl-ctx0.so"
           bash tests/void-live-xfce-arm64.sh aarch64 2>&1 | tee build/void-xfce/aarch64/ci.log
       - name: Preserve compiled TGOS dependencies
         if: always() && steps.rust-cache.outputs.cache-hit != 'true'
