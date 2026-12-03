@@ -431,10 +431,36 @@ while [ "$n" -lt 160 ]; do
             # failure; no visual pixels or desktop PASS are synthesized.
             echo VOID_ARM64_GENUINE_UDEV_INPUT_COLDPLUG_REPLAY_BEGIN
             if command -v udevadm >/dev/null 2>&1; then
-                timeout 20 udevadm trigger --action=add --subsystem-match=input \
-                    --verbose 2>&1 | head -36 || :
-                echo VOID_ARM64_GENUINE_UDEV_INPUT_TRIGGER_RETURNED
-                timeout 24 udevadm settle --timeout=20 2>&1 || :
+                # A real kernel/userspace uevent monitor separates a sysfs
+                # trigger failure from an event lost before udevd, and a
+                # successfully delivered kernel event not processed by udevd.
+                # Observe only: never set ID_INPUT or bypass stock Xorg.
+                monitor_log=/run/naseed-arm64-udev-monitor.log
+                timeout 35 udevadm monitor --kernel --udev --property \
+                    --subsystem-match=input >"$monitor_log" 2>&1 &
+                monitor_pid=$!
+                sleep 1
+                trigger_log=/run/naseed-arm64-input-trigger.log
+                if timeout 20 udevadm trigger --action=add \
+                    --subsystem-match=input --verbose >"$trigger_log" 2>&1; then
+                    trigger_rc=0
+                else
+                    trigger_rc=$?
+                fi
+                sed -n '1,36p' "$trigger_log" || :
+                echo "VOID_ARM64_GENUINE_UDEV_INPUT_TRIGGER_RC=$trigger_rc"
+                if timeout 24 udevadm settle --timeout=20; then
+                    settle_rc=0
+                else
+                    settle_rc=$?
+                fi
+                echo "VOID_ARM64_GENUINE_UDEV_INPUT_SETTLE_RC=$settle_rc"
+                kill "$monitor_pid" 2>/dev/null || :
+                wait "$monitor_pid" 2>/dev/null || :
+                echo VOID_ARM64_UDEV_KERNEL_USER_EVENT_TRACE_BEGIN
+                grep -E '(KERNEL|UDEV|ACTION=|DEVPATH=|DEVNAME=|SEQNUM=|event[01])' \
+                    "$monitor_log" | head -72 || :
+                echo VOID_ARM64_UDEV_KERNEL_USER_EVENT_TRACE_END
                 for event in 0 1; do
                     minor=$((64+event))
                     db="/run/udev/data/c13:$minor"
