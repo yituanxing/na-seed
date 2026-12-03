@@ -10,6 +10,7 @@
 #include "../mm/vm.h"
 #include "../arch/user_pt.h"
 #include "vfs.h"
+#include "unix_socket.h"
 #include "../lib/string.h"
 #include "../mm/heap.h"
 #include "../errno.h"
@@ -91,6 +92,9 @@ bool nas_proc_lookup(const char *path,struct nas_proc_node *out) {
     }
     if(!strcmp(path,"/proc/net/dev")) {
         out->kind=NAS_PROC_NET_DEV;return true;
+    }
+    if(!strcmp(path,"/proc/net/unix")) {
+        out->kind=NAS_PROC_NET_UNIX;return true;
     }
     if(!strcmp(path,"/proc/net/stat")) {
         out->kind=NAS_PROC_NET_STAT_DIR;return true;
@@ -184,6 +188,7 @@ bool nas_proc_node_from_ino(uint64_t ino,struct nas_proc_node *out) {
         case NAS_PROC_NET_DIR:case NAS_PROC_NET_RESOLV:
         case NAS_PROC_NET_DEV:case NAS_PROC_NET_STAT_DIR:
         case NAS_PROC_NET_STAT_RT_CACHE:case NAS_PROC_NET_STAT_NASEED_LINK:
+        case NAS_PROC_NET_UNIX:
             node.kind=(uint8_t)kind;break;
         default:return false;
         }
@@ -378,13 +383,14 @@ bool nas_proc_child(struct nas_proc_node directory,unsigned index,
         return true;
     }
     if(directory.kind==NAS_PROC_NET_DIR) {
-        if(index>=3)return false;
+        if(index>=4)return false;
         const char *s=index==0?"naseed-resolv.conf":
-                      index==1?"dev":"stat";
+                      index==1?"dev":index==2?"stat":"unix";
         unsigned i=0;do{name[i]=s[i];}while(s[i++]);
         *node=(struct nas_proc_node){
             index==0?NAS_PROC_NET_RESOLV:
-            index==1?NAS_PROC_NET_DEV:NAS_PROC_NET_STAT_DIR,0,0,0};
+            index==1?NAS_PROC_NET_DEV:
+            index==2?NAS_PROC_NET_STAT_DIR:NAS_PROC_NET_UNIX,0,0,0};
         return true;
     }
     if(directory.kind==NAS_PROC_NET_STAT_DIR) {
@@ -846,6 +852,52 @@ static int64_t proc_netdev_read(uint64_t offset,uint8_t *output,unsigned size) {
 #endif
     return (int64_t)s.produced;
 }
+/* Linux /proc/net/unix is a live AF_UNIX socket view, not a sign that a
+ * fictional module was loaded. Read directly from the File-owned stream
+ * socket registry. Stream by byte offset: active endpoints may exceed the
+ * small scalar procfs buffer.  Num is a stable non-pointer File identity
+ * corresponding to the existing /proc/<pid>/fd socket:[inode] label. */
+static void mount_hex_width(struct nas_mount_stream *s,uint64_t v,
+                            unsigned digits) {
+    const char chars[]="0123456789abcdef";
+    for(unsigned i=digits;i>0;i--)
+        mount_ch(s,chars[(unsigned)((v>>((i-1U)*4U))&15U)]);
+}
+static int64_t proc_unix_read(uint64_t offset,uint8_t *output,unsigned size) {
+    if(!size)return 0;
+    struct nas_mount_stream s={.skip=offset,.output=output,.capacity=size};
+    mount_word(&s,"Num       RefCount Protocol Flags    Type St Inode Path\n");
+    if(s.produced==size)return (int64_t)size;
+    for(unsigned slot=0;slot<NAS_OPEN_FILE_LIMIT;slot++) {
+        struct nas_unix_proc_record entry;
+        if(!nas_unix_socket_proc_snapshot(slot,&entry))continue;
+        mount_hex_width(&s,entry.inode,16);mount_ch(&s,' ');
+        mount_hex_width(&s,entry.references,8);
+        mount_word(&s," 00000000 ");
+        mount_hex_width(&s,entry.flags,8);
+        mount_ch(&s,' ');
+        mount_hex_width(&s,entry.type,4);mount_ch(&s,' ');
+        mount_hex_width(&s,entry.state,2);mount_ch(&s,' ');
+        mount_decimal(&s,entry.inode);
+        if(entry.name_length) {
+            mount_ch(&s,' ');
+            for(unsigned i=0;i<entry.name_length;i++) {
+                unsigned c=entry.name[i];
+                if(!c && ((entry.abstract && i==0) ||
+                          (i==entry.name_length-1 && !entry.abstract))) {
+                    if(entry.abstract)mount_ch(&s,'@');
+                    continue;
+                }
+                /* Preserve ordinary pathname bytes; binary abstract name
+                 * bytes with control chars get a safe printable escape. */
+                mount_ch(&s,c>=32U && c<=126U?(char)c:'?');
+            }
+        }
+        mount_ch(&s,'\n');
+        if(s.produced==size)return (int64_t)size;
+    }
+    return (int64_t)s.produced;
+}
 static uint64_t lock_owner_pid(const void *owner) {
     if(!owner)return 0;
     for(unsigned i=0;i<NAS_TASK_LIMIT;i++) {
@@ -918,6 +970,8 @@ int64_t nas_proc_read(struct nas_proc_node node,uint64_t offset,
         return proc_locks_read(offset,output,size);
     if(node.kind==NAS_PROC_NET_DEV)
         return proc_netdev_read(offset,output,size);
+    if(node.kind==NAS_PROC_NET_UNIX)
+        return proc_unix_read(offset,output,size);
     if(node.kind==NAS_PROC_NET_STAT_RT_CACHE)
         return proc_rt_cache_read(offset,output,size);
     if(node.kind==NAS_PROC_NET_STAT_NASEED_LINK)
