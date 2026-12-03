@@ -37,6 +37,8 @@ NAS_LINUX_X86(pause)
 NAS_LINUX_X86(select)
 NAS_LINUX_BOTH(nanosleep, 101U)
 NAS_LINUX_BOTH(close, 57U)
+/* Linux 5.9+: systemd closes all inherited descriptors using one range. */
+NAS_LINUX_BOTH(close_range, 436U)
 NAS_LINUX_BOTH(dup, 23U)
 NAS_LINUX_X86(dup2)
 NAS_LINUX_BOTH(dup3, 24U)

@@ -36,6 +36,7 @@ enum nas_syscall_op {
     NAS_SC_pause,
     NAS_SC_nanosleep,
     NAS_SC_close,
+    NAS_SC_close_range,
     NAS_SC_dup,
     NAS_SC_dup2,
     NAS_SC_dup3,

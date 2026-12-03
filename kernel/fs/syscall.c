@@ -285,6 +285,34 @@ void nas_fs_close_fd(uint64_t fd) {
     if (final_slot == NAS_OPEN_FILE_LIMIT) return;
     nas_fs_description_final_close(final_slot);
 }
+/* Linux close_range(2): first and last are inclusive, with unsigned
+ * 32-bit descriptor indices.  The process has only NAS_FD_LIMIT published
+ * FDs; UINT_MAX means "through the final possible fd", not a loop over
+ * billions of nonexistent descriptors.  Each regular close retains the
+ * existing POSIX-lock, shared-OpenFile and provider final-release semantics.
+ *
+ * Linux CLOSE_RANGE_CLOEXEC (1<<2) modifies per-FD metadata, not the
+ * shared OpenFile description.  CLOSE_RANGE_UNSHARE (1<<1) requires a new
+ * task-local Files table with independent OpenFile refs.  Until its atomic
+ * copy+detach lifecycle is implemented, reject it without side effects. */
+static uint64_t sys_close_range(uint64_t first,uint64_t last,
+                                uint64_t flags) {
+    const uint64_t UNSHARE=2ULL, CLOEXEC=4ULL;
+    if(first>UINT32_MAX || last>UINT32_MAX || first>last)
+        return (uint64_t)-EINVAL;
+    if(flags&~(UNSHARE|CLOEXEC))return (uint64_t)-EINVAL;
+    if(flags&UNSHARE)return (uint64_t)-EOPNOTSUPP;
+    if(first>=NAS_FD_LIMIT)return 0;
+    const unsigned upper=(unsigned)(last<NAS_FD_LIMIT?last:
+                                     NAS_FD_LIMIT-1U);
+    for(unsigned fd=(unsigned)first;fd<=upper;fd++) {
+        struct nas_fd_entry *entry=&TASK.fds->entries[fd];
+        if(entry->kind==FD_CLOSED)continue;
+        if(flags&CLOEXEC)entry->cloexec=1;
+        else nas_fs_close_fd(fd);
+    }
+    return 0;
+}
 static uint64_t fd_clone(uint64_t src, uint64_t dst, bool cloexec) {
     if (src >= NAS_FD_LIMIT || TASK.fds->entries[src].kind == FD_CLOSED ||
         dst >= NAS_FD_LIMIT) return (uint64_t)-EBADF;
@@ -1774,6 +1802,8 @@ struct nas_fs_result nas_fs_syscall(enum nas_syscall_op op,
     case NAS_SC_ppoll: FS_RESULT(nas_fs_ppoll(args[1], args[2], args[3], args[4]));
     case NAS_SC_dup: FS_RESULT(fd_duplicate(args[1], 0, false));
     case NAS_SC_dup2: FS_RESULT(fd_clone(args[1], args[2], false));
+    case NAS_SC_close_range:
+        FS_RESULT(sys_close_range(args[1],args[2],args[3]));
     case NAS_SC_close:
         if (args[1] >= 64 || TASK.fds->entries[args[1]].kind == FD_CLOSED)
             FS_RESULT((uint64_t)-EBADF);
