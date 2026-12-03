@@ -342,6 +342,31 @@ bool nas_unix_socket_listening(unsigned slot) {
 bool nas_unix_socket_readable(unsigned slot) {
     return nas_unix_socket_listening(slot) && socket_at(slot)->count!=0;
 }
+/* Linux's /proc/net/unix reports the live AF_UNIX socket table.
+ * This projects exactly the existing socket File state: AF_UNIX stream
+ * type 1, SS_UNCONNECTED (1)/SS_CONNECTED (3), SO_ACCEPTCON (0x10000).
+ * A shared File may have several process FD references; do not count it
+ * as several sockets or expose private provider pointers as addresses. */
+bool nas_unix_socket_proc_snapshot(unsigned slot,
+                                   struct nas_unix_proc_record *out) {
+    if(!out)return false;
+    const struct local_socket *s=socket_at(slot);
+    if(!s || !nas_file_slot_live(slot))return false;
+    *out=(struct nas_unix_proc_record){
+        .inode=(uint64_t)slot+1U,
+        .references=nas_open_files[slot].refcount,
+        .flags=s->state==SOCK_LISTEN?0x00010000U:0U,
+        .type=1U,
+        .state=s->state==SOCK_CONNECTED?3U:1U,
+        .name_length=s->name_len,
+        .abstract=s->abstract
+    };
+    if(out->name_length>sizeof(out->name))
+        out->name_length=sizeof(out->name);
+    if(out->name_length)
+        memcpy(out->name,s->name,out->name_length);
+    return true;
+}
 unsigned nas_unix_socket_name(unsigned slot,bool peer,uint8_t out[108]) {
     const struct local_socket *s=socket_at(slot);
     if(!s)return 0;
