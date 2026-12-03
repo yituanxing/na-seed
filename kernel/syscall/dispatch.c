@@ -517,6 +517,114 @@ static uint64_t task_socket_control(uint64_t *frame,enum nas_syscall_op nr,
                           finish_socket_name:finish_socket_control);
 }
 
+#if defined(__x86_64__) && defined(NAS_ENABLE_M191_ALPINE_ROOT)
+/* Exact original Alpine user-space pre-exit audit: keep separate bounded
+ * histories for the login manager, its forked session helper, elogind and
+ * DBus daemon. A single global "first 100 errors" lost the crucial session
+ * tail because early missing config/library probes exhausted it. The
+ * records contain actual Linux nr/returns from the same userspace Task.
+ * Nothing here changes syscall results, process lifetime or guest files. */
+#define NAS_LOGIN_TRACE_SLOTS 12U
+#define NAS_LOGIN_TRACE_DEPTH 36U
+struct nas_login_sysret {
+    uint64_t nr,argument,second,third,result;
+    char path[72];
+};
+struct nas_login_trace {
+    uint64_t pid;
+    unsigned next;
+    struct nas_login_sysret call[NAS_LOGIN_TRACE_DEPTH];
+};
+static struct nas_login_trace nas_login_traces[NAS_LOGIN_TRACE_SLOTS];
+static unsigned nas_login_trace_replacement;
+static bool nas_login_target(const struct nas_task *task) {
+    return task && (!strcmp(task->comm,"lightdm") ||
+                    !strcmp(task->comm,"elogind") ||
+                    !strcmp(task->comm,"dbus-daemon"));
+}
+static struct nas_login_trace *nas_login_find(uint64_t pid,bool create) {
+    struct nas_login_trace *free_slot=NULL;
+    for(unsigned i=0;i<NAS_LOGIN_TRACE_SLOTS;i++) {
+        if(nas_login_traces[i].pid==pid)return &nas_login_traces[i];
+        if(!nas_login_traces[i].pid && !free_slot)
+            free_slot=&nas_login_traces[i];
+    }
+    if(!create)return NULL;
+    if(!free_slot) {
+        free_slot=&nas_login_traces[
+            nas_login_trace_replacement++%NAS_LOGIN_TRACE_SLOTS];
+    }
+    *free_slot=(struct nas_login_trace){.pid=pid};
+    return free_slot;
+}
+static void nas_login_record(const struct nas_task *task,
+                             const uint64_t *args,uint64_t result) {
+    if(!nas_login_target(task))return;
+    const int64_t signed_result=(int64_t)result;
+    /* Store failures and sensitive transition calls; avoid flooding the
+     * finite history with successful polling, read and time probes. */
+    const bool error=signed_result<0 && signed_result>=-4095;
+    if(!error && args[0]!=59U && args[0]!=105U &&
+       args[0]!=106U && args[0]!=116U &&
+       args[0]!=117U && args[0]!=118U &&
+       args[0]!=119U && args[0]!=120U &&
+       args[0]!=231U && args[0]!=60U)return;
+    struct nas_login_trace *t=nas_login_find(task->pid,true);
+    struct nas_login_sysret *entry=
+        &t->call[t->next++%NAS_LOGIN_TRACE_DEPTH];
+    *entry=(struct nas_login_sysret){
+        .nr=args[0],.argument=args[1],.second=args[2],
+        .third=args[3],.result=result};
+    /* Log only genuine failed pathname syscalls: a successful execve
+     * replaces the user VM, so reading its old argv afterward is wrong. */
+    if(error) {
+        uint64_t pointer=0;
+        if(args[0]==2U || args[0]==21U || args[0]==59U ||
+           args[0]==83U || args[0]==87U)pointer=args[1];
+        if(args[0]==257U || args[0]==258U ||
+           args[0]==262U || args[0]==332U)pointer=args[2];
+        if(pointer) {
+            unsigned n=0;
+            for(;n<sizeof(entry->path)-1U;n++) {
+                if(!nas_user_read_bytes(pointer+n,
+                                         (uint8_t *)&entry->path[n],1))
+                    break;
+                unsigned char c=(unsigned char)entry->path[n];
+                if(!c)break;
+                if(c<32U || c>126U)entry->path[n]='?';
+            }
+            entry->path[n]=0;
+        }
+    }
+}
+static void nas_login_dump_on_exit(const struct nas_task *task,
+                                   uint64_t code) {
+    if(!nas_login_target(task) || code==0)return;
+    static unsigned dumped;
+    if(dumped++>=16U)return;
+    struct nas_login_trace *t=nas_login_find(task->pid,false);
+    nas_print("[ALPINE LOGIN EXIT AUDIT] pid=");nas_dec(task->pid);
+    nas_print(" ppid=");nas_dec(task->ppid);
+    nas_print(" comm=");nas_print(task->comm);
+    nas_print(" euid=");nas_dec(task->credentials.euid);
+    nas_print(" exit=");nas_dec(code);nas_print("\n");
+    if(!t)return;
+    const unsigned count=t->next<NAS_LOGIN_TRACE_DEPTH?
+                        t->next:NAS_LOGIN_TRACE_DEPTH;
+    for(unsigned offset=count;offset;offset--) {
+        const struct nas_login_sysret *e=
+            &t->call[(t->next-offset)%NAS_LOGIN_TRACE_DEPTH];
+        nas_print("[ALPINE LOGIN SYSCALL TAIL] pid=");
+        nas_dec(task->pid);nas_print(" nr=");nas_dec(e->nr);
+        nas_print(" ret=");nas_hex(e->result);
+        nas_print(" a1=");nas_hex(e->argument);
+        nas_print(" a2=");nas_hex(e->second);
+        if(e->path[0]) {nas_print(" path=");nas_print(e->path);}
+        nas_print("\n");
+    }
+}
+#endif
+
 /* Both ISA-normalized call arguments and the live hardware user trap belong
  * to the current task until the kernel scheduler switches. ptrace must
  * park BEFORE entering the real syscall, then observe the ACTUAL result. */
@@ -539,6 +647,11 @@ uint64_t nas_ptrace_syscall_dispatch(uint64_t *args) {
         return nas_arch_saved_return(original);
     }
     uint64_t result=syscall_dispatch(args);
+#if defined(__x86_64__) && defined(NAS_ENABLE_M191_ALPINE_ROOT)
+    if(original && nas_current_task==original &&
+       original->state==NAS_TASK_RUNNING)
+        nas_login_record(original,args,result);
+#endif
 #if defined(__x86_64__) && defined(NAS_ENABLE_M191_ALPINE_ROOT)
     /* The genuine Alpine LightDM session child may return 1 before its
      * first fork/exec of the original Xsession wrapper. Capture the REAL
@@ -1392,6 +1505,9 @@ uint64_t syscall_dispatch(const uint64_t *args) {
     if (nr == NAS_SC_setsid) return nas_session_setsid();
     if (nr == NAS_SC_setpgid) return nas_session_setpgid(args[1],args[2]);
     if (nr == NAS_SC_exit || nr == NAS_SC_exit_group) { /* exit / exit_group */
+#if defined(__x86_64__) && defined(NAS_ENABLE_M191_ALPINE_ROOT)
+        nas_login_dump_on_exit(&TASK,args[1]&255U);
+#endif
         /* PID1 is a process, not a syscall special case: all exits now
          * pass through Task/FD/group ownership cleanup. Its final group
          * completion is observed by the boot-policy owner in init/main.c. */
