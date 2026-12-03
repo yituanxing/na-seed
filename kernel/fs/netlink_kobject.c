@@ -301,6 +301,16 @@ int64_t nas_netlink_kobject_sendto(unsigned slot,const uint8_t *bytes,
      * NOT the caller's tgid, when routing to a worker. */
     const bool unicast=target_pid!=0U && groups==0U;
     const bool multicast=target_pid==0U && groups==KOBJECT_UDEV_GROUP;
+#if defined(__aarch64__) && defined(NAS_ENABLE_VIRTIO_INPUT)
+    /* Stock eudev manager/worker outcome, not merely group-1 broadcast:
+     * prove whether unicast to the worker port succeeds and whether the
+     * userspace processed-event multicast (group 2) is ever sent. */
+    static unsigned eudev_send_audits;
+    const bool audit_eudev=nas_current_task &&
+       (!strcmp(nas_current_task->comm,"udevd") ||
+        !strcmp(nas_current_task->comm,"eudevd")) &&
+       eudev_send_audits<96U;
+#endif
     if(!unicast && !multicast)return -EOPNOTSUPP;
     if(!nas_current_task || nas_current_task->credentials.euid!=0U)
         return -EPERM;
@@ -323,17 +333,59 @@ int64_t nas_netlink_kobject_sendto(unsigned slot,const uint8_t *bytes,
             struct kobject_socket *dst=live(i);
             if(!dst || !dst->ep.bound ||
                dst->ep.port_id!=target_pid)continue;
-            return queue_event(dst,bytes,length,0U,source_port,
-                               task_pid,uid,gid) ? (int64_t)length:-EAGAIN;
+            const int64_t delivered=
+                queue_event(dst,bytes,length,0U,source_port,
+                            task_pid,uid,gid) ? (int64_t)length:-EAGAIN;
+#if defined(__aarch64__) && defined(NAS_ENABLE_VIRTIO_INPUT)
+            if(audit_eudev) {
+                eudev_send_audits++;
+                nas_print("[ARM64 EUDEV WORKER TX] sender=");
+                nas_dec(task_pid);nas_print(" target_port=");
+                nas_dec(target_pid);nas_print(" owner=");
+                nas_dec(dst->ep.owner_pid);nas_print(" rc=");
+                if(delivered<0) {nas_print("-");nas_dec((uint64_t)-delivered);}
+                else nas_dec((uint64_t)delivered);
+                nas_print("\n");
+            }
+#endif
+            return delivered;
         }
+#if defined(__aarch64__) && defined(NAS_ENABLE_VIRTIO_INPUT)
+        if(audit_eudev) {
+            eudev_send_audits++;
+            nas_print("[ARM64 EUDEV WORKER TX] sender=");
+            nas_dec(task_pid);nas_print(" target_port=");
+            nas_dec(target_pid);nas_print(" rc=-");
+            nas_dec(ECONNREFUSED);nas_print("\n");
+        }
+#endif
         return -ECONNREFUSED;
     }
+#if defined(__aarch64__) && defined(NAS_ENABLE_VIRTIO_INPUT)
+    unsigned group2_accepted=0,group2_dropped=0;
+#endif
     for(unsigned i=0;i<NAS_OPEN_FILE_LIMIT;i++) {
         struct kobject_socket *dst=live(i);
-        if(dst && (dst->groups&KOBJECT_UDEV_GROUP))
-            (void)queue_event(dst,bytes,length,KOBJECT_UDEV_GROUP,
-                              source_port,task_pid,uid,gid);
+        if(dst && (dst->groups&KOBJECT_UDEV_GROUP)) {
+            const bool queued=queue_event(dst,bytes,length,
+                                          KOBJECT_UDEV_GROUP,source_port,
+                                          task_pid,uid,gid);
+#if defined(__aarch64__) && defined(NAS_ENABLE_VIRTIO_INPUT)
+            if(queued)group2_accepted++;else group2_dropped++;
+#else
+            (void)queued;
+#endif
+        }
     }
+#if defined(__aarch64__) && defined(NAS_ENABLE_VIRTIO_INPUT)
+    if(audit_eudev) {
+        eudev_send_audits++;
+        nas_print("[ARM64 EUDEV PROCESSED TX] sender=");
+        nas_dec(task_pid);nas_print(" group2_queued=");
+        nas_dec(group2_accepted);nas_print(" group2_dropped=");
+        nas_dec(group2_dropped);nas_print("\n");
+    }
+#endif
     return (int64_t)length;
 }
 int64_t nas_netlink_kobject_recvmsg(unsigned slot,uint8_t *destination,
