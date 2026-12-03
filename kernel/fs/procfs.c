@@ -871,7 +871,7 @@ static int64_t proc_unix_read(uint64_t offset,uint8_t *output,unsigned size) {
     for(unsigned slot=0;slot<NAS_OPEN_FILE_LIMIT;slot++) {
         struct nas_unix_proc_record entry;
         if(!nas_unix_socket_proc_snapshot(slot,&entry))continue;
-        mount_hex_width(&s,entry.inode,16);mount_ch(&s,' ');
+        mount_hex_width(&s,entry.inode,16);mount_word(&s,": ");
         mount_hex_width(&s,entry.references,8);
         mount_word(&s," 00000000 ");
         mount_hex_width(&s,entry.flags,8);
