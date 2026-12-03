@@ -550,7 +550,7 @@ static uint64_t sys_mount(uint64_t source_ptr,uint64_t target_ptr,
             fstype[0]?fstype:NULL,(flags&MS_RDONLY)!=0);
     }
     if(strcmp(fstype,"tmpfs") && strcmp(fstype,"proc") &&
-       strcmp(fstype,"devtmpfs"))
+       strcmp(fstype,"sysfs") && strcmp(fstype,"devtmpfs"))
         return (uint64_t)-ENODEV;
     if(!strcmp(fstype,"devtmpfs")) {
         /* A physical Alpine root already has one REAL class-backed /dev
@@ -586,6 +586,24 @@ static uint64_t sys_mount(uint64_t source_ptr,uint64_t target_ptr,
                 return !strcmp(entry.fstype,"procfs") &&
                        !strcmp(entry.source,"procfs") ?
                        0 : (uint64_t)-EBUSY;
+        }
+    }
+    if(!strcmp(fstype,"sysfs")) {
+        /* The physical-root boot already attached the genuine sysfs
+         * provider at /sys. Like procfs, accept only an exact duplicate
+         * request for that same live VFS superblock; do not invent a
+         * second sysfs tree or silently accept arbitrary mount options.
+         * Stock systemd asks mount("sysfs", "/sys", "sysfs", 0, NULL). */
+        if(strcmp(source,"sysfs") || strcmp(target,"/sys") ||
+           (flags&~14ULL) || data[0])return (uint64_t)-EINVAL;
+        for(unsigned i=0;;i++) {
+            struct nas_vfs_mount_snapshot entry;
+            rc=nas_vfs_mount_snapshot(i,&entry);
+            if(rc)return (uint64_t)-ENODEV;
+            if(strcmp(entry.target,"/sys"))continue;
+            return !strcmp(entry.fstype,"sysfs") &&
+                   !strcmp(entry.source,"sysfs") &&
+                   !entry.read_only ? 0 : (uint64_t)-EBUSY;
         }
     }
     if(flags&~(7ULL|(1ULL<<24)))return (uint64_t)-EOPNOTSUPP;
