@@ -41,7 +41,10 @@ jobs:
           # resource readbacks. Last ARM64 guest+host screenshots stayed
           # completely black even with Xfce/Thunar processes running.
           # This may add overhead and does NOT relax strict pixel gates.
-          VOID_ARM64_HOST_GL_PROBE_AB: '1'
+          # Match the last non-instrumented ARM64 desktop FAIL control
+          # (run 47088947848); the only intentional new variable is the
+          # upstream QEMU GL context fix, not expensive GL readbacks.
+          VOID_ARM64_HOST_GL_PROBE_AB: '0'
         shell: bash
         run: |
           set -euo pipefail
@@ -432,6 +435,21 @@ jobs:
           echo VOID_VIRGL_DEBUG_BINARY_INSTALLED
           readlink -f /usr/local/lib/x86_64-linux-gnu/libvirglrenderer.so.1
           echo 'LD_LIBRARY_PATH=/usr/local/lib/x86_64-linux-gnu' >> "$GITHUB_ENV"
+      - name: Build QEMU 8.2.2 with upstream post-display VirGL context fix
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends \
+            meson ninja-build pkg-config libglib2.0-dev libpixman-1-dev \
+            libfdt-dev libsdl2-dev libepoxy-dev libvirglrenderer-dev \
+            libgbm-dev libdrm-dev libslirp-dev zlib1g-dev
+          bash -n tests/qemu-8.2.2-virgl-context-backport.sh
+          bash tests/qemu-8.2.2-virgl-context-backport.sh
+          # Stop immediately on build/linkage failure instead of spending
+          # ~15 minutes on an unpatched emulator.
+          command -v qemu-system-aarch64
+          test -x build/void-xfce/aarch64/qemu-context-backport/bin/qemu-system-aarch64
+          echo VOID_QEMU_PRECISE_UPSTREAM_AB_READY=1
       - name: Restore compiled original TGOS Rust dependencies
         id: rust-cache
         uses: actions/cache/restore@v4
