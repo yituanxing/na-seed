@@ -324,9 +324,11 @@ static RENDER_BANK_OWNER: [AtomicU32; RENDER_BANKS] =
 // its original per-File ownership, GEM/VMA refs and host fence teardown.
 // Real full-Void Xfce subsequently exhausted 512 live BOs on one File;
  // 4096 bound prevents glyph and icon allocations returning ENOSPC.
-// Resource identity must cover all 2048 global File slots, not the bank:
-// use 11 File bits and 13 handle bits, retaining the 0x50 prefix and
-// never aliasing distinct (File, handle) pairs. A bank is recycled only
+// Resource identity must cover all 2048 global File slots, not the bank.
+// Keep the original (File << 16) layout for 0..511: upstream host CI
+// diagnostics inspect those real Xorg resources by this established ID.
+// Files 512..2047 use a disjoint 0x52 namespace with 12 handle bits;
+// the two ranges cannot alias. A bank is recycled only
 // after the original GPU context and all host resources are retired.
 const BO_PER_FILE: usize = 4096;
 const _: () = assert!(RENDER_SLOTS <= 2048 && BO_PER_FILE <= 4096);
@@ -384,7 +386,15 @@ fn bo_index(file: usize, handle: u32) -> Result<usize, i32> {
 }
 fn bo_resource_id(file: usize, handle: u32) -> u32 {
     debug_assert!(file < RENDER_SLOTS && handle > 0 && handle <= BO_PER_FILE as u32);
-    0x5000_0000 | ((file as u32) << 13) | handle
+    // Preserve established host-resource IDs for existing Files. This is
+    // necessary for live host VirGL probes, not just log formatting.
+    if file < RENDER_BANKS {
+        0x5000_0000 | ((file as u32) << 16) | handle
+    } else {
+        // 1536 additional File slots x 4096 BOs occupy 0x52000000..0x525fffff.
+        // handle-1 fits exactly in the independent 12-bit low segment.
+        0x5200_0000 | (((file - RENDER_BANKS) as u32) << 12) | (handle - 1)
+    }
 }
 
 // Physical pages come from NaSeed's EXISTING refcounted GEM implementation.
