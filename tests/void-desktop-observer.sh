@@ -471,6 +471,23 @@ while [ "$n" -lt 160 ]; do
                         echo "VOID_ARM64_UDEV_REPLAY_DB_MISSING event=$event"
                     fi
                 done
+                # Original eudev rule engine, dry-run only. input_id works
+                # in isolation; this checks whether full parent/sysfs/rule
+                # evaluation fails before the manager persists c13:64/65.
+                # Do not modify any distro rule, tag or daemon service.
+                for event in 0 1; do
+                    test_log="/run/naseed-arm64-udev-rule-test-$event.log"
+                    if timeout 25 udevadm test --action=add \
+                        "/sys/devices/virtual/input/input$event/event$event" \
+                        >"$test_log" 2>&1; then
+                        test_rc=0
+                    else
+                        test_rc=$?
+                    fi
+                    echo "VOID_ARM64_REAL_EUDEV_RULE_TEST_RC event=$event rc=$test_rc"
+                    grep -Ei '(^|[[:space:]])(error|failed|invalid|unable|not found)|ID_INPUT|ID_SEAT|DEVNAME|DEVPATH|RUN\{|rules.d' \
+                        "$test_log" | head -55 || :
+                done
                 if [ -r /var/log/Xorg.0.log ]; then
                     echo VOID_ARM64_UDEV_REPLAY_REAL_XORG_INPUT_LOG
                     grep -E 'config/udev: Adding input device|Using input driver.*libinput|No input driver' \
