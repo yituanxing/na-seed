@@ -19,6 +19,7 @@
 #include "dac.h"
 #include "vfs.h"
 #include "procfs.h"
+#include "devfs.h"
 #include "namespace_syscall.h"
 #include "path_request.h"
 #define TASK (*nas_current_task)
@@ -515,6 +516,40 @@ static int parse_tmpfs_options(const char *data,uint32_t *mode,
     }
     return 0;
 }
+/* Parse only devpts options that the original class-backed PTY driver
+ * really implements.  Linux mount options mode/ptmxmode are octal; gid is
+ * decimal.  In particular, newinstance is NOT accepted without an
+ * independently allocated PTY namespace. */
+static int parse_devpts_options(char *data,uint32_t *gid,uint32_t *mode,
+                                uint32_t *ptmxmode) {
+    *gid=0U;*mode=0620U;*ptmxmode=0666U;
+    if(!data[0])return 0;
+    for(char *tok=data;tok && *tok;) {
+        char *next=strchr(tok,',');
+        if(next)*next++=0;
+        unsigned base=0;
+        uint32_t *dst=NULL;
+        if(!strncmp(tok,"gid=",4)) {dst=gid;tok+=4;base=10;}
+        else if(!strncmp(tok,"mode=",5)) {dst=mode;tok+=5;base=8;}
+        else if(!strncmp(tok,"ptmxmode=",9)) {
+            dst=ptmxmode;tok+=9;base=8;
+        } else if(!strcmp(tok,"nosuid") || !strcmp(tok,"noexec")) {
+            tok=next;continue;
+        } else return -EOPNOTSUPP;
+        if(!*tok)return -EINVAL;
+        uint64_t val=0;
+        for(const char *p=tok;*p;p++) {
+            if(*p<'0' || *p>'9')return -EINVAL;
+            unsigned digit=(unsigned)(*p-'0');
+            if(digit>=base || val>(UINT32_MAX-digit)/base)return -ERANGE;
+            val=val*base+digit;
+        }
+        if(base==8 && val>0777U)return -EINVAL;
+        *dst=(uint32_t)val;
+        tok=next;
+    }
+    return 0;
+}
 static uint64_t sys_mount(uint64_t source_ptr,uint64_t target_ptr,
                           uint64_t type_ptr,uint64_t flags,
                           uint64_t data_ptr) {
@@ -548,6 +583,17 @@ static uint64_t sys_mount(uint64_t source_ptr,uint64_t target_ptr,
             return (uint64_t)-EOPNOTSUPP;
         return (uint64_t)(int64_t)nas_vfs_remount_root(
             fstype[0]?fstype:NULL,(flags&MS_RDONLY)!=0);
+    }
+    if(!strcmp(fstype,"devpts")) {
+        /* A genuine mounted devpts view, reusing the live class-owned PTY
+         * master/slave backend rather than inventing character devices. */
+        if(strcmp(source,"devpts") || strcmp(target,"/dev/pts") ||
+           (flags&~(2ULL|4ULL|8ULL)))
+            return (uint64_t)-EOPNOTSUPP;
+        uint32_t gid,mode,ptmxmode;
+        rc=parse_devpts_options(data,&gid,&mode,&ptmxmode);
+        if(rc)return (uint64_t)(int64_t)rc;
+        return (uint64_t)(int64_t)nas_vfs_mount_devpts(gid,mode,ptmxmode);
     }
     if(strcmp(fstype,"tmpfs") && strcmp(fstype,"proc") &&
        strcmp(fstype,"sysfs") && strcmp(fstype,"devtmpfs"))
@@ -620,7 +666,10 @@ static uint64_t sys_umount2(uint64_t target_ptr,uint64_t flags) {
     if(flags)return (uint64_t)-EOPNOTSUPP;
     char target[256];
     int rc=mount_target(target_ptr,target);
-    if(!rc)rc=nas_vfs_umount_tmpfs(target);
+    if(!rc) {
+        if(!strcmp(target,"/dev/pts"))rc=nas_vfs_umount_devpts();
+        else rc=nas_vfs_umount_tmpfs(target);
+    }
     return (uint64_t)(int64_t)rc;
 }
 

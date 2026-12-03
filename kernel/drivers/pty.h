@@ -9,6 +9,10 @@ struct nas_task;
 #define NAS_PTY_LIMIT 8U
 /* Publish /dev/ptmx and the /dev/pts/N class nodes. */
 int nas_pty_chrdev_init(void);
+/* Real devpts superblock tunables; applied to the existing PTY driver
+ * owners, never a second pretend /dev/pts filesystem. */
+void nas_pty_devpts_configure(bool mounted,uint32_t gid,uint32_t mode,
+                             uint32_t ptmxmode);
 int nas_pty_new(unsigned slot);
 int nas_pty_attach(unsigned number,unsigned slot);
 int nas_pty_attach_controlling(unsigned slot);

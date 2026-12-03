@@ -4,6 +4,7 @@
 #include "lookup.h"
 #include "../drivers/core/chrdev.h"
 #include "../block/device.h"
+#include "../drivers/pty.h"
 #include "../errno.h"
 #include "../lib/string.h"
 #include <stddef.h>
@@ -448,3 +449,89 @@ const struct nas_vfs_type nas_devtmpfs_type={
     .unlink=devlink_unlink,.unlink_open_safe=true,
     .statfs=devtmpfs_statfs,.read_only=false
 };
+
+/* One actual devpts mount, whose root is the EXISTING dynamic PTY directory.
+ * The process-facing /dev/pts/N inode is exactly the same class-owned PTY
+ * slave as devtmpfs: pty.c alone owns queues, sessions, termios and lifetime.
+ * /dev/pts/ptmx resolves to the existing class-backed PTMX master.
+ * One namespace cannot truthfully support newinstance or multiple mounts. */
+static struct nas_chrdev_node *devpts_ptmx_node(void) {
+    for(unsigned i=0;;i++) {
+        struct nas_chrdev_node *n=nas_chrdev_node_at(i);
+        if(!n)return NULL;
+        if(!strcmp(n->path,"/dev/ptmx"))return n;
+    }
+}
+static int devpts_root(const struct nas_vfs_mount *mount,
+                       struct nas_fs_node *out) {
+    (void)mount;
+    if(!out)return -EINVAL;
+    dir_inode(DEV_PTS_INO-1U,out);
+    return 0;
+}
+static int devpts_child(const struct nas_fs_node *parent,const char *name,
+                        struct nas_fs_node *out) {
+    if(!parent || !name || !out)return -EINVAL;
+    if(dir_number(parent)!=DEV_PTS_INO-1U)return -ENOTDIR;
+    if(!strcmp(name,"ptmx")) {
+        struct nas_chrdev_node *n=devpts_ptmx_node();
+        if(!n)return -ENODEV;
+        device_inode(n,out);
+        return 0;
+    }
+    return lookup_child(parent,name,out);
+}
+static int devpts_readdir(const struct nas_fs_node *node,uint64_t cursor,
+                          struct nas_vfs_dirent *out,unsigned maximum) {
+    if(!node || !out || !maximum)return -EINVAL;
+    if(dir_number(node)!=DEV_PTS_INO-1U)return -ENOTDIR;
+    unsigned count=0;
+    for(;count<maximum;count++,cursor++) {
+        int rc;
+        if(cursor==2U) {
+            struct nas_chrdev_node *n=devpts_ptmx_node();
+            if(!n)break;
+            rc=dirent(&out[count],"ptmx",n->devfs_ino,2U);
+        } else {
+            rc=entry_at(DEV_PTS_INO-1U,cursor<=1U?cursor:cursor-1U,
+                        &out[count]);
+        }
+        if(rc<=0)return rc<0?rc:(int)count;
+    }
+    return (int)count;
+}
+static int devpts_statfs(const struct nas_fs_node *node,
+                         struct nas_vfs_statfs *out) {
+    int rc=statfs(node,out);
+    if(!rc)out->magic=0x1cd1U; /* DEVPTS_SUPER_MAGIC */
+    return rc;
+}
+const struct nas_vfs_type nas_devpts_type={
+    .name="devpts",.linux_fstype="devpts",.exec_source_label="devpts",
+    .root=devpts_root,.lookup_child=devpts_child,
+    .read_dir=devpts_readdir,.getattr=getattr,.validate_inode=validate_inode,
+    .first_inode_pin=first_inode_pin,.last_inode_unpin=last_inode_unpin,
+    .chmod=device_chmod,.chown=device_chown,.statfs=devpts_statfs,
+    .read_only=false
+};
+static struct nas_vfs_mount devpts_mount={
+    .mountpoint="/dev/pts",.type=&nas_devpts_type,.source_label="devpts"
+};
+static bool devpts_mounted;
+int nas_vfs_mount_devpts(uint32_t gid,uint32_t mode,uint32_t ptmxmode) {
+    if(devpts_mounted)return -EBUSY;
+    if((mode&~0777U)||(ptmxmode&~0777U))return -EINVAL;
+    int rc=nas_vfs_register_mount(&devpts_mount);
+    if(rc)return rc;
+    nas_pty_devpts_configure(true,gid,mode,ptmxmode);
+    devpts_mounted=true;
+    return 0;
+}
+int nas_vfs_umount_devpts(void) {
+    if(!devpts_mounted)return -EINVAL;
+    int rc=nas_vfs_unregister_mount(&devpts_mount);
+    if(rc)return rc;
+    nas_pty_devpts_configure(false,0U,0U,0U);
+    devpts_mounted=false;
+    return 0;
+}

@@ -2061,6 +2061,10 @@ rollback:
 }
 int nas_vfs_shutdown_external_root_pseudos(void) {
     if(!external_pseudos_mounted)return -EINVAL;
+    /* Unmount the real nested PTY superblock first, before detaching /dev.
+     * VFS busy references are preserved and surfaced, never dropped. */
+    int pts_rc=nas_vfs_umount_devpts();
+    if(pts_rc && pts_rc!=-EINVAL)return pts_rc;
     for(unsigned i=sizeof(external_pseudos)/sizeof(external_pseudos[0]);i>0;i--) {
         /* /tmp was already released by runtime tmpfs shutdown. */
         if(defaults[i].type==&tmp_type)continue;

@@ -8,5 +8,9 @@ extern const struct nas_vfs_type nas_devfs_type;
 /* External-root dynamic device namespace, backed by the SAME genuine
  * registered character/block device owners, with Linux devtmpfs identity. */
 extern const struct nas_vfs_type nas_devtmpfs_type;
+/* Mounted devpts uses the same live PTY owners as /dev/ptmx and class nodes. */
+extern const struct nas_vfs_type nas_devpts_type;
+int nas_vfs_mount_devpts(uint32_t gid,uint32_t mode,uint32_t ptmxmode);
+int nas_vfs_umount_devpts(void);
 
 #endif
