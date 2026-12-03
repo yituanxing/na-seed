@@ -115,7 +115,10 @@ bool nas_parse_boot_argv(const char *cmdline,
 }
 bool nas_build_user_stack(const char *const *args, unsigned argc,
                              const char *const *vars, unsigned envc,
-                             const char *execfn, uint64_t *out_sp) {
+                             const char *execfn,
+                             const struct nas_credentials *next_credentials,
+                             uint64_t *out_sp) {
+    if(!next_credentials)return false;
     uint64_t sp = USER_STACK_TOP;
     uint64_t *arg_ptrs = nas_exec_stack_scratch.arg_ptrs;
     uint64_t *env_ptrs = nas_exec_stack_scratch.env_ptrs;
@@ -161,15 +164,16 @@ bool nas_build_user_stack(const char *const *args, unsigned argc,
     /* The initial ELF auxiliary vector is an observable Linux ABI.
      * A real Alpine nonroot exec must not inherit the old root-only
      * hardcoded IDs; libc and policy libraries consult these at startup.
-     * File set-ID transitions are separately rejected until implemented;
-     * an already differing real/effective identity still needs secure
-     * dynamic-loader startup (no unsafe env preload or search paths). */
-    AUX(11, TASK.credentials.ruid); /* AT_UID */
-    AUX(12, TASK.credentials.euid); /* AT_EUID */
-    AUX(13, TASK.credentials.rgid); /* AT_GID */
-    AUX(14, TASK.credentials.egid); /* AT_EGID */
-    AUX(23, (TASK.credentials.ruid!=TASK.credentials.euid ||
-             TASK.credentials.rgid!=TASK.credentials.egid) ? 1U : 0U);
+     * Use the staged credentials, not the OLD Task IDs.  The kernel must
+     * construct AT_EUID and AT_SECURE before committing a set-ID execve;
+     * otherwise the dynamic loader could consume LD_PRELOAD as unprivileged
+     * even though the final task has been promoted to a new effective ID. */
+    AUX(11, next_credentials->ruid); /* AT_UID */
+    AUX(12, next_credentials->euid); /* AT_EUID */
+    AUX(13, next_credentials->rgid); /* AT_GID */
+    AUX(14, next_credentials->egid); /* AT_EGID */
+    AUX(23, (next_credentials->ruid!=next_credentials->euid ||
+             next_credentials->rgid!=next_credentials->egid) ? 1U : 0U);
     AUX(25, random_address);  /* AT_RANDOM */
     AUX(31, execfn_ptr);    /* AT_EXECFN */
     AUX(0, 0);                /* AT_NULL */
@@ -206,7 +210,8 @@ bool nas_build_linux_stack(bool bash, bool busybox, uint64_t *out_sp) {
         nas_print(cmdline);
         nas_print("\n");
     }
-    if(!nas_build_user_stack(args, argc, vars, 4, args[0], out_sp))
+    if(!nas_build_user_stack(args, argc, vars, 4, args[0],
+                             &TASK.credentials,out_sp))
         return false;
     nas_task_set_commandline(nas_current_task,args,argc);
     return true;
