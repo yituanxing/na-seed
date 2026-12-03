@@ -9,6 +9,9 @@
 #include "../fd.h"
 #include "../task.h"
 #include "../drivers/input/core.h"
+#if defined(__aarch64__) && defined(NAS_ENABLE_VIRTIO_INPUT)
+#include "../drivers/serial.h"
+#endif
 
 #define KOBJECT_PROTOCOL 15U
 #define KOBJECT_KERNEL_GROUP 1U
@@ -216,12 +219,30 @@ int nas_netlink_kobject_emit_input(unsigned index,bool event_node,
     append_piece(&b,"SEQNUM=");append_integer(&b,++kobject_sequence);
     append_nul(&b);
     if(b.error)return -EOVERFLOW;
+#if defined(__aarch64__) && defined(NAS_ENABLE_VIRTIO_INPUT)
+    unsigned subscribers=0,accepted=0,rejected=0;
+#endif
     for(unsigned slot=0;slot<NAS_OPEN_FILE_LIMIT;slot++) {
         struct kobject_socket *s=live(slot);
         if(!s || !(s->groups&KOBJECT_KERNEL_GROUP))continue;
-        (void)queue_event(s,b.data,b.length,KOBJECT_KERNEL_GROUP,
-                          0,0,0,0);
+        bool queued=queue_event(s,b.data,b.length,KOBJECT_KERNEL_GROUP,
+                                0,0,0,0);
+#if defined(__aarch64__) && defined(NAS_ENABLE_VIRTIO_INPUT)
+        ++subscribers;
+        if(queued)++accepted;else ++rejected;
+#else
+        (void)queued;
+#endif
     }
+#if defined(__aarch64__) && defined(NAS_ENABLE_VIRTIO_INPUT)
+    /* Observes actual kernel queue admission, not user-space processing. */
+    if(event_node && index<2U && !strcmp(action,"add")) {
+        nas_print("[ARM64 INPUT UEVENT TX] device=");
+        nas_dec(index);nas_print(" subscribers=");nas_dec(subscribers);
+        nas_print(" queued=");nas_dec(accepted);
+        nas_print(" dropped=");nas_dec(rejected);nas_print("\n");
+    }
+#endif
     return 0;
 }
 #else
@@ -324,9 +345,29 @@ int64_t nas_netlink_kobject_recvmsg(unsigned slot,uint8_t *destination,
     const unsigned payload_len=record->length;
     const uint32_t group=record->group,source_port=record->port_id;
     const uint32_t pid=record->pid,uid=record->uid,gid=record->gid;
+#if defined(__aarch64__) && defined(NAS_ENABLE_VIRTIO_INPUT)
+    const char input_prefix[]="add@/devices/virtual/input/input";
+    bool input_record=s->ep.count && payload_len>=sizeof(input_prefix)-1U &&
+                      !memcmp(record->data,input_prefix,
+                              sizeof(input_prefix)-1U);
+#endif
     int64_t got=nas_nl_receive_checked(&s->ep,KOBJECT_QUEUE_LIMIT,
           destination,capacity,record->data,payload_len,flags,
           source,group,source_length,msg_flags,&s->overrun);
+#if defined(__aarch64__) && defined(NAS_ENABLE_VIRTIO_INPUT)
+    static unsigned input_recv_audit_count;
+    if(input_record && input_recv_audit_count++<32U) {
+        nas_print("[ARM64 INPUT UEVENT RX] task=");
+        nas_dec(nas_current_task?(uint64_t)nas_current_task->tgid:0);
+        nas_print(" socket_owner=");nas_dec(s->ep.owner_pid);
+        nas_print(" group=");nas_dec(group);
+        nas_print(" bytes=");nas_dec(payload_len);
+        nas_print(" ret=");
+        if(got<0){nas_print("-");nas_dec((uint64_t)-got);}
+        else nas_dec((uint64_t)got);
+        nas_print("\n");
+    }
+#endif
     if(got>=0) {
         if(source)nas_nl_wr32(source+4,source_port);
         s->last_sender[0]=pid;
