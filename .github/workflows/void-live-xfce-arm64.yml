@@ -476,10 +476,13 @@ jobs:
           VOID_ARM64_TCG_SMP_AB: '1'
           # Diagnostic only: preserve strict 120s PASS cutoff and record late recovery as FAILURE.
           VOID_ARM64_DIAG_LATE_VISUAL: '1'
-          # Controlled A/B: real virtio-mouse movement prevents stock Xfce
-          # screensaver idle blanking during slow ARM64 TCG first render.
-          # Never disables the original saver or weakens real pixel gating.
-          VOID_ARM64_REAL_INPUT_AB: '1'
+          # Restore the known FULL_DESKTOP_PASS control (run 46915993550):
+          # it used REAL_INPUT_AB=0. The failing comparison 46916026001
+          # and 47074600708 both injected HMP virtio-mouse events every
+          # 45 seconds, yet never reached the second KMS-front BO submit.
+          # A/B isolate the input-injection path, not the real desktop;
+          # preserve original saver, compositor, strict pixels and rootfs.
+          VOID_ARM64_REAL_INPUT_AB: '0'
           # Event-driven and read-only root X11 MapNotify/CreateNotify timeline.
           # No ptrace/polling, no desktop or strict pixel gate relaxation.
           VOID_ARM64_X11_EVENT_TRACE_AB: '1'
