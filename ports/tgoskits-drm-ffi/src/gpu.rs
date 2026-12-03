@@ -302,13 +302,20 @@ pub extern "C" fn nas_tgos_original_gpu_scanout_present() -> i32 {
 // in NaSeed's shared OpenFile slot; this mirrors upstream axdrm's per-DrmFile
 // context but intentionally does not pretend that GEM/BO/Fence FD exist.
 // The context's kernel-owned ID is disjoint from the probe's temporary ID.
-// NaSeed's shared OpenFile table (kernel/fd.h NAS_OPEN_FILE_LIMIT) has
-// 512 slots. A primary or render DRM File can occupy ANY of them, even when
-// dozens of distro services are alive. Using only 128 returned -EINVAL for
-// otherwise valid card0 opens in full Void/Xorg sessions.
-const RENDER_SLOTS: usize = 512;
+// NaSeed's shared OpenFile table has 2048 slots. Every one is a valid
+// DRM File identity; refusing slots >=512 broke stock Void after its global
+// File table grew. Only a small subset are simultaneously GPU Files.
+// Keep the large per-BO ledger in a separate, atomically allocated bank,
+// so supporting all Files does NOT quadruple the kernel's permanent .bss.
+const RENDER_SLOTS: usize = 2048;
+const RENDER_BANKS: usize = 512;
 static RENDER_CONTEXTS: [AtomicBool; RENDER_SLOTS] =
     [const { AtomicBool::new(false) }; RENDER_SLOTS];
+// 0 means no bank, otherwise bank+1. Owners are u32::MAX when unclaimed.
+static RENDER_FILE_BANK: [AtomicU32; RENDER_SLOTS] =
+    [const { AtomicU32::new(0) }; RENDER_SLOTS];
+static RENDER_BANK_OWNER: [AtomicU32; RENDER_BANKS] =
+    [const { AtomicU32::new(u32::MAX) }; RENDER_BANKS];
 // This is a bounded *transitional* NaSeed File -> original GPU resource
 // adapter. Original axdrm GEM/refcount/VM ownership is still required for
 // arbitrary Mesa BO allocation and mapping. No copied GPU command engine.
@@ -316,22 +323,21 @@ static RENDER_CONTEXTS: [AtomicBool; RENDER_SLOTS] =
 // more than 16 concurrent resources. Keep this bounded; each resource retains
 // its original per-File ownership, GEM/VMA refs and host fence teardown.
 // Real full-Void Xfce subsequently exhausted 512 live BOs on one File;
- // 4096 bound prevents glyph and icon allocations returning ENOSPC while
- // keeping each host resource ID within the existing 16-bit handle segment. The old resource ID (file << 8) would ALIAS
-// handles >=256 across files, so the handle limit cannot be widened alone.
-// Reserve 16 low bits for a per-File handle and 9 bits for the shared global
-// File slot. No resource ID is ever reused until its original QEMU UNREF
-// fence retires. C GEM/DRM share the matching 4096-handle partition.
+ // 4096 bound prevents glyph and icon allocations returning ENOSPC.
+// Resource identity must cover all 2048 global File slots, not the bank:
+// use 11 File bits and 13 handle bits, retaining the 0x50 prefix and
+// never aliasing distinct (File, handle) pairs. A bank is recycled only
+// after the original GPU context and all host resources are retired.
 const BO_PER_FILE: usize = 4096;
-const _: () = assert!(BO_PER_FILE < 65536 && RENDER_SLOTS <= 512);
-static RENDER_BO_SIZE: [AtomicU32; RENDER_SLOTS * BO_PER_FILE] =
-    [const { AtomicU32::new(0) }; RENDER_SLOTS * BO_PER_FILE];
+const _: () = assert!(RENDER_SLOTS <= 2048 && BO_PER_FILE <= 4096);
+static RENDER_BO_SIZE: [AtomicU32; RENDER_BANKS * BO_PER_FILE] =
+    [const { AtomicU32::new(0) }; RENDER_BANKS * BO_PER_FILE];
 // Keep shape facts for validating guest-supplied 3D transfers before
 // allowing the host to DMA into a pinned user-mappable GEM allocation.
-static RENDER_BO_WIDTH: [AtomicU32; RENDER_SLOTS * BO_PER_FILE] =
-    [const { AtomicU32::new(0) }; RENDER_SLOTS * BO_PER_FILE];
-static RENDER_BO_HEIGHT: [AtomicU32; RENDER_SLOTS * BO_PER_FILE] =
-    [const { AtomicU32::new(0) }; RENDER_SLOTS * BO_PER_FILE];
+static RENDER_BO_WIDTH: [AtomicU32; RENDER_BANKS * BO_PER_FILE] =
+    [const { AtomicU32::new(0) }; RENDER_BANKS * BO_PER_FILE];
+static RENDER_BO_HEIGHT: [AtomicU32; RENDER_BANKS * BO_PER_FILE] =
+    [const { AtomicU32::new(0) }; RENDER_BANKS * BO_PER_FILE];
 /* A full per-File handle table is distinct from ENOSPC returned by the
  * global GEM object pool. Record which one is actually exhausted before
  * adjusting resource lifetime/size; never silently recycle host BO IDs. */
@@ -366,11 +372,19 @@ fn bo_index(file: usize, handle: u32) -> Result<usize, i32> {
     if file >= RENDER_SLOTS || handle == 0 || handle > BO_PER_FILE as u32 {
         return Err(-2); // ENOENT; never resolve other files' BOs
     }
-    Ok(file * BO_PER_FILE + (handle as usize - 1))
+    let encoded = RENDER_FILE_BANK[file].load(Ordering::Acquire);
+    if encoded == 0 || encoded as usize > RENDER_BANKS {
+        return Err(-2);
+    }
+    let bank = (encoded - 1) as usize;
+    if RENDER_BANK_OWNER[bank].load(Ordering::Acquire) != file as u32 {
+        return Err(-2); // A retired bank cannot resolve a different File.
+    }
+    Ok(bank * BO_PER_FILE + (handle as usize - 1))
 }
 fn bo_resource_id(file: usize, handle: u32) -> u32 {
     debug_assert!(file < RENDER_SLOTS && handle > 0 && handle <= BO_PER_FILE as u32);
-    0x5000_0000 | ((file as u32) << 16) | handle
+    0x5000_0000 | ((file as u32) << 13) | handle
 }
 
 // Physical pages come from NaSeed's EXISTING refcounted GEM implementation.
@@ -409,6 +423,19 @@ pub extern "C" fn nas_tgos_original_gpu_render_open(slot: u32) -> i32 {
     if RENDER_CONTEXTS[index].swap(true, Ordering::AcqRel) {
         return -16;
     }
+    // A global File slot is NOT a GPU ledger index. Reserve one sparse bank
+    // before issuing CTX_CREATE, then publish it for all BO operations.
+    // Compare-exchange prevents two concurrent DRM opens sharing a bank.
+    let bank = RENDER_BANK_OWNER.iter().position(|owner|
+        owner.compare_exchange(
+            u32::MAX, slot, Ordering::AcqRel, Ordering::Acquire
+        ).is_ok()
+    );
+    let Some(bank) = bank else {
+        RENDER_CONTEXTS[index].store(false, Ordering::Release);
+        return -24; // ENFILE: all GPU banks genuinely occupied.
+    };
+    RENDER_FILE_BANK[index].store((bank + 1) as u32, Ordering::Release);
     let result = with_device(|gpu| {
         if !gpu.has_virgl() { return Err(-95); }
         gpu.ctx_create(render_ctx_id(index), "naseed-alpine-render", 0)
@@ -423,6 +450,8 @@ pub extern "C" fn nas_tgos_original_gpu_render_open(slot: u32) -> i32 {
         // don't let a reused File slot alias the same GPU context ID.
         // The experimental driver fails closed until a device reset.
         if e != -5 {
+            RENDER_FILE_BANK[index].store(0, Ordering::Release);
+            RENDER_BANK_OWNER[bank].store(u32::MAX, Ordering::Release);
             RENDER_CONTEXTS[index].store(false, Ordering::Release);
         }
         return e;
@@ -470,10 +499,18 @@ pub extern "C" fn nas_tgos_original_gpu_render_close(slot: u32) -> i32 {
     });
     match result {
         Ok(()) => {
+            // Host UNREF and CTX_DESTROY fences have completed. Only now is
+            // it safe for a different global File to reuse the BO bank.
+            let encoded = RENDER_FILE_BANK[index].swap(0, Ordering::AcqRel);
+            if encoded == 0 || encoded as usize > RENDER_BANKS {
+                return -5;
+            }
+            RENDER_BANK_OWNER[(encoded - 1) as usize]
+                .store(u32::MAX, Ordering::Release);
             RENDER_CONTEXTS[index].store(false, Ordering::Release);
             0
         }
-        // A failed retirement must NOT release the context ID for reuse.
+        // A failed retirement must NOT release the context ID or BO bank.
         Err(e) => e,
     }
 }
