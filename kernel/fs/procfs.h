@@ -24,7 +24,8 @@ enum nas_proc_kind {
     NAS_PROC_NET_STAT_DIR, NAS_PROC_NET_STAT_RT_CACHE,
     NAS_PROC_NET_STAT_NASEED_LINK,
     /* Append only: numeric procfs inode identifiers must not shift. */
-    NAS_PROC_CMDLINE, NAS_PROC_DEVICES, NAS_PROC_PARTITIONS
+    NAS_PROC_CMDLINE, NAS_PROC_DEVICES, NAS_PROC_PARTITIONS,
+    NAS_PROC_NET_UNIX
 };
 /* pid identifies the actual TID for task/<tid>; tgid records the
  * parent process directory. The same node is owned by the shared FD.
