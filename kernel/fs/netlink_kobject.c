@@ -323,7 +323,7 @@ int64_t nas_netlink_kobject_sendto(unsigned slot,const uint8_t *bytes,
             for(unsigned pos=offset+sizeof(prefix)-1U;
                 pos<length && n<sizeof(event_path)-1U;pos++) {
                 unsigned char c=bytes[pos];
-                if(!c || c=='\\n')break;
+                if(!c || c=='\n')break;
                 event_path[n++]=c>=32U && c<=126U?(char)c:'?';
             }
             break;
