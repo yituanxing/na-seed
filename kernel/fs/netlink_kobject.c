@@ -310,6 +310,25 @@ int64_t nas_netlink_kobject_sendto(unsigned slot,const uint8_t *bytes,
        (!strcmp(nas_current_task->comm,"udevd") ||
         !strcmp(nas_current_task->comm,"eudevd")) &&
        eudev_send_audits<96U;
+    /* The input uevent queue already reaches udevd. Different workers
+     * emit unrelated group-2 completion packets, so log the ACTUAL
+     * DEVPATH property of each unmodified worker/monitor message before
+     * attributing a completion to /devices/virtual/input/event{0,1}. */
+    char event_path[116]={0};
+    if(audit_eudev) {
+        static const char prefix[]="DEVPATH=";
+        for(unsigned offset=0;offset+sizeof(prefix)-1U<length;offset++) {
+            if(memcmp(bytes+offset,prefix,sizeof(prefix)-1U))continue;
+            unsigned n=0;
+            for(unsigned pos=offset+sizeof(prefix)-1U;
+                pos<length && n<sizeof(event_path)-1U;pos++) {
+                unsigned char c=bytes[pos];
+                if(!c || c=='\\n')break;
+                event_path[n++]=c>=32U && c<=126U?(char)c:'?';
+            }
+            break;
+        }
+    }
 #endif
     if(!unicast && !multicast)return -EOPNOTSUPP;
     if(!nas_current_task || nas_current_task->credentials.euid!=0U)
@@ -342,7 +361,9 @@ int64_t nas_netlink_kobject_sendto(unsigned slot,const uint8_t *bytes,
                 nas_print("[ARM64 EUDEV WORKER TX] sender=");
                 nas_dec(task_pid);nas_print(" target_port=");
                 nas_dec(target_pid);nas_print(" owner=");
-                nas_dec(dst->ep.owner_pid);nas_print(" rc=");
+                nas_dec(dst->ep.owner_pid);
+                if(event_path[0]) {nas_print(" devpath=");nas_print(event_path);}
+                nas_print(" rc=");
                 if(delivered<0) {nas_print("-");nas_dec((uint64_t)-delivered);}
                 else nas_dec((uint64_t)delivered);
                 nas_print("\n");
@@ -383,7 +404,9 @@ int64_t nas_netlink_kobject_sendto(unsigned slot,const uint8_t *bytes,
         nas_print("[ARM64 EUDEV PROCESSED TX] sender=");
         nas_dec(task_pid);nas_print(" group2_queued=");
         nas_dec(group2_accepted);nas_print(" group2_dropped=");
-        nas_dec(group2_dropped);nas_print("\n");
+        nas_dec(group2_dropped);
+        if(event_path[0]) {nas_print(" devpath=");nas_print(event_path);}
+        nas_print("\n");
     }
 #endif
     return (int64_t)length;
