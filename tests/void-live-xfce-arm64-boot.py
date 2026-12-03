@@ -161,6 +161,18 @@ def monitor_connect():
     deadline = time.monotonic() + 20
     last_error = None
     while time.monotonic() < deadline:
+        # An early host-side QEMU crash cannot create an HMP monitor.
+        # Surface that failure immediately instead of reporting a 20-second
+        # misleading "monitor refused" error as a guest kernel regression.
+        if not guest.isalive():
+            try:
+                guest.read_nonblocking(size=8192, timeout=0)
+            except (pexpect.EOF, pexpect.TIMEOUT):
+                pass
+            raise RuntimeError(
+                "QEMU exited before HMP monitor became ready "
+                f"(exitstatus={guest.exitstatus}, signal={guest.signalstatus})"
+            )
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(5)
         try:
@@ -268,8 +280,18 @@ def full_desktop_visible(rgb, width, height):
 errors = []
 qemu_started = time.monotonic()
 print("VOID_QEMU_START", flush=True)
+# Limit the SDL/VirGL context experiment to the actual QEMU child. It must
+# not preload the shim into Xvfb, the Python test driver, or distro tooling.
+qemu_env = os.environ.copy()
+qemu_ctx0_shim = qemu_env.pop("VOID_ARM64_QEMU_SDL_CTX0_PRELOAD", "")
+if qemu_ctx0_shim:
+    if not Path(qemu_ctx0_shim).is_file():
+        raise RuntimeError("missing QEMU-only SDL context shim: " + qemu_ctx0_shim)
+    qemu_env["LD_PRELOAD"] = qemu_ctx0_shim
+    print("VOID_QEMU_ONLY_SDL_CTX0_SHIM=" + qemu_ctx0_shim, flush=True)
 with (work / "void-serial.log").open("w") as log:
-    guest = pexpect.spawn("qemu-system-aarch64", args, encoding="utf-8",
+    guest = pexpect.spawn("qemu-system-aarch64", args, env=qemu_env,
+                          encoding="utf-8",
                           codec_errors="replace", timeout=120)
     guest.logfile_read = LiveSerial(log)
     monitor = None
