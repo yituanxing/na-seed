@@ -15,14 +15,19 @@
  * syscall boundary; each task retains its own user CPU/VM state.
  * Process slots are finite; exhaustion returns Linux EAGAIN from fork.
  * The bounded registry accommodates genuine concurrent GTK/VTE desktop
- * processes and threads plus independent 16 KiB syscall stacks. Real Void
- * Xfce reaches 96/96 live slots (no zombies) while launching its desktop,
- * so reserve headroom for the normal GTK/GVfs/DBus worker bursts. Exhaustion
- * is reported rather than silently discarding a fork/clone request.
- * Scheduler/exit/futex/group-signal loops follow this shared limit;
- * open-file-description pool has its own independent capacity.
+ * processes and threads plus independent 16 KiB syscall stacks. Original
+ * Void ARM64/Xfce and x86-64/glibc each saturated 192/192 live slots
+ * (at most two zombies), preventing real udev workers and GTK children
+ * from being created. Reserve measured headroom for original concurrent
+ * GTK/GVfs/DBus/network-service threads instead of disabling services.
+ * The increased bound adds 192 owned 16-KiB entry stacks plus 8-KiB
+ * bootstrap stacks and Task records; all scheduling, exit, futex and
+ * signal loops retain the single shared limit. Exhaustion still returns
+ * EAGAIN rather than fabricating fork/clone success.
+ * This is a capacity experiment, not proof that abnormal thread creation
+ * or slow worker completion has been fixed.
  */
-#define NAS_TASK_LIMIT 192
+#define NAS_TASK_LIMIT 384
 #define NAS_POSIX_TIMERS 8
 struct nas_posix_timer {
     uint64_t deadline_ns,interval_ns,thread_tid;
