@@ -503,6 +503,61 @@ while [ "$n" -lt 160 ]; do
             fi
             echo VOID_ARM64_GENUINE_UDEV_INPUT_COLDPLUG_REPLAY_END
         fi
+        # Native-original Xfce udev isolation: both modes are genuine
+        # publisher udevadm calls. Neither injects fake device tags or
+        # changes any desktop process, graphics API or pixel threshold.
+        # Compare their effect separately against the already repeated
+        # no-diagnostic ARM64 2/2 FULL DESKTOP PASS control.
+        if [ -f /etc/naseed-arm64-udev-trigger-only ]; then
+            echo VOID_ARM64_UDEV_TRIGGER_ONLY_BEGIN
+            if command -v udevadm >/dev/null 2>&1; then
+                if timeout 20 udevadm trigger --action=add \
+                    --subsystem-match=input --verbose; then
+                    trigger_rc=0
+                else
+                    trigger_rc=$?
+                fi
+                echo "VOID_ARM64_UDEV_TRIGGER_ONLY_RC=$trigger_rc"
+                if timeout 24 udevadm settle --timeout=20; then
+                    settle_rc=0
+                else
+                    settle_rc=$?
+                fi
+                echo "VOID_ARM64_UDEV_TRIGGER_ONLY_SETTLE_RC=$settle_rc"
+                for event in 0 1; do
+                    minor=$((64+event))
+                    if [ -r "/run/udev/data/c13:$minor" ]; then
+                        echo "VOID_ARM64_UDEV_TRIGGER_ONLY_DB_PRESENT event=$event"
+                    else
+                        echo "VOID_ARM64_UDEV_TRIGGER_ONLY_DB_ABSENT event=$event"
+                    fi
+                done
+            else
+                echo VOID_ARM64_UDEV_TRIGGER_ONLY_UNAVAILABLE
+            fi
+            echo VOID_ARM64_UDEV_TRIGGER_ONLY_END
+        fi
+        if [ -f /etc/naseed-arm64-udev-rules-only ]; then
+            echo VOID_ARM64_UDEV_RULES_ONLY_BEGIN
+            if command -v udevadm >/dev/null 2>&1; then
+                for event in 0 1; do
+                    rules_log="/run/naseed-udev-rules-only-$event.log"
+                    if timeout 25 udevadm test --action=add \
+                        "/sys/devices/virtual/input/input$event/event$event" \
+                        >"$rules_log" 2>&1; then
+                        rules_rc=0
+                    else
+                        rules_rc=$?
+                    fi
+                    echo "VOID_ARM64_UDEV_RULES_ONLY_RC event=$event rc=$rules_rc"
+                    grep -Ei 'ID_INPUT|ID_SEAT|error|failed|DEVPATH' \
+                        "$rules_log" | head -30 || :
+                done
+            else
+                echo VOID_ARM64_UDEV_RULES_ONLY_UNAVAILABLE
+            fi
+            echo VOID_ARM64_UDEV_RULES_ONLY_END
+        fi
         echo VOID_DESKTOP_OBSERVER_PASS_REAL_XFCE_PROCESSES
         ps -ef
         sv status lightdm

@@ -543,6 +543,28 @@ PY_SCREEN_IDLE_AB
         ;;
 esac
 
+# Isolate the actual eudev event path from pure rule-engine workload.
+# These are mutually exclusive, fail-closed diagnostic lanes on disposable
+# publisher rootfs copies. Baseline 'none' is unchanged.
+udev_diag_ab=${VOID_ARM64_UDEV_DIAG_AB:-none}
+case "$udev_diag_ab" in
+    none)
+        echo VOID_ARM64_UDEV_DIAG_MODE_STAGED=none
+        ;;
+    trigger-only)
+        sudo touch "$root/etc/naseed-arm64-udev-trigger-only"
+        echo VOID_ARM64_UDEV_DIAG_MODE_STAGED=trigger-only
+        ;;
+    rules-only)
+        sudo touch "$root/etc/naseed-arm64-udev-rules-only"
+        echo VOID_ARM64_UDEV_DIAG_MODE_STAGED=rules-only
+        ;;
+    *)
+        echo "VOID_ARM64_UDEV_DIAG_MODE_INVALID=$udev_diag_ab" >&2
+        exit 2
+        ;;
+esac
+
 # Extra guest diagnostics (udevadm trigger/settle/rules tests) are
 # invasive to the genuine eudev event pipeline and expensive under TCG.
 # Leave OFF for real-original-desktop baseline, opt in only when required.

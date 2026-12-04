@@ -26,6 +26,9 @@ jobs:
         # another ARM TCG lane on already-falsified saver hypothesis.
         screen_idle_ab: [stock]
         qemu_ab: [system]
+        # Establish whether the regression comes from actual input
+        # uevents or expensive rule dry-runs, NOT simply their combination.
+        udev_diag_ab: [trigger-only, rules-only]
     steps:
       - uses: actions/checkout@v4
       - name: Install native AArch64 QEMU, cross-rootfs and GPU tools
@@ -525,6 +528,7 @@ jobs:
           # No synthetic input and no expensive udev worker replay in
           # the exact upstream software/renderer acceptance baseline.
           VOID_ARM64_UDEV_REPLAY_AB: '0'
+          VOID_ARM64_UDEV_DIAG_AB: ${{ matrix.udev_diag_ab }}
           # Event-driven and read-only root X11 MapNotify/CreateNotify timeline.
           # No ptrace/polling, no desktop or strict pixel gate relaxation.
           VOID_ARM64_X11_EVENT_TRACE_AB: '1'
@@ -586,7 +590,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: actual-void-xfce-arm64-${{ matrix.screen_idle_ab }}-${{ matrix.qemu_ab }}
+          name: actual-void-xfce-arm64-${{ matrix.screen_idle_ab }}-${{ matrix.qemu_ab }}-${{ matrix.udev_diag_ab }}
           path: |
             build/void-xfce/aarch64/void-serial.log
             build/void-xfce/aarch64/ci.log
