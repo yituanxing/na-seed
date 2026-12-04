@@ -4,6 +4,7 @@ from pathlib import Path
 import os
 import pexpect
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -333,6 +334,7 @@ with (work / "void-serial.log").open("w") as log:
         guest_capture_supported = True
         verified_scanout_frames = 0
         best_scanout = (0, 0, 0)
+        best_host_content = (0.0, 0.0, 0, 0)
         actual_frame = re.compile(
             r"\[KMS ACTUAL FRAME\] fb=(\d+) samples=(\d+) colors=(\d+) "
             r"nonblack=(\d+) checksum=(\d+) present_ok=(\d+)")
@@ -455,7 +457,9 @@ with (work / "void-serial.log").open("w") as log:
             if matched == 0:
                 fb, samples, colors, nonblack, checksum, presented = (
                     int(guest.match.group(i)) for i in range(1, 7))
-                best_scanout = (colors, nonblack, samples)
+                if presented == 1:
+                    best_scanout = max(best_scanout, (colors, nonblack, samples),
+                                       key=lambda sample: (sample[1], sample[0], sample[2]))
                 if samples >= 10000 and colors >= 80 and nonblack >= 300 and presented == 1:
                     verified_scanout_frames += 1
                     print(f"VOID_GPU_GENUINE_PRESENT_SAMPLE fb={fb} colors={colors} nonblack={nonblack} checksum={checksum} verified={verified_scanout_frames}",
@@ -484,6 +488,22 @@ with (work / "void-serial.log").open("w") as log:
                           f"changed={host_changed} guest_area={guest_area:.3f} "
                           f"guest_regions={guest_regions} guest_columns={guest_columns} "
                           f"guest_backdrop={guest_backdrop:.3f} viewport={host_viewport}", flush=True)
+                    # Preserve the best ONSCREEN evidence before a
+                    # following black capture can overwrite the usual
+                    # artifact. Never feed this archival copy to any gate.
+                    content_score = (guest_backdrop, guest_area,
+                                     host_changed, host_colors)
+                    if guest_area >= 0.04 and content_score > best_host_content:
+                        best_host_content = content_score
+                        try:
+                            shutil.copyfile(work / "void-desktop.xwd",
+                                            work / "void-best-actual-desktop.xwd")
+                        except OSError as exc:
+                            print(f"VOID_BEST_SCREEN_CAPTURE_ERROR: {exc}",
+                                  flush=True)
+                        else:
+                            print(f"VOID_BEST_ACTUAL_HOST_FRAME attempt={attempt} "
+                                  f"viewport={host_viewport}", flush=True)
                     # Genuine partial Xfce panels can precede the complete
                     # wallpaper. Track real guest visual progress for the
                     # bounded TCG settling window, not for desktop PASS.

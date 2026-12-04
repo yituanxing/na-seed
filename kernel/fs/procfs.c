@@ -169,6 +169,7 @@ bool nas_proc_lookup(const char *path,struct nas_proc_node *out) {
     else if(!strcmp(p,"/cwd") && !living(pid)->is_thread)
         out->kind=NAS_PROC_PID_CWD_LINK;
     else if(!strcmp(p,"/mounts"))out->kind=NAS_PROC_MOUNTS;
+    else if(!strcmp(p,"/mountinfo"))out->kind=NAS_PROC_PID_MOUNTINFO;
     else return false;
     return true;
 }
@@ -221,6 +222,7 @@ bool nas_proc_node_from_ino(uint64_t ino,struct nas_proc_node *out) {
             case NAS_PROC_PID_STAT:case NAS_PROC_PID_STATUS:
             case NAS_PROC_PID_COMM:case NAS_PROC_PID_CMDLINE:
             case NAS_PROC_PID_STATM:case NAS_PROC_PID_CGROUP:
+            case NAS_PROC_PID_MOUNTINFO:
                 node.kind=(uint8_t)kind;node.tgid=task->tgid;break;
             default:return false;
             }
@@ -232,7 +234,7 @@ bool nas_proc_node_from_ino(uint64_t ino,struct nas_proc_node *out) {
             case NAS_PROC_TASK_DIR:case NAS_PROC_FD_DIR:
             case NAS_PROC_FDINFO_DIR:case NAS_PROC_PID_MAPS:
             case NAS_PROC_MOUNTS:case NAS_PROC_PID_CWD_LINK:
-            case NAS_PROC_PID_CGROUP:
+            case NAS_PROC_PID_CGROUP:case NAS_PROC_PID_MOUNTINFO:
                 node.kind=(uint8_t)tag;break;
             default:return false;
             }
@@ -346,7 +348,7 @@ bool nas_proc_child(struct nas_proc_node directory,unsigned index,
     static const char *const root[]={"self","meminfo","uptime","version","cpuinfo","stat","loadavg","vmstat",
                                     "mounts","filesystems","cmdline","devices",
                                     "partitions","sys","locks","slabinfo","sysvipc","net"};
-    static const char *const process[]={"stat","status","comm","cmdline","statm","task","fd","fdinfo","maps","mounts","cwd","cgroup"};
+    static const char *const process[]={"stat","status","comm","cmdline","statm","task","fd","fdinfo","maps","mounts","cwd","cgroup","mountinfo"};
     if(!name || !node)return false;
     if(directory.kind==NAS_PROC_ROOT) {
         if(index<sizeof(root)/sizeof(root[0])) {
@@ -445,9 +447,11 @@ bool nas_proc_child(struct nas_proc_node directory,unsigned index,
     unsigned count=directory.kind==NAS_PROC_PID_DIR ?
         sizeof(process)/sizeof(process[0]) :
         5U; /* TID-local stat/status/comm/cmdline/statm only */
-    if(directory.kind==NAS_PROC_TID_DIR && index==count) {
-        memcpy(name,"cgroup",7U);
-        *node=(struct nas_proc_node){NAS_PROC_PID_CGROUP,directory.pid,
+    if(directory.kind==NAS_PROC_TID_DIR && (index==count || index==count+1U)) {
+        bool mountinfo=index!=count;
+        memcpy(name,mountinfo?"mountinfo":"cgroup",mountinfo?10U:7U);
+        *node=(struct nas_proc_node){mountinfo?NAS_PROC_PID_MOUNTINFO:
+                                    NAS_PROC_PID_CGROUP,directory.pid,
                                     directory.tgid,0};
         return true;
     }
@@ -459,7 +463,8 @@ bool nas_proc_child(struct nas_proc_node directory,unsigned index,
                     NAS_PROC_PID_STATM,NAS_PROC_TASK_DIR,
                     NAS_PROC_FD_DIR,NAS_PROC_FDINFO_DIR,
                     NAS_PROC_PID_MAPS,NAS_PROC_MOUNTS,
-                    NAS_PROC_PID_CWD_LINK,NAS_PROC_PID_CGROUP};
+                    NAS_PROC_PID_CWD_LINK,NAS_PROC_PID_CGROUP,
+                    NAS_PROC_PID_MOUNTINFO};
     *node=(struct nas_proc_node){kind[index],directory.pid,
         directory.kind==NAS_PROC_TID_DIR?directory.tgid:
         (kind[index]==NAS_PROC_TASK_DIR?directory.pid:0),0};
@@ -712,6 +717,32 @@ static void mount_decimal(struct nas_mount_stream *s,uint64_t n) {
     do {digits[count++]=(char)('0'+n%10U);n/=10U;}
     while(n && count<sizeof(digits));
     while(count)mount_ch(s,digits[--count]);
+}
+/* A mountinfo line describes one actual default-namespace attachment.
+ * Current providers mount their entire superblock at root (/); bind roots
+ * and shared/slave tags are absent, never synthesized. This enumerator
+ * will need to select the target Task's view before enabling NEWNS. */
+static int64_t proc_mountinfo_read(uint64_t offset,uint8_t *output,unsigned size) {
+    if(!size)return 0;
+    struct nas_mount_stream s={.skip=offset,.output=output,.capacity=size};
+    for(unsigned ordinal=0;;ordinal++) {
+        struct nas_vfs_mount_snapshot mount;
+        int rc=nas_vfs_mount_snapshot(ordinal,&mount);
+        if(rc==-ENOENT)return (int64_t)s.produced;
+        if(rc)return s.produced ? (int64_t)s.produced : rc;
+        mount_decimal(&s,mount.mount_id);mount_ch(&s,' ');
+        mount_decimal(&s,mount.parent_id);mount_ch(&s,' ');
+        mount_decimal(&s,((mount.device>>8)&0xfffU)|((mount.device>>32)&~0xfffULL));
+        mount_ch(&s,':');
+        mount_decimal(&s,(mount.device&0xffU)|((mount.device>>12)&~0xffULL));
+        mount_word(&s," / ");
+        mount_field(&s,mount.target);
+        mount_word(&s,mount.read_only?" ro - ":" rw - ");
+        mount_field(&s,mount.fstype);mount_ch(&s,' ');
+        mount_field(&s,mount.source);
+        mount_word(&s,mount.super_read_only?" ro\n":" rw\n");
+        if(s.produced==size)return (int64_t)size;
+    }
 }
 /* The kernel device registries are authoritative for /proc/devices and
  * /proc/partitions. No static Linux major-number fiction: only registered,
@@ -971,6 +1002,8 @@ int64_t nas_proc_read(struct nas_proc_node node,uint64_t offset,
         return proc_maps_read(t,offset,output,size);
     if(node.kind==NAS_PROC_MOUNTS)
         return proc_mounts_read(offset,output,size);
+    if(node.kind==NAS_PROC_PID_MOUNTINFO)
+        return proc_mountinfo_read(offset,output,size);
     if(node.kind==NAS_PROC_PID_CGROUP) {
         char path[512];
         int rc=nas_cgroup2_task_path(t,path,sizeof(path));

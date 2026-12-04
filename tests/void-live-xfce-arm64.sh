@@ -629,7 +629,8 @@ sh tests/native-boot.sh aarch64
 NAS_ENABLE_LWEXT4=1 NAS_ENABLE_VIRTIO_BLK=1 NAS_ENABLE_VIRTIO_INPUT=1 \
 NAS_ENABLE_VIRTIO_GPU=1 NAS_ENABLE_M191_ALPINE_ROOT=1 NAS_M241_PLATFORM_POWERDOWN=1 \
 NAS_EXPERIMENT_TGOS_DRM_FFI=1 NAS_EXPERIMENT_TGOS_GPU_OWNER=1 \
-NAS_ENABLE_M253_NONROOT_DAC=1 NAS_M253_DAC_ENFORCEMENT_COMPLETE=1 make ARCH=aarch64 kernel
+NAS_ENABLE_M253_NONROOT_DAC=1 NAS_M253_DAC_ENFORCEMENT_COMPLETE=1 \
+NAS_DIAG_VOID_XFWM_WAIT=1 make ARCH=aarch64 kernel
 cp "build/native-boot/aarch64/efi.img" "$work/boot-efi.img"
 mcopy -o -i "$work/boot-efi.img" "build/port-aarch64/full/kernel.elf" ::/boot/kernel
 mcopy -i "$work/boot-efi.img" "$work/rescue.cpio" ::/boot/rescue.cpio

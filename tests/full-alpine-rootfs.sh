@@ -12,6 +12,14 @@ if [ "${NAS_FULL_XFCE:-0}" = 1 ]; then
 else
     work="$PWD/build/full-alpine/$arch"
 fi
+xfwm_compositor=${NAS_ALPINE_XFWM_COMPOSITOR:-stock}
+case "$xfwm_compositor" in
+    stock) ;;
+    off) test "$arch" = x86_64 && test "${NAS_FULL_XFCE:-0}" = 1 &&
+         test "${NAS_FAST_DESKTOP:-0}" = 1 && test "${NAS_ALPINE_X86_ACCEL:-tcg}" = kvm ||
+         { echo "compositor-off is only an explicit x86_64 KVM Xfce diagnostic" >&2; exit 2; } ;;
+    *) echo "invalid NAS_ALPINE_XFWM_COMPOSITOR: $xfwm_compositor" >&2; exit 2 ;;
+esac
 root="$work/root"
 mkdir -p "$work"
 version=3.23.7
@@ -45,6 +53,26 @@ fi
 sudo rm -rf "$root"
 mkdir -p "$root"
 sudo tar --numeric-owner -xf "$work/installed-root.tar" -C "$root"
+if [ "$xfwm_compositor" = off ]; then
+    # Only the throwaway extracted guest/user preference changes. Never
+    # rewrite packages, distro binaries, the cached tar or the visual gate.
+    home="$root/home/desktop"
+    test -d "$home" && test ! -L "$home"
+    owner=$(stat -c '%u' "$home")
+    group=$(stat -c '%g' "$home")
+    test "$owner" != 0
+    dir="$home"
+    for part in .config xfce4 xfconf xfce-perchannel-xml; do
+        dir="$dir/$part"
+        test ! -L "$dir"
+        if [ ! -d "$dir" ]; then
+            sudo install -d -m 0755 -o "$owner" -g "$group" "$dir"
+        fi
+    done
+    sudo python3 tests/full-alpine-xfwm-preference.py "$dir/xfwm4.xml"
+    sudo chown "$owner:$group" "$dir/xfwm4.xml"
+    echo "ALPINE_XFWM_COMPOSITOR_DIAGNOSTIC=off"
+fi
 # Docker export includes the container sentinel /.dockerenv. It belongs to
 # the image-building *host*, not to the installed Alpine operating system.
 # If carried into the physical ext4, OpenRC classifies NaSeed as [DOCKER]
@@ -199,9 +227,17 @@ for phase in install reboot; do
     if LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
       xvfb-run -a -s "-screen 0 1280x800x24 +extension GLX" \
       env NAS_ENABLE_M253_PROBE=1 python3 tests/full-alpine-boot.py "$arch" "$work" "$phase"; then
-        echo "PASS: $arch $phase full original Alpine guest acceptance"
+        if [ "$xfwm_compositor" = off ]; then
+            echo "DIAGNOSTIC PASS: $arch $phase Alpine compositor-off comparison"
+        else
+            echo "PASS: $arch $phase full original Alpine guest acceptance"
+        fi
     else
-        echo "FAIL: $arch $phase full original Alpine guest acceptance" >&2
+        if [ "$xfwm_compositor" = off ]; then
+            echo "DIAGNOSTIC FAIL: $arch $phase Alpine compositor-off comparison" >&2
+        else
+            echo "FAIL: $arch $phase full original Alpine guest acceptance" >&2
+        fi
         failed=1
     fi
     if [ "${NAS_FAST_DESKTOP:-0}" = 1 ]; then
@@ -230,7 +266,9 @@ for phase in install reboot; do
     fi
 done
 test "$failed" -eq 0
-if [ "${NAS_FAST_DESKTOP:-0}" = 1 ]; then
+if [ "$xfwm_compositor" = off ]; then
+    echo "DIAGNOSTIC PASS: $arch Alpine Xfce with compositor disabled, real pixels and clean shutdown"
+elif [ "${NAS_FAST_DESKTOP:-0}" = 1 ]; then
     echo "PASS: $arch FAST original Alpine Xfce, Thunar, real VirGL pixels, clean shutdown"
 else
     echo "PASS: $arch installed Alpine complete profile booted, apk/desktop/toolchain and reboot verified"

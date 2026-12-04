@@ -621,7 +621,13 @@ int nas_vfs_mount_snapshot(unsigned ordinal,
                strlen(slot->source_label)+1);
         memcpy(out->fstype,fstype,type_length+1);
         memcpy(out->target,slot->path,strlen(slot->path)+1);
+        const struct nas_fs_node *parent=mount_parent_inode(slot);
+        out->mount_id=out->device=slot->device_id;
+        out->parent_id=parent ? parent->mount_id : slot->device_id;
         out->read_only=mnt->read_only || mnt->type->read_only;
+        /* Today the root ext4 remount changes both the live provider and
+         * its view. There are no read-only bind views yet. */
+        out->super_read_only=out->read_only;
         out->permanent=mnt->permanent;
         return 0;
     }

@@ -6,6 +6,14 @@ on:
       - experiment/alpine-xfce-service-order-20261130
       - experiment/alpine-lightdm-preexec-audit-20261130
   workflow_dispatch:
+    inputs:
+      xfwm_compositor:
+        description: "Stock default, or an explicit compositor-off diagnostic"
+        type: choice
+        options:
+          - stock
+          - "off"
+        default: stock
 permissions:
   contents: read
 env:
@@ -16,6 +24,13 @@ concurrency:
   cancel-in-progress: true
 jobs:
   original-alpine-xfce-fast:
+    name: Alpine x86 original Xfce (compositor ${{ matrix.xfwm_compositor }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # One explicit A/B on the experiment branch; remove the two-lane
+        # push expression once the comparison has produced evidence.
+        xfwm_compositor: ${{ fromJSON(github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && '["stock","off"]' || (inputs.xfwm_compositor == 'off' && '["off"]' || '["stock"]')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -39,7 +54,8 @@ jobs:
         run: |
           sh -n tests/full-alpine-rootfs.sh
           sh -n tests/full-alpine-install.sh
-          python3 -m py_compile tests/full-alpine-boot.py
+          python3 -m py_compile tests/full-alpine-boot.py tests/full-alpine-x11-pixel-probe.py \
+            tests/full-alpine-xfwm-preference.py
           cc -O2 -Wall -Wextra -Werror -c tests/full-alpine-siginfo-probe.c -o /tmp/alpine-siginfo-probe.o
           cc -O2 -Wall -Wextra -Werror -c tests/full-alpine-lightdm-preexec-probe.c -o /tmp/alpine-lightdm-preexec.o
       - name: Require a real KVM accelerator for the x86 timing comparison
@@ -51,6 +67,7 @@ jobs:
       - name: Boot genuine Alpine LightDM/Xorg/Xfce with VirGL and open Thunar
         env:
           NAS_ALPINE_X86_ACCEL: kvm
+          NAS_ALPINE_XFWM_COMPOSITOR: ${{ matrix.xfwm_compositor }}
         run: sh tests/full-alpine-rootfs.sh x86_64
       - name: Check whether genuine install export is available for next run
         if: always()
@@ -60,7 +77,7 @@ jobs:
             echo "available=yes" >> "$GITHUB_OUTPUT"
           fi
       - name: Save upstream-installed Alpine once for future source edits
-        if: always() && steps.alpine-root-cache.outputs.cache-hit != 'true' && steps.new-cache-file.outputs.available == 'yes'
+        if: always() && matrix.xfwm_compositor == 'stock' && steps.alpine-root-cache.outputs.cache-hit != 'true' && steps.new-cache-file.outputs.available == 'yes'
         uses: actions/cache/save@v4
         with:
           path: build/full-alpine-xfce/x86_64/installed-root.tar
@@ -69,7 +86,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: fast-original-alpine-xfce-x86
+          name: ${{ matrix.xfwm_compositor == 'off' && 'fast-alpine-xfce-x86-compositor-off-diagnostic' || 'fast-original-alpine-xfce-x86' }}
           path: |
             build/full-alpine-xfce/x86_64/packages.txt
             build/full-alpine-xfce/x86_64/apk-world.txt

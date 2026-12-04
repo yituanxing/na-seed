@@ -18,6 +18,10 @@ case "$port" in
 esac
 # Optional generic syscall trace in the real native kernel; no test stub.
 [ "${NAS_SYSCALL_TRACE:-0}" = 1 ] && flags="$flags -DNASEED_SYSCALL_TRACE"
+if [ "${NAS_DIAG_VOID_XFWM_WAIT:-0}" = 1 ]; then
+    [ "$port" = aarch64 ] || exit 2
+    flags="$flags -DNAS_DIAG_VOID_XFWM_WAIT=1"
+fi
 [ "${NAS_ENABLE_LWEXT4:-0}" = 1 ] && flags="$flags -DNAS_ENABLE_LWEXT4=1"
 [ "${NAS_ENABLE_LITTLEFS:-0}" = 1 ] && flags="$flags -DNAS_ENABLE_LITTLEFS=1"
 [ "${NAS_ENABLE_RAMFS:-0}" = 1 ] && flags="$flags -DNAS_ENABLE_RAMFS=1"

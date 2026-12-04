@@ -15,6 +15,10 @@ if fast_desktop and (not xfce_mode or arch != "x86_64"):
 accel = os.environ.get("NAS_ALPINE_X86_ACCEL", "tcg")
 if accel not in ("tcg", "kvm") or (accel == "kvm" and arch != "x86_64"):
     raise SystemExit("NAS_ALPINE_X86_ACCEL requires tcg, or kvm on x86_64")
+xfwm_compositor = os.environ.get("NAS_ALPINE_XFWM_COMPOSITOR", "stock")
+if xfwm_compositor not in ("stock", "off") or (
+        xfwm_compositor == "off" and not (fast_desktop and accel == "kvm")):
+    raise SystemExit("Alpine compositor-off is only a fast x86_64 KVM diagnostic")
 work = Path(work).resolve()
 assert phase in ("install", "reboot")
 def fw(*paths):
@@ -350,8 +354,17 @@ with log.open("w") as output:
                         70, required=False)
                     raise RuntimeError("stock Xfce did not produce real VirtIO-GPU host pixels")
                 run(wm_check, "STOCK_XFCE_WINDOW_MANAGER", 45)
-                print(f"PASS: {arch}/{phase} stock Alpine Xfce desktop pixels "
-                      f"colors={colors} changed={changed} serial_chars={serial_chars}", flush=True)
+                if xfwm_compositor == "off":
+                    # Keep normal WM and pixel acceptance. Additionally
+                    # disqualify this control if a compositor did register.
+                    run(x11_probe + " --require-uncomposited'",
+                        "ALPINE_COMPOSITOR_OFF_CONTROL", 70)
+                    print(f"DIAGNOSTIC PASS: {arch}/{phase} Alpine Xfce compositor-off pixels "
+                          f"colors={colors} changed={changed} serial_chars={serial_chars}",
+                          flush=True)
+                else:
+                    print(f"PASS: {arch}/{phase} stock Alpine Xfce desktop pixels "
+                          f"colors={colors} changed={changed} serial_chars={serial_chars}", flush=True)
             else:
                 # Run the stock compositor from a normal login. The installed distro
                 # service owns seatd; no custom service that launches a fixed app set.
@@ -431,4 +444,7 @@ if gui_failures:
 if not (udev_ok and seatd_ok and system_dbus_ok):
     raise RuntimeError(f"{arch}/{phase}: original system services failed "
                        f"udev={udev_ok} seatd={seatd_ok} dbus={system_dbus_ok} (see guest diagnostics)")
-print(f"PASS: {arch}/{phase} full installed Alpine rootfs and clean shutdown", flush=True)
+if xfwm_compositor == "off":
+    print(f"DIAGNOSTIC PASS: {arch}/{phase} Alpine compositor-off, clean shutdown", flush=True)
+else:
+    print(f"PASS: {arch}/{phase} full installed Alpine rootfs and clean shutdown", flush=True)

@@ -237,7 +237,10 @@ struct nas_vfs_mount_snapshot {
     char source[64];
     char fstype[32];
     char target[256];
-    bool read_only,permanent;
+    /* IDs describe the actual live attachment and its owned parent,
+     * not an ordinal or textual mountpoint prefix. */
+    uint64_t mount_id,parent_id,device;
+    bool read_only,permanent,super_read_only;
 };
 /* ordinal is the nth LIVE attachment; success=0, end=-ENOENT.
  * All strings are copied and remain caller-owned after this returns. */

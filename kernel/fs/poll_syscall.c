@@ -44,6 +44,20 @@ struct nas_poll_snapshot {
     uint64_t readset,writeset,exceptset;
     struct nas_poll_watch watches[NAS_FD_LIMIT];
 };
+#ifdef NAS_DIAG_VOID_XFWM_WAIT
+unsigned nas_fs_diag_poll_watches(const struct nas_poll_snapshot *snapshot,
+                                struct nas_wait_watch_diag *out,unsigned cap) {
+    if(!snapshot)return 0;
+    unsigned count=0;
+    for(unsigned i=0;i<snapshot->count && count<cap;i++) {
+        const struct nas_poll_watch *watch=&snapshot->watches[i];
+        if(watch->valid && watch->pinned)
+            out[count++]=(struct nas_wait_watch_diag){
+                .slot=watch->slot,.kind=watch->kind,.events=watch->events};
+    }
+    return count;
+}
+#endif
 /* Poll snapshots must never narrow the same global description identity
  * carried by task FDs. Keep this invariant if the File capacity grows. */
 _Static_assert(sizeof(((struct nas_poll_watch *)0)->slot) >=

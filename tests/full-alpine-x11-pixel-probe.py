@@ -71,7 +71,7 @@ def query_client_resources(lib, res, display, owner):
             release(c.cast(types, ptr))
 
 
-def probe(lib, wm_stage=False, wm_resources=False):
+def probe(lib, wm_stage=False, wm_resources=False, require_uncomposited=False):
     def api(name, result, *args):
         fn = getattr(lib, name)
         fn.restype = result
@@ -107,6 +107,11 @@ def probe(lib, wm_stage=False, wm_resources=False):
         print(f"X11_SELECTIONS screen={screen} wm_owner=0x{wm:x} "
               f"compositor_owner=0x{compositor:x} "
               f"xfwm_compositor_owner=0x{xfwm_compositor:x}", flush=True)
+        if require_uncomposited:
+            if not wm or compositor or xfwm_compositor:
+                raise SystemExit("ALPINE_COMPOSITOR_OFF_CONTROL_INVALID: expected WM and no compositor")
+            print("ALPINE_COMPOSITOR_OFF_SELECTIONS_VERIFIED", flush=True)
+            return None
         if wm_resources:
             if not wm:
                 print("X11_WM_XRES status=no-wm-owner", flush=True)
@@ -158,12 +163,16 @@ def probe(lib, wm_stage=False, wm_resources=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--wm-stage", action="store_true", help="sample properties without pixel readback")
-    parser.add_argument("--wm-resources", action="store_true",
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--wm-stage", action="store_true", help="sample properties without pixel readback")
+    modes.add_argument("--wm-resources", action="store_true",
                         help="sample X-Resource counts from the existing WM")
+    modes.add_argument("--require-uncomposited", action="store_true",
+                       help="verify the diagnostic lane has a WM but no compositor owner")
     args = parser.parse_args()
     result = probe(c.CDLL("libX11.so.6"), wm_stage=args.wm_stage,
-                   wm_resources=args.wm_resources)
+                   wm_resources=args.wm_resources,
+                   require_uncomposited=args.require_uncomposited)
     if result is not None:
         w, h, samples, colors, nonblack = result
         print(f"X11_ROOT_DRAWABLE size={w}x{h} samples={samples} "
