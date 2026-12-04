@@ -28,7 +28,11 @@ jobs:
         qemu_ab: [system]
         # Establish whether the regression comes from actual input
         # uevents or expensive rule dry-runs, NOT simply their combination.
-        udev_diag_ab: [trigger-only, rules-only]
+        # Follow-up to real kernel pipe HUP fix: exact original
+        # successful no-diagnostic control, without forced udev events
+        # or udevadm test CPU work. The original process and strict
+        # native KMS/SDL full-desktop gates are unchanged.
+        udev_diag_ab: [none]
     steps:
       - uses: actions/checkout@v4
       - name: Install native AArch64 QEMU, cross-rootfs and GPU tools
