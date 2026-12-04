@@ -46,6 +46,20 @@ else:
     if arch == "aarch64":
         args += ["-semihosting-config", "enable=on,target=native"]
 
+def observe_serial(guest, seconds):
+    """Keep QEMU's stdio PTY flowing without sending guest commands."""
+    end = time.monotonic() + seconds
+    received = 0
+    while (remaining := end - time.monotonic()) > 0:
+        try:
+            # pexpect writes these bytes to the configured guest log itself.
+            received += len(guest.read_nonblocking(8192, timeout=remaining))
+        except pexpect.TIMEOUT:
+            break
+        # EOF is a real early guest exit; leave it for existing diagnostics.
+    return received
+
+
 def screenshot(name):
     path = work / (phase + "-" + name + ".xwd")
     subprocess.run(["xwd", "-root", "-silent", "-out", str(path)],
@@ -299,8 +313,9 @@ with log.open("w") as output:
                 run(f"for i in $(seq 1 {thunar_limit}); do pidof thunar >/dev/null "
                     "&& break; sleep 1; done; pidof thunar",
                     "STOCK_XFCE_THUNAR", 135 if fast_desktop else 260)
+                serial_chars = 0
                 for _ in range(45 if fast_desktop else 120):
-                    time.sleep(2 if fast_desktop else 1)
+                    serial_chars += observe_serial(guest, 2 if fast_desktop else 1)
                     after = screenshot("xfce-desktop")
                     sample = range(0, len(after), 3*37)
                     colors = len({after[i:i+3] for i in sample})
@@ -308,7 +323,8 @@ with log.open("w") as output:
                     if colors > 80 and changed > 300:
                         break
                 else:
-                    print(f"X11_HOST_SCANOUT colors={colors} changed={changed}", flush=True)
+                    print(f"X11_HOST_SCANOUT colors={colors} changed={changed} "
+                          f"serial_chars={serial_chars}", flush=True)
                     # Failure-only sample, after the last host capture. A
                     # colored drawable does not satisfy the scanout gate.
                     run("timeout 30 su desktop -c 'DISPLAY=:0 "
@@ -317,7 +333,7 @@ with log.open("w") as output:
                         "X11_DRAWABLE_PIXELS", 70, required=False)
                     raise RuntimeError("stock Xfce did not produce real VirtIO-GPU host pixels")
                 print(f"PASS: {arch}/{phase} stock Alpine Xfce desktop pixels "
-                      f"colors={colors} changed={changed}", flush=True)
+                      f"colors={colors} changed={changed} serial_chars={serial_chars}", flush=True)
             else:
                 # Run the stock compositor from a normal login. The installed distro
                 # service owns seatd; no custom service that launches a fixed app set.
