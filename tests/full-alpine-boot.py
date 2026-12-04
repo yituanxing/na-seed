@@ -12,6 +12,9 @@ xfce_mode = os.environ.get("NAS_FULL_XFCE") == "1"
 fast_desktop = os.environ.get("NAS_FAST_DESKTOP") == "1"
 if fast_desktop and (not xfce_mode or arch != "x86_64"):
     raise SystemExit("FAST_DESKTOP requires x86_64 + original Alpine XFCE")
+accel = os.environ.get("NAS_ALPINE_X86_ACCEL", "tcg")
+if accel not in ("tcg", "kvm") or (accel == "kvm" and arch != "x86_64"):
+    raise SystemExit("NAS_ALPINE_X86_ACCEL requires tcg, or kvm on x86_64")
 work = Path(work).resolve()
 assert phase in ("install", "reboot")
 def fw(*paths):
@@ -21,7 +24,10 @@ args = ["-m", "3072M", "-smp", "1", "-display", "sdl,gl=on",
         "-nic", "none"]
 if arch == "x86_64":
     firmware = fw("/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/OVMF/OVMF_CODE.fd")
-    args += ["-M", "q35", "-cpu", "qemu64", "-vga", "none",
+    # The diagnostic KVM lane must actually use KVM or fail explicitly.
+    # Do not silently fall back, or alter machine/CPU/display parameters.
+    print(f"ALPINE_X86_QEMU_ACCEL={accel}", flush=True)
+    args += ["-M", f"q35,accel={accel}", "-cpu", "qemu64", "-vga", "none",
              "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
              "-drive", f"if=pflash,unit=0,format=raw,file={firmware},readonly=on",
              "-cdrom", str(work / "boot.iso"),

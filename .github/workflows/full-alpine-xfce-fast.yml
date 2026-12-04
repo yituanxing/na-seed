@@ -42,7 +42,15 @@ jobs:
           python3 -m py_compile tests/full-alpine-boot.py
           cc -O2 -Wall -Wextra -Werror -c tests/full-alpine-siginfo-probe.c -o /tmp/alpine-siginfo-probe.o
           cc -O2 -Wall -Wextra -Werror -c tests/full-alpine-lightdm-preexec-probe.c -o /tmp/alpine-lightdm-preexec.o
+      - name: Require a real KVM accelerator for the x86 timing comparison
+        run: |
+          test -c /dev/kvm
+          sudo chgrp "$(id -gn)" /dev/kvm
+          sudo chmod 0660 /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
       - name: Boot genuine Alpine LightDM/Xorg/Xfce with VirGL and open Thunar
+        env:
+          NAS_ALPINE_X86_ACCEL: kvm
         run: sh tests/full-alpine-rootfs.sh x86_64
       - name: Check whether genuine install export is available for next run
         if: always()
