@@ -77,6 +77,8 @@ enum nas_syscall_op {
     NAS_SC_getpid,
     NAS_SC_getrandom,
     NAS_SC_getrlimit,
+    NAS_SC_getpriority,
+    NAS_SC_setpriority,
     NAS_SC_getrusage,
     NAS_SC_prlimit64,
     NAS_SC_prctl,

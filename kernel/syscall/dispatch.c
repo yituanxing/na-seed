@@ -942,6 +942,23 @@ uint64_t syscall_dispatch(const uint64_t *args) {
         target->ioprio=(uint16_t)value;
         return 0;
     }
+    if(nr==NAS_SC_getpriority || nr==NAS_SC_setpriority) {
+        /* The scheduler currently runs every normal task at nice 0, as
+         * also reported by sched_getattr. Export that actual policy for
+         * PRIO_PROCESS without pretending to change scheduling weights. */
+        uint32_t which=(uint32_t)args[1], who=(uint32_t)args[2];
+        if(which>2U)return (uint64_t)-EINVAL;
+        if(which!=0U)return (uint64_t)-EOPNOTSUPP; /* group and user scope */
+        struct nas_task *target=who ? nas_task_by_pid(who) : &TASK;
+        if(!target)return (uint64_t)-ESRCH;
+        if(nr==NAS_SC_getpriority)return 20; /* raw Linux ABI: 20 - nice */
+        if(target!=&TASK && TASK.credentials.euid!=target->credentials.ruid &&
+           TASK.credentials.euid!=target->credentials.euid)
+            return (uint64_t)-EPERM;
+        /* Reasserting the current default changes no state. Non-default
+         * requests must not silently succeed until the policy can apply them. */
+        return (int32_t)args[3]==0 ? 0 : (uint64_t)-EOPNOTSUPP;
+    }
     if(nr==NAS_SC_sched_getscheduler || nr==NAS_SC_sched_getparam ||
        nr==NAS_SC_sched_getattr) {
         /* NaSeed presently schedules every task in its one non-realtime

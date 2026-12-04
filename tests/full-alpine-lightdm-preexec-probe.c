@@ -10,6 +10,8 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <sys/resource.h>
 #include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,6 +37,19 @@ int main(void) {
     const gid_t gid=u->pw_gid;
     const char *path="/home/desktop/.naseed-lightdm-preexec-auth-probe";
     if(geteuid()!=0) fail("expected-root-service");
+    /* Stock pam_limits queries and reapplies this priority in pam_open_session. */
+    errno=0;
+    if(getpriority(PRIO_PROCESS,0)!=0 || errno) fail("getpriority-self");
+    errno=0;
+    if(getpriority(PRIO_PROCESS,getpid())!=0 || errno) fail("getpriority-pid");
+    if(setpriority(PRIO_PROCESS,0,0)!=0) fail("setpriority-noop");
+    errno=0;
+    if(getpriority(PRIO_PROCESS,INT_MAX)!=-1 || errno!=ESRCH)
+        fail("getpriority-nonexistent");
+    errno=0;
+    if(getpriority(INT_MAX,0)!=-1 || errno!=EINVAL)
+        fail("getpriority-selector");
+    puts("NASEED_LIGHTDM_PREEXEC_PRIORITY_ABI_PASS");
     if(setegid(gid)!=0) fail("setegid-drop");
     if(seteuid(uid)!=0) fail("seteuid-drop");
     if(geteuid()!=uid || getegid()!=gid) fail("effective-ids-did-not-change");
