@@ -43,7 +43,8 @@ func TestWMStageReadOnly(t *testing.T) {
 
 func respondWMStage(conn net.Conn, mode string) error {
 	le := binary.LittleEndian
-	byAtom := map[string]uint32{"WM_S0": 41, "_NET_WM_CM_S0": 42, "_NET_SUPPORTING_WM_CHECK": 43}
+	byAtom := map[string]uint32{"WM_S0": 41, "_NET_WM_CM_S0": 42, "_NET_SUPPORTING_WM_CHECK": 43,
+		"_NET_NUMBER_OF_DESKTOPS": 44, "_NET_WORKAREA": 45}
 	seq := uint16(0)
 	for {
 		h := make([]byte, 4)
@@ -88,8 +89,38 @@ func respondWMStage(conn net.Conn, mode string) error {
 				le.PutUint32(r[8:12], id+0x200)
 			}
 		case 20:
-			if h[1] != 0 || le.Uint32(q[4:8]) != 43 || le.Uint32(q[8:12]) != 33 {
+			if h[1] != 0 || len(q) != 20 {
 				return fmt.Errorf("wrong property request")
+			}
+			id := le.Uint32(q[4:8])
+			if id == 44 || id == 45 {
+				n := 1
+				if id == 45 {
+					n = 4
+				}
+				if le.Uint32(q) != 0x123 || le.Uint32(q[8:12]) != 6 ||
+					le.Uint32(q[12:16]) != 0 || le.Uint32(q[16:20]) != uint32(n) {
+					return fmt.Errorf("not a bounded root CARDINAL request")
+				}
+				if mode == "owned-no-redirect" {
+					break
+				}
+				r = append(r, make([]byte, n*4)...)
+				r[1] = 32
+				le.PutUint32(r[4:8], uint32(n))
+				le.PutUint32(r[8:12], 6)
+				le.PutUint32(r[16:20], uint32(n))
+				if id == 44 {
+					le.PutUint32(r[32:36], 4)
+				} else {
+					le.PutUint32(r[12:16], 48)
+					le.PutUint32(r[40:44], 800)
+					le.PutUint32(r[44:48], 600)
+				}
+				break
+			}
+			if id != 43 || le.Uint32(q[8:12]) != 33 {
+				return fmt.Errorf("wrong WM check property request")
 			}
 			if mode == "owned-no-redirect" {
 				break

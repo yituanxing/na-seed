@@ -87,8 +87,9 @@ int nas_fs_kernel_path_begin(uint64_t dirfd,const char *kernel_path,
     return begin_anchored_path(dirfd,request);
 }
 
-int nas_fs_user_path_begin(uint64_t dirfd,uint64_t user_pointer,
-                           struct nas_fs_path_request *request) {
+int nas_fs_user_path_begin_empty(uint64_t dirfd,uint64_t user_pointer,
+                                 bool allow_empty,
+                                 struct nas_fs_path_request *request) {
     if(!request)return -EINVAL;
     *request=(struct nas_fs_path_request){0};
     request->pathname=request->inline_path;
@@ -103,9 +104,16 @@ int nas_fs_user_path_begin(uint64_t dirfd,uint64_t user_pointer,
         rc=nas_user_read_cstr(user_pointer,request->pathname,
                               NAS_VFS_WALK_PATH_LIMIT);
     }
-    if(!rc && !request->pathname[0])rc=-ENOENT;
+    if(!rc && !request->pathname[0]) {
+        if(allow_empty)return 0;
+        rc=-ENOENT;
+    }
     if(rc) {nas_fs_path_end(request);return rc;}
     return begin_anchored_path(dirfd,request);
+}
+int nas_fs_user_path_begin(uint64_t dirfd,uint64_t user_pointer,
+                           struct nas_fs_path_request *request) {
+    return nas_fs_user_path_begin_empty(dirfd,user_pointer,false,request);
 }
 
 int nas_fs_user_lookup_begin(uint64_t dirfd,uint64_t user_pointer,

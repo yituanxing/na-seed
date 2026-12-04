@@ -1,8 +1,24 @@
 """Sample the original Xorg root drawable without creating or drawing a window."""
+import argparse
 import ctypes as c
+import subprocess
 
 
-def probe(lib):
+def dump_properties(target, properties):
+    try:
+        result = subprocess.run(["xprop", *target, *properties],
+                                text=True, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, timeout=5)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"X11_PROPERTIES_ERROR target={' '.join(target)}: {exc}", flush=True)
+        return
+    for line in result.stdout.splitlines():
+        print(f"X11_PROPERTIES target={' '.join(target)} {line}", flush=True)
+    if result.returncode:
+        print(f"X11_PROPERTIES_ERROR target={' '.join(target)} rc={result.returncode}", flush=True)
+
+
+def probe(lib, wm_stage=False):
     def api(name, result, *args):
         fn = getattr(lib, name)
         fn.restype = result
@@ -29,12 +45,22 @@ def probe(lib):
     try:
         screen = default_screen(display)
         def owner(selection):
-            atom = intern_atom(display, f"{selection}{screen}".encode(), 1)
+            atom = intern_atom(display, selection.encode(), 1)
             return selection_owner(display, atom) if atom else 0
 
-        wm, compositor = owner("WM_S"), owner("_NET_WM_CM_S")
+        wm = owner(f"WM_S{screen}")
+        compositor = owner(f"_NET_WM_CM_S{screen}")
+        xfwm_compositor = owner("XFWM4_COMPOSITING_MANAGER")
         print(f"X11_SELECTIONS screen={screen} wm_owner=0x{wm:x} "
-              f"compositor_owner=0x{compositor:x}", flush=True)
+              f"compositor_owner=0x{compositor:x} "
+              f"xfwm_compositor_owner=0x{xfwm_compositor:x}", flush=True)
+        dump_properties(["-root"], ["_NET_SUPPORTED", "_NET_SUPPORTING_WM_CHECK",
+                                     "_NET_CURRENT_DESKTOP", "_NET_DESKTOP_GEOMETRY",
+                                     "_NET_DESKTOP_VIEWPORT"])
+        if wm:
+            dump_properties(["-id", f"0x{wm:x}"], ["_NET_WM_NAME", "_NET_SUPPORTING_WM_CHECK"])
+        if wm_stage:
+            return None
         width, height = width_of(display, screen), height_of(display, screen)
         if not (0 < width <= 4096 and 0 < height <= 2160):
             raise SystemExit(f"X11_DRAWABLE_UNAVAILABLE: dimensions={width}x{height}")
@@ -63,6 +89,11 @@ def probe(lib):
 
 
 if __name__ == "__main__":
-    w, h, samples, colors, nonblack = probe(c.CDLL("libX11.so.6"))
-    print(f"X11_ROOT_DRAWABLE size={w}x{h} samples={samples} "
-          f"colors={colors} nonblack={nonblack}", flush=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--wm-stage", action="store_true", help="sample properties without pixel readback")
+    args = parser.parse_args()
+    result = probe(c.CDLL("libX11.so.6"), wm_stage=args.wm_stage)
+    if result is not None:
+        w, h, samples, colors, nonblack = result
+        print(f"X11_ROOT_DRAWABLE size={w}x{h} samples={samples} "
+              f"colors={colors} nonblack={nonblack}", flush=True)

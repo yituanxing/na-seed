@@ -58,6 +58,11 @@ jobs:
           cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/termios2-abi-contract.c -o /tmp/naseed-termios2
           /tmp/naseed-timerfd-wallstep
           /tmp/naseed-termios2
+      - name: Check real descriptor-based faccessat2 access
+        run: |
+          make build/deps/limine.h
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -I build/deps -I kernel tests/faccessat2-empty-path-contract.c -o /tmp/naseed-faccessat2
+          /tmp/naseed-faccessat2
       - name: Audit official installed Kali 2026.3 Xfce QCOW2
         run: |
           bash -n tests/preinstalled-kali-image-intake.sh

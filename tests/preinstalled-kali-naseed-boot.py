@@ -115,18 +115,23 @@ with log.open("w") as archive:
                 found["pid1"] = True
                 print("KALI_NASEED_ORIGINAL_PID1_ENTERED_RING3",flush=True)
             elif index == 6:
-                fatal = "original systemd PID1 froze during required mount ABI setup"
-                print("KALI_NASEED_SYSTEMD_FROZEN_PSEUDOMOUNT_ABI",flush=True)
-                break
+                fatal = "original systemd PID1 reported a fatal freeze"
+                print("KALI_NASEED_SYSTEMD_FROZEN",flush=True)
+                # Give the real kernel time to flush the syscall ring
+                # entered after systemd prints its final fatal message.
+                deadline = min(deadline, time.monotonic() + 6)
+                continue
             elif index == 7:
-                fatal = ("original systemd PID1 entered pause() before "
-                         "starting any LightDM or Xfce service")
+                if not fatal:
+                    fatal = ("original systemd PID1 entered pause() before "
+                             "starting any LightDM or Xfce service")
                 print("KALI_NASEED_ORIGINAL_PID1_EARLY_PAUSE_FAIL", flush=True)
                 break
             elif index == 8:
-                fatal = "QEMU guest serial EOF"
+                if not fatal:
+                    fatal = "QEMU guest serial EOF"
                 break
-            if (found["pid1"] and all(found[key] for key in
+            if (not fatal and found["pid1"] and all(found[key] for key in
                     ("xorg","session","xfwm4","xfdesktop","panel","lightdm"))):
                 print("KALI_NASEED_REAL_ORIGINAL_XFCE_PROCESS_GATE_PASS",flush=True)
                 mod = pathlib.Path(__file__).with_name(

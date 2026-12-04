@@ -720,6 +720,16 @@ uint64_t nas_ptrace_syscall_dispatch(uint64_t *args) {
             nas_print(" result=");nas_hex(result);
             nas_print("\n");
         }
+        static unsigned original_pid1_exec_access_printed;
+        /* systemd verifies its pinned executor with faccessat2(AT_EMPTY_PATH).
+         * Trace its actual result even after the early ioctl quota is used. */
+        if(linux_nr==439U && (args[4]&0x1000ULL) && (args[3]&1U) &&
+           original_pid1_exec_access_printed<12U) {
+            original_pid1_exec_access_printed++;
+            nas_print("[ORIGINAL_PID1_PINNED_EXEC_ACCESS] fd=");nas_dec(args[1]);
+            nas_print(" result=");nas_hex(result);
+            nas_print("\n");
+        }
         if(original_pid1_sysret_printed<240U &&
            ((signed_result<0 && signed_result>=-4095) ||
             linux_nr==332U || linux_nr==258U || linux_nr==165U)) {

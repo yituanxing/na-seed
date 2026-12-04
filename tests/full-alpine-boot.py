@@ -307,8 +307,9 @@ with log.open("w") as output:
                             "FAST_REAL_XFCE_EXEC_DIAG", 140,
                             required=False)
                     raise RuntimeError("original Alpine LightDM/Xfce session did not start")
-                x11_env = "su desktop -c 'DISPLAY=:0 XAUTHORITY=/home/desktop/.Xauthority "
+                x11_env = "su desktop -c 'export DISPLAY=:0 XAUTHORITY=/home/desktop/.Xauthority; "
                 wm_check = x11_env + "timeout 18 sh /usr/local/share/naseed/x11-wm-check.sh'"
+                x11_probe = x11_env + "timeout 30 python3 /usr/local/share/naseed/x11-pixel-probe.py"
                 # Sample startup without aborting the independent host
                 # pixel measurement; final PASS still requires real EWMH.
                 run(wm_check, "STOCK_XFCE_WM_EARLY", 45, required=False)
@@ -336,13 +337,12 @@ with log.open("w") as output:
                     run(x11_env + "timeout 12 xprop -root _NET_CURRENT_DESKTOP _NET_WORKAREA "
                         "_NET_NUMBER_OF_DESKTOPS _NET_CLIENT_LIST; "
                         "LC_ALL=C timeout 12 xwininfo -root -events; "
-                        "timeout 12 xwininfo -root -tree | head -45'",
+                        "tree=$(timeout 12 xwininfo -root -tree) && "
+                        "printf \"%s\\n\" \"$tree\" | head -45'",
                         "X11_WINDOWS_ON_BLACK", 75, required=False)
                     # Failure-only sample, after the last host capture. A
                     # colored drawable does not satisfy the scanout gate.
-                    run("timeout 30 su desktop -c 'DISPLAY=:0 "
-                        "XAUTHORITY=/home/desktop/.Xauthority "
-                        "python3 /usr/local/share/naseed/x11-pixel-probe.py'",
+                    run(x11_probe + "'",
                         "X11_DRAWABLE_PIXELS", 70, required=False)
                     raise RuntimeError("stock Xfce did not produce real VirtIO-GPU host pixels")
                 run(wm_check, "STOCK_XFCE_WINDOW_MANAGER", 45)

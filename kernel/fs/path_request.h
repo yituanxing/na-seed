@@ -18,6 +18,11 @@ struct nas_fs_path_request {
 struct nas_fs_node;
 int nas_fs_user_path_begin(uint64_t dirfd,uint64_t user_pointer,
                            struct nas_fs_path_request *request);
+/* With allow_empty, the copied empty string has no namei anchors. Its
+ * caller must select the live fd/cwd inode instead of resolving a path. */
+int nas_fs_user_path_begin_empty(uint64_t dirfd,uint64_t user_pointer,
+                                 bool allow_empty,
+                                 struct nas_fs_path_request *request);
 int nas_fs_kernel_path_begin(uint64_t dirfd,const char *kernel_path,
                              struct nas_fs_path_request *request);
 void nas_fs_path_end(struct nas_fs_path_request *request);

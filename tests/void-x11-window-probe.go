@@ -257,6 +257,47 @@ func wmStage(conn net.Conn, root uint32) error {
 	}
 	allEvents := le.Uint32(rootAttr[32:36])
 	fmt.Printf("VOID_X11_WM_ROOT_EVENTS all=0x%x substructure_redirect=%t\n", allEvents, allEvents&(1<<20) != 0)
+	// Xfwm4 sets these cardinals during settings initialization, before
+	// publishing EWMH readiness. Read just the first workspace rectangle
+	// (and its remaining byte count), never the whole property.
+	cardinal := func(name string, max uint32) ([]uint32, uint32, error) {
+		id, err := atom(name)
+		if err != nil || id == 0 {
+			return nil, 0, err
+		}
+		q := make([]byte, 24)
+		q[0] = 20 // GetProperty without deleting
+		le.PutUint32(q[4:8], root)
+		le.PutUint32(q[8:12], id)
+		le.PutUint32(q[12:16], 6) // CARDINAL
+		le.PutUint32(q[20:24], max)
+		r, err := round(q, name)
+		if err != nil {
+			return nil, 0, err
+		}
+		typ, n := le.Uint32(r[8:12]), le.Uint32(r[16:20])
+		if typ == 0 && r[1] == 0 && n == 0 && len(r) == 32 {
+			return nil, 0, nil
+		}
+		if typ != 6 || r[1] != 32 || n > max || len(r) != 32+int(n)*4 {
+			return nil, 0, fmt.Errorf("%s invalid CARDINAL reply", name)
+		}
+		values := make([]uint32, n)
+		for i := range values {
+			values[i] = le.Uint32(r[32+i*4:])
+		}
+		return values, le.Uint32(r[12:16]), nil
+	}
+	desktops, desktopTail, err := cardinal("_NET_NUMBER_OF_DESKTOPS", 1)
+	if err != nil {
+		return err
+	}
+	workArea, workAreaTail, err := cardinal("_NET_WORKAREA", 4)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("VOID_X11_WM_SETTINGS desktops=%v desktops_tail_bytes=%d first_workarea=%v workarea_tail_bytes=%d\n",
+		desktops, desktopTail, workArea, workAreaTail)
 	r, err := byID(15, root, "QueryTree")
 	if err != nil {
 		return err

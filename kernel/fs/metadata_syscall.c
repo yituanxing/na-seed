@@ -318,88 +318,101 @@ static uint64_t sys_lseek_boot(uint64_t fd, uint64_t off, uint64_t whence) {
     opened->position=base;
     return base;
 }
-/* Linux access/faccessat/faccessat2: existence and permissions are
- * checked against the actual CPIO /tmp/device namespace, not a fabricated
- * "always exists" or "always readable" response.  Our current credentials
- * are root: read/write bypass DAC bits, but execute needs at least one X bit.
- * An immutable CPIO file cannot be written even by root (EROFS).
- */
+/* Access checks use real IDs unless AT_EACCESS explicitly selects the
+ * effective IDs. Neither descriptor readability nor the opener's old
+ * credentials grant access to the inode. */
+static int access_inode_mode(uint32_t bits,uint32_t owner,uint32_t group,
+                             uint64_t mode,bool effective,bool writable) {
+    if(!bits)return -ENOENT;
+    uint32_t uid=effective ? TASK.credentials.euid : TASK.credentials.ruid;
+    uint32_t gid=effective ? TASK.credentials.egid : TASK.credentials.rgid;
+    const uint32_t kind=bits&0170000U;
+    if(uid) {
+        bool member=gid==group;
+        for(uint32_t i=0;i<TASK.credentials.group_count;i++)
+            if(TASK.credentials.groups[i]==group)member=true;
+        unsigned perm=(uid==owner) ? (bits>>6)&7U :
+                      member ? (bits>>3)&7U : bits&7U;
+        if((perm&mode)!=mode)return -EACCES;
+    }
+    /* Root may search directories, but cannot execute a non-directory
+     * inode that has no execute bit. Device/pipe access is not a write
+     * to the backing filesystem. */
+    if((mode&1ULL) && kind!=0040000U && !(bits&0111U))return -EACCES;
+    if((mode&2ULL) && !writable)return -EROFS;
+    return 0;
+}
+static int access_vnode(const struct nas_fs_node *node,uint64_t mode,
+                         bool effective) {
+    struct nas_fs_node fresh={0};
+    int rc=nas_vfs_getattr(node,&fresh);
+    if(rc)return rc;
+    uint32_t kind=fresh.mode&0170000U;
+    bool writable=nas_vfs_can_write(&fresh) || kind==0020000U ||
+                  kind==0060000U || kind==0010000U || kind==0140000U;
+    return access_inode_mode(fresh.mode,fresh.uid,fresh.gid,mode,effective,
+                             writable);
+}
+static int access_existing_fd(uint64_t dirfd,uint64_t mode,bool effective) {
+    int64_t fd=nas_linux_signed_dirfd(dirfd);
+    if(fd==-100) {
+        if(TASK.fs->cwd_pinned)
+            return access_vnode(&TASK.fs->cwd_node,mode,effective);
+        struct nas_fs_node cwd;
+        char canonical[256];
+        int rc=nas_fs_lookup_node(TASK.fs->cwd,true,&cwd,canonical);
+        return rc ? rc : access_vnode(&cwd,mode,effective);
+    }
+    if(fd<0 || (uint64_t)fd>=NAS_FD_LIMIT || !TASK.fds->entries[fd].kind)
+        return -EBADF;
+    const struct nas_open_file *opened=
+        &nas_open_files[TASK.fds->entries[fd].slot];
+    if(opened->vnode_pinned)
+        return access_vnode(&opened->vnode,mode,effective);
+    /* Only genuine bootstrap nodes carry authoritative inode metadata.
+     * Do not use the printable origin_path to reopen a different inode. */
+    if(!opened->boot_identity.valid)return -EOPNOTSUPP;
+    const uint32_t bits=opened->boot_identity.mode;
+    return access_inode_mode(bits,0,0,mode,effective,TASK.fds->entries[fd].kind!=FD_BOOTFS);
+}
 static uint64_t sys_access_path(uint64_t dirfd,uint64_t pathname,
                                 uint64_t mode,uint64_t flags) {
     const uint64_t AT_EACCESS=0x200ULL;
     const uint64_t AT_SYMLINK_NOFOLLOW=0x100ULL;
-    if((mode & ~7ULL) || (flags & ~(AT_EACCESS|AT_SYMLINK_NOFOLLOW)))
+    const uint64_t AT_EMPTY_PATH=0x1000ULL;
+    if((mode&~7ULL) ||
+       (flags&~(AT_EACCESS|AT_SYMLINK_NOFOLLOW|AT_EMPTY_PATH)))
         return (uint64_t)-EINVAL;
-    uint32_t bits=0;
-    bool writable=false;
-    bool is_dir=false;
+    bool effective=(flags&AT_EACCESS)!=0;
     struct nas_fs_path_request request;
     struct nas_vfs_path located={0};
     struct nas_fs_node node={0};
-    /* Keep the original copied pathname AND its owned root/dirfd anchors
-     * alive through both mounted lookup and the narrowly permitted
-     * bootstrap fallback. No second usercopy or lexical re-resolution. */
-    int err=nas_fs_user_path_begin(dirfd,pathname,&request);
-    if(err)return (uint64_t)(int64_t)err;
-    err=nas_fs_lookup_path_at(request.start.dentry?&request.start:NULL,
-                              request.root.dentry?&request.root:NULL,
-                              request.pathname,!(flags&AT_SYMLINK_NOFOLLOW),
-                              &located);
-    if(!err)err=nas_vfs_path_node(&located,&node);
-    if(!err && nas_current_task) {
-        /* access(2) uses REAL ids; faccessat2(AT_EACCESS) uses EFFECTIVE
-         * ids, unlike open(2) which uses fsuid/fsgid. Preserve root
-         * shortcut and supplementary groups independently. */
-        uint32_t uid=(flags&AT_EACCESS) ? TASK.credentials.euid :
-                                             TASK.credentials.ruid;
-        uint32_t gid=(flags&AT_EACCESS) ? TASK.credentials.egid :
-                                             TASK.credentials.rgid;
-        struct nas_fs_node fresh={0};
-        err=nas_vfs_getattr(&node,&fresh);
-        if(!err)node=fresh;
-        if(!err && uid) {
-            bool group=(gid==node.gid);
-            for(uint32_t i=0;i<TASK.credentials.group_count;i++)
-                if(TASK.credentials.groups[i]==node.gid)group=true;
-            unsigned perm=(uid==node.uid) ? (node.mode>>6)&7U :
-                          group ? (node.mode>>3)&7U : node.mode&7U;
-            if((perm&mode)!=mode)err=-EACCES;
-        }
+    int rc=nas_fs_user_path_begin_empty(dirfd,pathname,
+                                      (flags&AT_EMPTY_PATH)!=0,&request);
+    if(rc)return (uint64_t)(int64_t)rc;
+    if(!request.pathname[0]) {
+        nas_fs_path_end(&request);
+        return (uint64_t)(int64_t)access_existing_fd(dirfd,mode,effective);
     }
-    if(!err) {
-        bits=node.mode;
-        is_dir=node.is_dir;
-        /* devfs is a read-only NAME namespace, not a read-only device
-         * backend: access(W_OK) on a writable character inode is legal. */
-        writable=nas_vfs_can_write(&node) ||
-                 (node.mode&0170000U)==0020000U;
-        end_mounted_lookup(&request,&located);
-    } else if(err!=-ENOENT) {
-        end_mounted_lookup(&request,&located);
-        return (uint64_t)(int64_t)err;
-    }
-    /* Synthetic devices lack VFS dentries before devfs exists. Only this
-     * explicit compatibility endpoint may use the shared bootstrap bridge. */
-    if(err==-ENOENT) {
-        /* Only a failed lookup reaches this explicit bootstrap whitelist;
-         * it must reuse the SAME still-owned request/anchor. */
+    rc=nas_fs_lookup_path_at(request.start.dentry?&request.start:NULL,
+                             request.root.dentry?&request.root:NULL,
+                             request.pathname,!(flags&AT_SYMLINK_NOFOLLOW),
+                             &located);
+    if(!rc)rc=nas_vfs_path_node(&located,&node);
+    if(!rc)rc=access_vnode(&node,mode,effective);
+    else if(rc==-ENOENT) {
+        /* Only a failed name lookup reaches the pre-mount bootstrap
+         * bridge, with the same still-owned request/anchor. */
         struct nas_fs_bootstrap_info bootstrap;
         int fallback=nas_fs_bootstrap_if_absent(&request,request.pathname,
                                                 &bootstrap);
-        end_mounted_lookup(&request,&located);
-        if(fallback)return (uint64_t)-ENOENT;
-        /* Synthetic bootstrap path has no pinned inode or auditable
-         * owner. Do not give nonroot an unprotected fallback. */
-        if(nas_dac_nonroot())return (uint64_t)-EACCES;
-        bits=(uint32_t)bootstrap.mode;
-        writable=bootstrap.fd_kind!=FD_BOOTFS;
+        if(!fallback)
+            rc=nas_dac_nonroot() ? -EACCES :
+               access_inode_mode((uint32_t)bootstrap.mode,0,0,mode,
+                                 effective,bootstrap.fd_kind!=FD_BOOTFS);
     }
-    if(!bits)return (uint64_t)-ENOENT;
-    if((mode & 1ULL) && !(bits & 0111U))return (uint64_t)-EACCES;
-    if((mode & 2ULL) && !writable)return (uint64_t)-EROFS;
-    if((mode & 2ULL) && !is_dir && (bits&0170000U)==0040000U)
-        return (uint64_t)-EACCES;
-    return 0;
+    end_mounted_lookup(&request,&located);
+    return (uint64_t)(int64_t)rc;
 }
 /* A shared open-file description owns the inode across rename/unlink.
  * No tempfs-specific FD or inode lookup belongs in the Linux ABI. */
