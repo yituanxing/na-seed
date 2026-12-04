@@ -559,6 +559,21 @@ while [ "$n" -lt 160 ]; do
             echo VOID_ARM64_UDEV_RULES_ONLY_END
         fi
         echo VOID_DESKTOP_OBSERVER_PASS_REAL_XFCE_PROCESSES
+        # Opt-in read-only snapshots relative to the stock PID gate. The
+        # real session user supplies normal authentication, not PASS.
+        if [ -f /etc/naseed-arm64-x11-event-trace ] && \
+           [ -x /usr/local/bin/naseed-x11-window-probe ]; then
+            (
+                start=$(date +%s)
+                for target in 80 190 235; do
+                    delay=$((start + target - $(date +%s)))
+                    if [ "$delay" -gt 0 ]; then sleep "$delay"; fi
+                    echo "VOID_X11_WM_STAGE_SAMPLE target_elapsed=$target"
+                    su -s /bin/sh anon -c 'DISPLAY=:0 XAUTHORITY=/home/anon/.Xauthority timeout 5 /usr/local/bin/naseed-x11-window-probe --wm-stage'
+                    echo "VOID_X11_WM_STAGE_SAMPLE_EXIT rc=$?"
+                done
+            ) </dev/null >/dev/console 2>&1 &
+        fi
         ps -ef
         sv status lightdm
         exit 0

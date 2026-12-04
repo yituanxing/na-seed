@@ -1,0 +1,130 @@
+package main
+
+import (
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestWMStageReadOnly(t *testing.T) {
+	// Use a tiny in-process X11 responder so the actual entire request
+	// sequence is exercised even on hosts without Xorg and a compositor.
+	for _, mode := range []string{"active", "missing", "sequence-error"} {
+		t.Run(mode, func(t *testing.T) {
+			c, s := net.Pipe()
+			defer c.Close()
+			deadline := time.Now().Add(2 * time.Second)
+			c.SetDeadline(deadline)
+			s.SetDeadline(deadline)
+			done := make(chan error, 1)
+			go func() { defer s.Close(); done <- respondWMStage(s, mode) }()
+			err := wmStage(c, 0x123)
+			if mode == "sequence-error" {
+				if err == nil || !strings.Contains(err.Error(), "X11 sequence") {
+					t.Fatalf("wrong error: %v", err)
+				}
+			} else if err != nil {
+				t.Fatalf("want complete read-only roundtrip: %v", err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func respondWMStage(conn net.Conn, mode string) error {
+	le := binary.LittleEndian
+	byAtom := map[string]uint32{"WM_S0": 41, "_NET_WM_CM_S0": 42, "_NET_SUPPORTING_WM_CHECK": 43}
+	seq := uint16(0)
+	for {
+		h := make([]byte, 4)
+		if _, err := io.ReadFull(conn, h); err != nil {
+			return err
+		}
+		length := int(le.Uint16(h[2:4])) * 4
+		if length < 4 || length > 128 {
+			return fmt.Errorf("bad request length %d", length)
+		}
+		q := make([]byte, length-4)
+		if _, err := io.ReadFull(conn, q); err != nil {
+			return err
+		}
+		seq++
+		r := make([]byte, 32)
+		r[0] = 1
+		le.PutUint16(r[2:4], seq)
+		last := false
+		switch h[0] {
+		case 16:
+			if h[1] != 1 || len(q) < 4 {
+				return fmt.Errorf("not passive InternAtom")
+			}
+			n := int(le.Uint16(q[0:2]))
+			if len(q) < n+4 || byAtom[string(q[4:4+n])] == 0 {
+				return fmt.Errorf("unexpected atom")
+			}
+			if mode != "missing" {
+				le.PutUint32(r[8:12], byAtom[string(q[4:4+n])])
+			}
+			if mode == "sequence-error" {
+				le.PutUint16(r[2:4], seq+1)
+				last = true
+			}
+		case 23:
+			id := le.Uint32(q)
+			if id != 41 && id != 42 {
+				return fmt.Errorf("wrong selection %v", id)
+			}
+			le.PutUint32(r[8:12], id+0x200)
+		case 20:
+			if h[1] != 0 || le.Uint32(q[4:8]) != 43 || le.Uint32(q[8:12]) != 33 {
+				return fmt.Errorf("wrong property request")
+			}
+			r = append(r, 0, 0, 0, 0)
+			r[1] = 32
+			le.PutUint32(r[4:8], 1)
+			le.PutUint32(r[8:12], 33)
+			le.PutUint32(r[16:20], 1)
+			le.PutUint32(r[32:36], 0x229)
+		case 15:
+			if le.Uint32(q) != 0x123 {
+				return fmt.Errorf("wrong tree root")
+			}
+			if mode == "missing" {
+				last = true
+				break
+			}
+			r = append(r, 0, 0, 0, 0)
+			le.PutUint32(r[4:8], 1)
+			le.PutUint16(r[16:18], 1)
+			le.PutUint32(r[32:36], 0x229)
+		case 14:
+			if le.Uint32(q) != 0x229 {
+				return fmt.Errorf("wrong geometry window")
+			}
+			le.PutUint16(r[16:18], 800)
+			le.PutUint16(r[18:20], 600)
+		case 3:
+			if le.Uint32(q) != 0x229 {
+				return fmt.Errorf("wrong attributes window")
+			}
+			r = append(r, make([]byte, 12)...)
+			le.PutUint32(r[4:8], 3)
+			r[26] = 2
+			last = true
+		default:
+			return fmt.Errorf("non-observer request: opcode %d", h[0])
+		}
+		if err := send(conn, r); err != nil {
+			return err
+		}
+		if last {
+			return nil
+		}
+	}
+}

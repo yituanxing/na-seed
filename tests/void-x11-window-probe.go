@@ -126,6 +126,169 @@ func watchRootEvents(conn net.Conn, root uint32) error {
  return nil
 }
 
+// wmStage is a read-only snapshot. It doesn't select events, create windows,
+// change X properties, or acquire a compositing overlay.
+func wmStage(conn net.Conn, root uint32) error {
+	le := binary.LittleEndian
+	vanished := errors.New("X11 window disappeared")
+	var seq uint16
+	round := func(q []byte, label string) ([]byte, error) {
+		le.PutUint16(q[2:4], uint16(len(q)/4))
+		seq++
+		if err := send(conn, q); err != nil {
+			return nil, fmt.Errorf("%s write: %w", label, err)
+		}
+		h := make([]byte, 32)
+		if _, err := io.ReadFull(conn, h); err != nil {
+			return nil, fmt.Errorf("%s read: %w", label, err)
+		}
+		if got := le.Uint16(h[2:4]); got != seq {
+			return nil, fmt.Errorf("%s X11 sequence=%d expected=%d", label, got, seq)
+		}
+		if h[0] == 0 {
+			if h[1] == 3 || h[1] == 9 {
+				return nil, fmt.Errorf("%s: %w", label, vanished)
+			}
+			return nil, fmt.Errorf("%s X11 error=%d major=%d minor=%d", label, h[1], h[10], le.Uint16(h[8:10]))
+		}
+		if h[0] != 1 {
+			return nil, fmt.Errorf("%s unexpected X11 response=%d", label, h[0])
+		}
+		words := le.Uint32(h[4:8])
+		if words > 2048 {
+			return nil, fmt.Errorf("%s oversized X11 reply", label)
+		}
+		r := append(h, make([]byte, int(words)*4)...)
+		if _, err := io.ReadFull(conn, r[32:]); err != nil {
+			return nil, fmt.Errorf("%s payload: %w", label, err)
+		}
+		return r, nil
+	}
+	atom := func(name string) (uint32, error) {
+		q := make([]byte, 8+padded(len(name)))
+		q[0], q[1] = 16, 1 // InternAtom(only_if_exists)
+		le.PutUint16(q[4:6], uint16(len(name)))
+		copy(q[8:], name)
+		r, err := round(q, name)
+		if err != nil {
+			return 0, err
+		}
+		if len(r) != 32 {
+			return 0, fmt.Errorf("%s invalid InternAtom reply length", name)
+		}
+		return le.Uint32(r[8:12]), nil
+	}
+	byID := func(op byte, id uint32, label string) ([]byte, error) {
+		q := make([]byte, 8)
+		q[0] = op
+		le.PutUint32(q[4:8], id)
+		return round(q, label)
+	}
+	owner := func(name string) (uint32, error) {
+		id, err := atom(name)
+		if err != nil || id == 0 {
+			return 0, err
+		}
+		r, err := byID(23, id, name) // GetSelectionOwner
+		if err != nil {
+			return 0, err
+		}
+		if len(r) != 32 {
+			return 0, fmt.Errorf("%s invalid GetSelectionOwner reply length", name)
+		}
+		return le.Uint32(r[8:12]), nil
+	}
+	check := func(w, prop uint32) (uint32, error) {
+		if prop == 0 {
+			return 0, nil
+		}
+		q := make([]byte, 24)
+		q[0] = 20 // GetProperty(delete=false)
+		le.PutUint32(q[4:8], w)
+		le.PutUint32(q[8:12], prop)
+		le.PutUint32(q[12:16], 33) // WINDOW
+		le.PutUint32(q[20:24], 1)
+		r, err := round(q, "_NET_SUPPORTING_WM_CHECK")
+		if err != nil {
+			return 0, err
+		}
+		typ, n := le.Uint32(r[8:12]), le.Uint32(r[16:20])
+		if typ == 0 && r[1] == 0 && n == 0 && len(r) == 32 {
+			return 0, nil
+		}
+		if typ != 33 || r[1] != 32 || n != 1 || len(r) != 36 || le.Uint32(r[12:16]) != 0 {
+			return 0, fmt.Errorf("invalid EWMH reply type=%d format=%d items=%d", typ, r[1], n)
+		}
+		return le.Uint32(r[32:36]), nil
+	}
+	wm, err := owner("WM_S0")
+	if err != nil {
+		return err
+	}
+	cm, err := owner("_NET_WM_CM_S0")
+	if err != nil {
+		return err
+	}
+	prop, err := atom("_NET_SUPPORTING_WM_CHECK")
+	if err != nil {
+		return err
+	}
+	wmCheck, err := check(root, prop)
+	if err != nil {
+		return err
+	}
+	var wmCheckSelf uint32
+	if wmCheck != 0 {
+		wmCheckSelf, err = check(wmCheck, prop)
+		if err != nil && !errors.Is(err, vanished) {
+			return err
+		}
+	}
+	fmt.Printf("VOID_X11_WM_STAGE root=0x%x wm_owner=0x%x cm_owner=0x%x wm_check=0x%x wm_check_self=0x%x\n", root, wm, cm, wmCheck, wmCheckSelf)
+	r, err := byID(15, root, "QueryTree")
+	if err != nil {
+		return err
+	}
+	n := int(le.Uint16(r[16:18]))
+	if len(r) != 32+4*n {
+		return errors.New("invalid wm stage QueryTree reply length")
+	}
+	first := n - 24 // Topmost subset; never walk the entire tree.
+	if first < 0 {
+		first = 0
+	}
+	for i := first; i < n; i++ {
+		w := le.Uint32(r[32+4*i : 36+4*i])
+		geo, err := byID(14, w, "GetGeometry")
+		if errors.Is(err, vanished) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if len(geo) != 32 {
+			return errors.New("invalid wm stage GetGeometry reply length")
+		}
+		width, height := le.Uint16(geo[16:18]), le.Uint16(geo[18:20])
+		if width < 300 || height < 20 {
+			continue
+		}
+		attr, err := byID(3, w, "GetWindowAttributes")
+		if errors.Is(err, vanished) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if len(attr) != 44 || attr[26] > 2 {
+			return errors.New("invalid wm stage GetWindowAttributes reply")
+		}
+		fmt.Printf("VOID_X11_WM_CHILD id=0x%x size=%dx%d map_state=%d override_redirect=%d\n", w, width, height, attr[26], attr[27])
+	}
+	fmt.Printf("VOID_X11_WM_STAGE_END children=%d examined=%d\n", n, n-first)
+	return nil
+}
+
 func run()error {
  display:=os.Getenv("DISPLAY");if display==""{display=":0"}
  if !strings.HasPrefix(display,":"){return fmt.Errorf("local DISPLAY required: %s",display)}
@@ -163,6 +326,7 @@ func run()error {
  root:=binary.LittleEndian.Uint32(body[offset:])
  fmt.Printf("VOID_X11_PROBE_AUTH_PASS root=0x%x roots=%d vendor=%q\n",root,roots,body[32:32+vendor])
  if len(os.Args)>1 && os.Args[1]=="--watch" { return watchRootEvents(conn,root) }
+ if len(os.Args)>1 && os.Args[1]=="--wm-stage" { return wmStage(conn,root) }
  query:=func(window uint32)([]uint32,error){
   q:=make([]byte,8);q[0]=15
   binary.LittleEndian.PutUint16(q[2:],2)
