@@ -308,6 +308,13 @@ with log.open("w") as output:
                     if colors > 80 and changed > 300:
                         break
                 else:
+                    print(f"X11_HOST_SCANOUT colors={colors} changed={changed}", flush=True)
+                    # Failure-only sample, after the last host capture. A
+                    # colored drawable does not satisfy the scanout gate.
+                    run("timeout 30 su desktop -c 'DISPLAY=:0 "
+                        "XAUTHORITY=/home/desktop/.Xauthority "
+                        "python3 /usr/local/share/naseed/x11-pixel-probe.py'",
+                        "X11_DRAWABLE_PIXELS", 70, required=False)
                     raise RuntimeError("stock Xfce did not produce real VirtIO-GPU host pixels")
                 print(f"PASS: {arch}/{phase} stock Alpine Xfce desktop pixels "
                       f"colors={colors} changed={changed}", flush=True)

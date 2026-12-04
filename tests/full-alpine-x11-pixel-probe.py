@@ -1,0 +1,59 @@
+"""Sample the original Xorg root drawable without creating or drawing a window."""
+import ctypes as c
+
+
+def probe(lib):
+    def api(name, result, *args):
+        fn = getattr(lib, name)
+        fn.restype = result
+        fn.argtypes = args
+        return fn
+
+    ptr, number, integer = c.c_void_p, c.c_ulong, c.c_int
+    open_display = api("XOpenDisplay", ptr, c.c_char_p)
+    close_display = api("XCloseDisplay", integer, ptr)
+    default_screen = api("XDefaultScreen", integer, ptr)
+    root_window = api("XRootWindow", number, ptr, integer)
+    width_of = api("XDisplayWidth", integer, ptr, integer)
+    height_of = api("XDisplayHeight", integer, ptr, integer)
+    get_image = api("XGetImage", ptr, ptr, number, integer, integer,
+                    c.c_uint, c.c_uint, number, integer)
+    get_pixel = api("XGetPixel", number, ptr, integer, integer)
+    destroy_image = api("XDestroyImage", integer, ptr)
+
+    display = open_display(None)
+    if not display:
+        raise SystemExit("X11_DRAWABLE_UNAVAILABLE: XOpenDisplay")
+    try:
+        screen = default_screen(display)
+        width, height = width_of(display, screen), height_of(display, screen)
+        if not (0 < width <= 4096 and 0 < height <= 2160):
+            raise SystemExit(f"X11_DRAWABLE_UNAVAILABLE: dimensions={width}x{height}")
+        # Xlib AllPlanes, ZPixmap. Read fixed, small rectangles across the
+        # existing desktop. A full-frame reply could stress unrelated IPC.
+        samples = []
+        rect_w, rect_h = min(width, 32), min(height, 32)
+        root = root_window(display, screen)
+        for row in range(3):
+            for col in range(3):
+                image = get_image(display, root,
+                                  (width - rect_w) * col // 2,
+                                  (height - rect_h) * row // 2,
+                                  rect_w, rect_h, number(-1).value, 2)
+                if not image:
+                    raise SystemExit("X11_DRAWABLE_UNAVAILABLE: XGetImage")
+                try:
+                    samples.extend(get_pixel(image, x, y) & 0xFFFFFF
+                                   for y in range(0, rect_h, 2)
+                                   for x in range(0, rect_w, 2))
+                finally:
+                    destroy_image(image)
+        return width, height, len(samples), len(set(samples)), sum(p != 0 for p in samples)
+    finally:
+        close_display(display)
+
+
+if __name__ == "__main__":
+    w, h, samples, colors, nonblack = probe(c.CDLL("libX11.so.6"))
+    print(f"X11_ROOT_DRAWABLE size={w}x{h} samples={samples} "
+          f"colors={colors} nonblack={nonblack}", flush=True)
