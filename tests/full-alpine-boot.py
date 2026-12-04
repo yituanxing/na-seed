@@ -247,6 +247,8 @@ with log.open("w") as output:
                 if not lightdm_ok or not session_ok:
                     run("rc-status -a; ps -ef | grep -E 'lightdm|Xorg|xfce' ; "
                         "ls -l /dev/tty0 /dev/tty1 /dev/tty7 /dev/dri/card0 2>&1; "
+                        "echo LIGHTDM_SUPERVISOR_STDERR; "
+                        "tail -100 /var/log/lightdm/naseed-openrc-stderr.log 2>/dev/null; "
                         "tail -100 /var/log/lightdm/lightdm.log "
                         "/var/log/lightdm/x-0.log /var/log/Xorg.0.log "
                         "/home/desktop/.xsession-errors 2>/dev/null; true",

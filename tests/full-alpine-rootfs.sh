@@ -114,6 +114,14 @@ fi
 printf '\n# Wait for real desktop session services before graphical login.\nrc_need="dbus elogind polkit"\n' |
     sudo tee -a "$root/etc/conf.d/lightdm" >/dev/null
 sudo grep -Fqx 'rc_need="dbus elogind polkit"' "$root/etc/conf.d/lightdm"
+# The stock OpenRC supervisor otherwise drops the daemon's stderr, which
+# the pre-fork LightDM session child inherits. Retain it for failed boots.
+sudo install -d -m 0755 "$root/var/log/lightdm"
+if ! sudo grep -Eq '^[[:space:]]*error_log=' "$root/etc/conf.d/lightdm"; then
+    sudo install -m 0600 /dev/null "$root/var/log/lightdm/naseed-openrc-stderr.log"
+    printf '%s\n' 'error_log="/var/log/lightdm/naseed-openrc-stderr.log"' |
+        sudo tee -a "$root/etc/conf.d/lightdm" >/dev/null
+fi
 echo "PASS: unmodified Alpine LightDM ordered after original dbus/elogind/polkit"
 echo "PASS: original Alpine OpenRC desktop session services staged"
 sudo cat "$root/root/installed-package-manifest.txt" > "$work/packages.txt"
