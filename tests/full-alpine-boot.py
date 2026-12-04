@@ -335,8 +335,9 @@ with log.open("w") as output:
                     run(wm_check, "STOCK_XFCE_WM_ON_BLACK", 45, required=False)
                     run(x11_env + "timeout 12 xprop -root _NET_CURRENT_DESKTOP _NET_WORKAREA "
                         "_NET_NUMBER_OF_DESKTOPS _NET_CLIENT_LIST; "
+                        "LC_ALL=C timeout 12 xwininfo -root -events; "
                         "timeout 12 xwininfo -root -tree | head -45'",
-                        "X11_WINDOWS_ON_BLACK", 65, required=False)
+                        "X11_WINDOWS_ON_BLACK", 75, required=False)
                     # Failure-only sample, after the last host capture. A
                     # colored drawable does not satisfy the scanout gate.
                     run("timeout 30 su desktop -c 'DISPLAY=:0 "

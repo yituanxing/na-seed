@@ -245,6 +245,18 @@ func wmStage(conn net.Conn, root uint32) error {
 		}
 	}
 	fmt.Printf("VOID_X11_WM_STAGE root=0x%x wm_owner=0x%x cm_owner=0x%x wm_check=0x%x wm_check_self=0x%x\n", root, wm, cm, wmCheck, wmCheckSelf)
+	// WM_S0 is acquired before xfwm4 requests SubstructureRedirect.
+	// Read the aggregate root mask, not this observer's own mask; this
+	// request does not subscribe to events or attempt to manage the root.
+	rootAttr, err := byID(3, root, "root GetWindowAttributes")
+	if err != nil {
+		return err
+	}
+	if len(rootAttr) != 44 || rootAttr[26] > 2 {
+		return errors.New("invalid root GetWindowAttributes reply")
+	}
+	allEvents := le.Uint32(rootAttr[32:36])
+	fmt.Printf("VOID_X11_WM_ROOT_EVENTS all=0x%x substructure_redirect=%t\n", allEvents, allEvents&(1<<20) != 0)
 	r, err := byID(15, root, "QueryTree")
 	if err != nil {
 		return err

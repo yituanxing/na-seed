@@ -13,7 +13,7 @@ import (
 func TestWMStageReadOnly(t *testing.T) {
 	// Use a tiny in-process X11 responder so the actual entire request
 	// sequence is exercised even on hosts without Xorg and a compositor.
-	for _, mode := range []string{"active", "missing", "sequence-error"} {
+	for _, mode := range []string{"active", "missing", "owned-no-redirect", "short-root-attributes", "sequence-error"} {
 		t.Run(mode, func(t *testing.T) {
 			c, s := net.Pipe()
 			defer c.Close()
@@ -26,6 +26,10 @@ func TestWMStageReadOnly(t *testing.T) {
 			if mode == "sequence-error" {
 				if err == nil || !strings.Contains(err.Error(), "X11 sequence") {
 					t.Fatalf("wrong error: %v", err)
+				}
+			} else if mode == "short-root-attributes" {
+				if err == nil || !strings.Contains(err.Error(), "invalid root GetWindowAttributes") {
+					t.Fatalf("wrong error for truncated root reply: %v", err)
 				}
 			} else if err != nil {
 				t.Fatalf("want complete read-only roundtrip: %v", err)
@@ -80,10 +84,15 @@ func respondWMStage(conn net.Conn, mode string) error {
 			if id != 41 && id != 42 {
 				return fmt.Errorf("wrong selection %v", id)
 			}
-			le.PutUint32(r[8:12], id+0x200)
+			if mode != "owned-no-redirect" || id == 41 {
+				le.PutUint32(r[8:12], id+0x200)
+			}
 		case 20:
 			if h[1] != 0 || le.Uint32(q[4:8]) != 43 || le.Uint32(q[8:12]) != 33 {
 				return fmt.Errorf("wrong property request")
+			}
+			if mode == "owned-no-redirect" {
+				break
 			}
 			r = append(r, 0, 0, 0, 0)
 			r[1] = 32
@@ -110,13 +119,24 @@ func respondWMStage(conn net.Conn, mode string) error {
 			le.PutUint16(r[16:18], 800)
 			le.PutUint16(r[18:20], 600)
 		case 3:
-			if le.Uint32(q) != 0x229 {
+			id := le.Uint32(q)
+			if id != 0x123 && id != 0x229 {
 				return fmt.Errorf("wrong attributes window")
+			}
+			if id == 0x123 && mode == "short-root-attributes" {
+				last = true
+				break
 			}
 			r = append(r, make([]byte, 12)...)
 			le.PutUint32(r[4:8], 3)
 			r[26] = 2
-			last = true
+			if id != 0x123 && mode == "owned-no-redirect" {
+				r[26] = 0
+			}
+			if id == 0x123 && mode == "active" {
+				le.PutUint32(r[32:36], 1<<20|1<<22)
+			}
+			last = id == 0x229
 		default:
 			return fmt.Errorf("non-observer request: opcode %d", h[0])
 		}

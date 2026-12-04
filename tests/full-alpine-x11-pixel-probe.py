@@ -16,6 +16,8 @@ def probe(lib):
     root_window = api("XRootWindow", number, ptr, integer)
     width_of = api("XDisplayWidth", integer, ptr, integer)
     height_of = api("XDisplayHeight", integer, ptr, integer)
+    intern_atom = api("XInternAtom", number, ptr, c.c_char_p, integer)
+    selection_owner = api("XGetSelectionOwner", number, ptr, number)
     get_image = api("XGetImage", ptr, ptr, number, integer, integer,
                     c.c_uint, c.c_uint, number, integer)
     get_pixel = api("XGetPixel", number, ptr, integer, integer)
@@ -26,6 +28,13 @@ def probe(lib):
         raise SystemExit("X11_DRAWABLE_UNAVAILABLE: XOpenDisplay")
     try:
         screen = default_screen(display)
+        def owner(selection):
+            atom = intern_atom(display, f"{selection}{screen}".encode(), 1)
+            return selection_owner(display, atom) if atom else 0
+
+        wm, compositor = owner("WM_S"), owner("_NET_WM_CM_S")
+        print(f"X11_SELECTIONS screen={screen} wm_owner=0x{wm:x} "
+              f"compositor_owner=0x{compositor:x}", flush=True)
         width, height = width_of(display, screen), height_of(display, screen)
         if not (0 < width <= 4096 and 0 < height <= 2160):
             raise SystemExit(f"X11_DRAWABLE_UNAVAILABLE: dimensions={width}x{height}")

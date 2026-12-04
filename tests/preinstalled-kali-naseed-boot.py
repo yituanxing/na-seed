@@ -74,11 +74,10 @@ with log.open("w") as archive:
             r"Kernel panic[^\r\n]*[\r\n]+",
             r"\[M1\] entering actual ring 3",
             r"Freezing execution\.",
-            # A kernel-authored exact PID1 syscall trace: once the
-            # original systemd PID1 has entered pause() before any service
-            # exec, a 300-second wait cannot produce a real Xfce desktop.
-            # Preserve all earlier original systemd console diagnostics.
-            r"\\[ORIGINAL_PID1_PAUSE_SYSCALL_RING_BEGIN\\]",
+            # Read the entire real kernel ring before stopping. Match the
+            # literal line, not an ANSI "\[" escape followed by a regex
+            # character class, which can terminate a still-booting guest.
+            re.escape("[ORIGINAL_PID1_PAUSE_SYSCALL_RING_END]") + r"[\r\n]+",
             pexpect.EOF, pexpect.TIMEOUT,
         ]
         deadline = start + 300
