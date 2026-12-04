@@ -881,6 +881,19 @@ uint64_t syscall_dispatch(const uint64_t *args) {
             nas_print("\n");
         }
     }
+#if defined(__x86_64__) && defined(NAS_ENABLE_M191_ALPINE_ROOT)
+    /* One real system PID1 rejected clone sample. Do not enable
+     * CLONE_NEWNS until namespaced mount operations and isolation hold. */
+    static unsigned original_pid1_clone_rejects;
+    if(nas_current_task && TASK.tgid==1 &&
+       raw_nr==nas_linux_raw_clone_nr() && nr==NAS_SC_NONE &&
+       original_pid1_clone_rejects<6U) {
+        original_pid1_clone_rejects++;
+        nas_print("[ORIGINAL_PID1_CLONE_REJECT] flags=");nas_hex(args[1]);
+        nas_print(" stack=");nas_hex(args[2]);
+        nas_print("\n");
+    }
+#endif
 #ifdef NASEED_SYSCALL_TRACE
     /* M110 diagnostic: log the actual rejected Linux clone ABI on all three
      * ISAs, without broadening accepted flags or changing the -ENOSYS path.

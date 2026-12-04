@@ -344,6 +344,10 @@ with log.open("w") as output:
                     # colored drawable does not satisfy the scanout gate.
                     run(x11_probe + "'",
                         "X11_DRAWABLE_PIXELS", 70, required=False)
+                    # Obtain the WM client's resource counts independently
+                    # of the pixel probe. No XComposite overlay acquisition.
+                    run(x11_probe + " --wm-resources'", "X11_WM_RESOURCES_ON_BLACK",
+                        70, required=False)
                     raise RuntimeError("stock Xfce did not produce real VirtIO-GPU host pixels")
                 run(wm_check, "STOCK_XFCE_WINDOW_MANAGER", 45)
                 print(f"PASS: {arch}/{phase} stock Alpine Xfce desktop pixels "

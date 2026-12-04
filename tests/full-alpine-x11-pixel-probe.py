@@ -18,7 +18,60 @@ def dump_properties(target, properties):
         print(f"X11_PROPERTIES_ERROR target={' '.join(target)} rc={result.returncode}", flush=True)
 
 
-def probe(lib, wm_stage=False):
+def query_client_resources(lib, res, display, owner):
+    # libXRes returns only the target X client's server resource counts.
+    # This is not the number of windows on the whole display and does
+    # not acquire the special XComposite overlay window.
+    class ResourceType(c.Structure):
+        _fields_ = [("atom", c.c_ulong), ("count", c.c_uint)]
+
+    def api(owner_lib, name, result, *args):
+        fn = getattr(owner_lib, name)
+        fn.restype, fn.argtypes = result, args
+        return fn
+
+    ptr, integer, number = c.c_void_p, c.c_int, c.c_ulong
+    intp = c.POINTER(integer)
+    types = c.POINTER(ResourceType)()
+    count = integer()
+    extension = api(res, "XResQueryExtension", integer, ptr, intp, intp)
+    query = api(res, "XResQueryClientResources", integer, ptr, number,
+                intp, c.POINTER(type(types)))
+    names = api(lib, "XGetAtomNames", integer, ptr, c.POINTER(number),
+                integer, c.POINTER(ptr))
+    release = api(lib, "XFree", integer, ptr)
+    event, error = integer(), integer()
+    if not extension(display, c.byref(event), c.byref(error)):
+        return "unsupported", [], 0
+    try:
+        if not query(display, owner, c.byref(count), c.byref(types)):
+            return "query-failed", [], 0
+        if count.value < 0 or (count.value and not types):
+            return "invalid-reply", [], 0
+        n = min(count.value, 32)
+        if not n:
+            return "ok", [], count.value
+        atoms = (number * n)(*(types[i].atom for i in range(n)))
+        labels = (ptr * n)()
+        try:
+            # XGetAtomNames pipelines bounded lookups on the same connection.
+            names(display, atoms, n, labels)
+            values = []
+            for i in range(n):
+                name = (c.string_at(labels[i]).decode("ascii", "backslashreplace")
+                        if labels[i] else f"atom-{atoms[i]}")
+                values.append((name, types[i].count))
+            return "ok", values, count.value
+        finally:
+            for label in labels:
+                if label:
+                    release(label)
+    finally:
+        if types:
+            release(c.cast(types, ptr))
+
+
+def probe(lib, wm_stage=False, wm_resources=False):
     def api(name, result, *args):
         fn = getattr(lib, name)
         fn.restype = result
@@ -54,6 +107,21 @@ def probe(lib, wm_stage=False):
         print(f"X11_SELECTIONS screen={screen} wm_owner=0x{wm:x} "
               f"compositor_owner=0x{compositor:x} "
               f"xfwm_compositor_owner=0x{xfwm_compositor:x}", flush=True)
+        if wm_resources:
+            if not wm:
+                print("X11_WM_XRES status=no-wm-owner", flush=True)
+                return None
+            try:
+                res = c.CDLL("libXRes.so.1")
+            except OSError:
+                print("X11_WM_XRES status=library-unavailable", flush=True)
+                return None
+            status, resources, total = query_client_resources(lib, res, display, wm)
+            print(f"X11_WM_XRES owner=0x{wm:x} status={status} "
+                  f"total_types={total} sampled_types={len(resources)}", flush=True)
+            for name, count in resources:
+                print(f"X11_WM_XRES_TYPE name={name!r} count={count}", flush=True)
+            return None
         dump_properties(["-root"], ["_NET_SUPPORTED", "_NET_SUPPORTING_WM_CHECK",
                                      "_NET_CURRENT_DESKTOP", "_NET_DESKTOP_GEOMETRY",
                                      "_NET_DESKTOP_VIEWPORT"])
@@ -91,8 +159,11 @@ def probe(lib, wm_stage=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wm-stage", action="store_true", help="sample properties without pixel readback")
+    parser.add_argument("--wm-resources", action="store_true",
+                        help="sample X-Resource counts from the existing WM")
     args = parser.parse_args()
-    result = probe(c.CDLL("libX11.so.6"), wm_stage=args.wm_stage)
+    result = probe(c.CDLL("libX11.so.6"), wm_stage=args.wm_stage,
+                   wm_resources=args.wm_resources)
     if result is not None:
         w, h, samples, colors, nonblack = result
         print(f"X11_ROOT_DRAWABLE size={w}x{h} samples={samples} "
