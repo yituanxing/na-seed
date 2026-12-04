@@ -14,6 +14,10 @@ jobs:
   void-arm64-vendor-rootfs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        screen_idle_ab: [stock, inhibit]
     steps:
       - uses: actions/checkout@v4
       - name: Install native AArch64 QEMU, cross-rootfs and GPU tools
@@ -505,6 +509,10 @@ jobs:
           # A/B isolate the input-injection path, not the real desktop;
           # preserve original saver, compositor, strict pixels and rootfs.
           VOID_ARM64_REAL_INPUT_AB: '0'
+          # Controlled original-vs-inhibited screensaver experiment.
+          # This setting only writes Xfconf user preferences in one
+          # disposable lane; DPMS and every PASS gate remain identical.
+          VOID_ARM64_SCREEN_IDLE_AB: ${{ matrix.screen_idle_ab }}
           # Event-driven and read-only root X11 MapNotify/CreateNotify timeline.
           # No ptrace/polling, no desktop or strict pixel gate relaxation.
           VOID_ARM64_X11_EVENT_TRACE_AB: '1'
@@ -549,7 +557,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: actual-void-xfce-arm64
+          name: actual-void-xfce-arm64-${{ matrix.screen_idle_ab }}
           path: |
             build/void-xfce/aarch64/void-serial.log
             build/void-xfce/aarch64/ci.log

@@ -488,6 +488,61 @@ PY_XFWM_VBLANK
     echo "VOID_ARM64_XFWM_VBLANK_AB_STAGED=${VOID_ARM64_XFWM_VBLANK_AB}"
     echo "VOID_ARM64_XFWM_COMPOSITOR_AB_STAGED=${VOID_ARM64_XFWM_COMPOSITOR_AB:-default}"
 fi
+# Single-variable, stock-vs-inhibited screensaver A/B against the same
+# original Void binaries, session services, VirGL device and strict pixels.
+# Only a disposable user's Xfconf saver preference changes in the
+# inhibited lane; DPMS, xfce4-power-manager and Xorg stay untouched.
+screen_idle_mode=${VOID_ARM64_SCREEN_IDLE_AB:-stock}
+case "$screen_idle_mode" in
+    stock)
+        echo VOID_ARM64_SCREEN_IDLE_AB_STAGED=stock
+        ;;
+    inhibit)
+        cfg="$root/home/anon/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-screensaver.xml"
+        sudo mkdir -p "$(dirname "$cfg")"
+        sudo python3 - "$cfg" <<'PY_SCREEN_IDLE_AB'
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+path = Path(sys.argv[1])
+if path.exists():
+    tree = ET.parse(path)
+    channel = tree.getroot()
+    if channel.tag != "channel" or channel.get("name") != "xfce4-screensaver":
+        raise SystemExit("unexpected original xfce4-screensaver Xfconf channel")
+else:
+    channel = ET.Element("channel", {"name": "xfce4-screensaver", "version": "1.0"})
+    tree = ET.ElementTree(channel)
+def child(parent, name, kind):
+    found = next((x for x in parent.findall("property")
+                  if x.get("name") == name), None)
+    if found is None:
+        found = ET.SubElement(parent, "property", {"name": name})
+    found.set("type", kind)
+    return found
+saver = child(channel, "saver", "empty")
+child(saver, "enabled", "bool").set("value", "false")
+idle = child(saver, "idle-activation", "empty")
+child(idle, "enabled", "bool").set("value", "false")
+tree.write(path, encoding="utf-8", xml_declaration=True)
+assert ET.parse(path).getroot().find("./property[@name='saver']/property[@name='enabled']").get("value") == "false"
+assert ET.parse(path).getroot().find("./property[@name='saver']/property[@name='idle-activation']/property[@name='enabled']").get("value") == "false"
+print("VOID_ARM64_SCREEN_IDLE_AB_XFCONF_VERIFIED=1")
+PY_SCREEN_IDLE_AB
+        owner=$(stat -c '%u:%g' "$root/home/anon")
+        sudo chown "$owner" "$root/home/anon/.config" \
+            "$root/home/anon/.config/xfce4" \
+            "$root/home/anon/.config/xfce4/xfconf" \
+            "$root/home/anon/.config/xfce4/xfconf/xfce-perchannel-xml" "$cfg"
+        sudo touch "$root/etc/naseed-arm64-screen-idle-inhibited-ab"
+        echo VOID_ARM64_SCREEN_IDLE_AB_STAGED=inhibit
+        ;;
+    *)
+        echo "VOID_ARM64_SCREEN_IDLE_AB_INVALID=$screen_idle_mode" >&2
+        exit 2
+        ;;
+esac
+
 # Controlled no-ptrace A/B: only the test observer's optional invasive
 # thread snapshots are omitted. Stock Xfce, services, required filesystem
 # and host GPU spatial-pixel acceptance stay completely unchanged.
