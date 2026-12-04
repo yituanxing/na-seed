@@ -92,6 +92,20 @@ for entry in \
     sudo ln -sfn "/etc/init.d/$service" "$root/etc/runlevels/$entry"
     test -L "$root/etc/runlevels/$entry"
 done
+# setup-desktop may register LightDM in the current runlevel in the install
+# container. The exported sysinit link starts it before the boot runlevel
+# sets the hostname, so clients started later cannot select its X11 cookie.
+# Register the original service in default, after system initialization.
+if [ "${NAS_FULL_XFCE:-0}" = 1 ]; then
+    test -x "$root/etc/init.d/lightdm"
+    for level in sysinit boot; do
+        early="$root/etc/runlevels/$level/lightdm"
+        if test -L "$early"; then sudo rm "$early"; fi
+        test ! -e "$early"
+    done
+    sudo ln -sfn /etc/init.d/lightdm "$root/etc/runlevels/default/lightdm"
+    test "$(readlink "$root/etc/runlevels/default/lightdm")" = /etc/init.d/lightdm
+fi
 # Start Alpine's unmodified elogind/polkit session daemons through real
 # OpenRC. Both packages are installed by the official setup-desktop profile;
 # without a running org.freedesktop.login1, LightDM PAM can't establish the
@@ -102,8 +116,11 @@ test -L "$root/etc/runlevels/default/polkit"
 # default runlevel is still starting elogind.  The real boot log showed
 # /etc/init.d/lightdm started before /etc/init.d/elogind and the first
 # org.freedesktop.login1 D-Bus activation failed with EPERM.  Express the
-# actual display-manager dependency through OpenRC's stock rc_need mechanism,
-# as Alpine's own setup-desktop does for other display managers.  Do not patch
+# actual display-manager dependencies through OpenRC's stock rc_need mechanism.
+# LightDM also keys its FamilyLocal Xauthority record by hostname. Starting
+# it before the hostname service lets the first clients connect but rejects
+# later clients once the hostname changes. Keep the stock hostname service
+# first instead of rewriting the authority record or disabling auth. Do not patch
 # /etc/init.d/lightdm, alter upstream login scripts, invent any service or
 # skip the real user session.
 sudo mkdir -p "$root/etc/conf.d"
@@ -111,9 +128,9 @@ if sudo grep -Eq '^[[:space:]]*rc_need=' "$root/etc/conf.d/lightdm" 2>/dev/null;
     echo "FAIL: stock lightdm already defines rc_need; inspect and merge instead of overriding" >&2
     exit 1
 fi
-printf '\n# Wait for real desktop session services before graphical login.\nrc_need="dbus elogind polkit"\n' |
+printf '\n# Wait for real desktop session services before graphical login.\nrc_need="hostname dbus elogind polkit"\n' |
     sudo tee -a "$root/etc/conf.d/lightdm" >/dev/null
-sudo grep -Fqx 'rc_need="dbus elogind polkit"' "$root/etc/conf.d/lightdm"
+sudo grep -Fqx 'rc_need="hostname dbus elogind polkit"' "$root/etc/conf.d/lightdm"
 # The stock OpenRC supervisor otherwise drops the daemon's stderr, which
 # the pre-fork LightDM session child inherits. Retain it for failed boots.
 sudo install -d -m 0755 "$root/var/log/lightdm"
@@ -122,7 +139,7 @@ if ! sudo grep -Eq '^[[:space:]]*error_log=' "$root/etc/conf.d/lightdm"; then
     printf '%s\n' 'error_log="/var/log/lightdm/naseed-openrc-stderr.log"' |
         sudo tee -a "$root/etc/conf.d/lightdm" >/dev/null
 fi
-echo "PASS: unmodified Alpine LightDM ordered after original dbus/elogind/polkit"
+echo "PASS: unmodified Alpine LightDM ordered after original hostname/dbus/elogind/polkit"
 echo "PASS: original Alpine OpenRC desktop session services staged"
 sudo cat "$root/root/installed-package-manifest.txt" > "$work/packages.txt"
 sudo cat "$root/etc/apk/world" > "$work/apk-world.txt"
