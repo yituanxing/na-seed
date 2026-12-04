@@ -16,8 +16,13 @@ jobs:
     timeout-minutes: 90
     strategy:
       fail-fast: false
+      # Exact known-good host-QEMU control from ARM64 FULL PASS #46915993550.
+      # The previous 2x A/B at 2a7ee529 both used a custom QEMU 8.2.2
+      # GL-context backport. Restore the same Ubuntu system QEMU while
+      # keeping original guest rootfs, GPUs, screen idle A/B and all gates.
       matrix:
         screen_idle_ab: [stock, inhibit]
+        qemu_ab: [system]
     steps:
       - uses: actions/checkout@v4
       - name: Install native AArch64 QEMU, cross-rootfs and GPU tools
@@ -440,6 +445,7 @@ jobs:
           readlink -f /usr/local/lib/x86_64-linux-gnu/libvirglrenderer.so.1
           echo 'LD_LIBRARY_PATH=/usr/local/lib/x86_64-linux-gnu' >> "$GITHUB_ENV"
       - name: Build QEMU 8.2.2 with upstream post-display VirGL context fix
+        if: ${{ matrix.qemu_ab == 'backport' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -521,6 +527,23 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p build/void-xfce/aarch64
+          # Reject a secretly inherited compiled QEMU: this lane MUST
+          # use the same stock distro binary as the actual ARM64 PASS.
+          case "${{ matrix.qemu_ab }}" in
+            system)
+              test "$(command -v qemu-system-aarch64)" = /usr/bin/qemu-system-aarch64
+              echo VOID_ARM64_QEMU_CONTROL=ubuntu-system
+              ;;
+            backport)
+              test "$(command -v qemu-system-aarch64)" = "$PWD/build/void-xfce/aarch64/qemu-context-backport/bin/qemu-system-aarch64"
+              echo VOID_ARM64_QEMU_CONTROL=upstream-backport
+              ;;
+            *)
+              echo VOID_ARM64_QEMU_CONTROL_INVALID >&2
+              exit 2
+              ;;
+          esac
+          qemu-system-aarch64 --version
           bash tests/void-live-xfce-arm64.sh aarch64 2>&1 | tee build/void-xfce/aarch64/ci.log
       - name: Preserve compiled TGOS dependencies
         if: always() && steps.rust-cache.outputs.cache-hit != 'true'
@@ -557,7 +580,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: actual-void-xfce-arm64-${{ matrix.screen_idle_ab }}
+          name: actual-void-xfce-arm64-${{ matrix.screen_idle_ab }}-${{ matrix.qemu_ab }}
           path: |
             build/void-xfce/aarch64/void-serial.log
             build/void-xfce/aarch64/ci.log
