@@ -345,11 +345,23 @@ with log.open("w") as output:
             gui_failures.append(str(exc))
             print(f"FAIL: {arch}/{phase} real GUI: {exc}", flush=True)
             try:
-                run(("tail -100 /var/log/lightdm/lightdm.log /var/log/lightdm/x-0.log "
-                     "/root/xfce-wm.log /root/xfce-thunar.log 2>/dev/null; true"
-                     if xfce_mode else
-                     "tail -90 /root/weston.log /root/thunar.log 2>/dev/null; true"),
-                    "REAL_GUI_DIAGNOSTICS", 40, required=False)
+                if xfce_mode:
+                    # If the guest polling loop times out, its normal failure
+                    # dump is skipped. The post-PAM Xfce clients write their
+                    # errors to the user's real .xsession-errors, not the
+                    # LightDM daemon or the manual Weston logs.
+                    run("for f in /home/desktop/.xsession-errors "
+                        "/home/desktop/.cache/lightdm/log/xsession-errors "
+                        "/var/log/lightdm/naseed-openrc-stderr.log "
+                        "/var/log/lightdm/lightdm.log /var/log/lightdm/x-0.log "
+                        "/var/log/Xorg.0.log; do "
+                        "if test -f \"$f\"; then "
+                        "printf '\\nORIGINAL_XFCE_DIAG_FILE %s\\n' \"$f\"; "
+                        "tail -120 \"$f\"; fi; done; true",
+                        "REAL_GUI_DIAGNOSTICS", 80, required=False)
+                else:
+                    run("tail -90 /root/weston.log /root/thunar.log 2>/dev/null; true",
+                        "REAL_GUI_DIAGNOSTICS", 40, required=False)
             except (RuntimeError, pexpect.TIMEOUT, pexpect.EOF) as diag:
                 print(f"WARN: {arch}/{phase} GUI diagnostic failed: {diag}", flush=True)
         guest.sendline("poweroff")
