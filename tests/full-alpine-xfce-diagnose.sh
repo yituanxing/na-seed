@@ -2,6 +2,52 @@
 # Observe why the *original* Alpine Xfce login aborted; no altered
 # LightDM/Xsession source, fake dbus owner, or substituted desktop.
 set +e
+if [ "${1-}" = --xauthority-only ]; then
+    # Do not copy/replace the session's authority file, print cookies, or
+    # alter Xorg access control. Compare the existing credentials in a pipe.
+    echo NASEED_LIVE_XAUTH_BEGIN
+    hostname
+    user_auth=/home/desktop/.Xauthority
+    pid=$(pidof xfce4-session | awk '{print $1}')
+    if [ -n "$pid" ]; then
+        session_env=$(tr '\000' '\n' < "/proc/$pid/environ" 2>/dev/null |
+            grep -E '^(DISPLAY|XAUTHORITY|HOME)=')
+        printf '%s\n' "$session_env"
+        session_auth=$(printf '%s\n' "$session_env" | sed -n 's/^XAUTHORITY=//p')
+        case "$session_auth" in /*) user_auth=$session_auth ;; esac
+    fi
+    server_auth=/var/run/lightdm/root/:0
+    stat -c 'XAUTH_METADATA uid=%u gid=%g mode=%a size=%s %n' "$server_auth" "$user_auth"
+    {
+        timeout 8 xauth -i -f "$server_auth" list
+        printf '%s\n' __XAUTH_NEXT__
+        timeout 8 xauth -i -f "$user_auth" list
+        printf '%s\n' __XAUTH_NEXT__
+        timeout 8 xauth -i -f "$user_auth" list :0
+    } | awk '
+        BEGIN { part = 0 }
+        $0 == "__XAUTH_NEXT__" { part++; next }
+        NF == 3 && $2 == "MIT-MAGIC-COOKIE-1" && length($3) == 32 && $3 ~ /^[0-9a-fA-F]+$/ {
+            n[part]++
+            printf "XAUTH_SELECTOR bucket=%d display=%s\n", part, $1
+            if (part == 0) server[$3] = 1
+            else if ($3 in server) match_count[part]++
+        }
+        END {
+            printf "XAUTH_COUNTS server=%d user=%d selected=%d user_matches_server=%d selected_matches_server=%d\n", n[0], n[1], n[2], match_count[1], match_count[2]
+        }'
+    export XAUTHORITY="$user_auth" DISPLAY=:0
+    # Run two actual authenticated connections as the original desktop UID.
+    timeout 25 su -p desktop -s /bin/sh -c '
+        id
+        test -r "$XAUTHORITY" && echo XAUTH_DESKTOP_READABLE
+        for i in 1 2; do
+            timeout 8 xdpyinfo >/dev/null
+            printf "XAUTH_DESKTOP_CONNECTION_%s=%s\n" "$i" "$?"
+        done'
+    echo NASEED_LIVE_XAUTH_END
+    exit 0
+fi
 echo NASEED_REAL_XFCE_DIAG_BEGIN
 echo "=== ORIGINAL SESSION WRAPPER AND STARTXFCE4 TAIL ==="
 tail -90 /etc/X11/xinit/Xsession
@@ -27,19 +73,5 @@ find /home/desktop /var/lib/lightdm-data/desktop /var/log/lightdm -maxdepth 4 -t
 for f in /home/desktop/.xsession-errors /home/desktop/.cache/lightdm/log/xsession-errors /root/.xsession-errors; do
     if test -f "$f"; then echo "REAL_FILE=$f"; tail -90 "$f"; fi
 done
-echo "=== RERUN ORIGINAL STARTXFCE4 AS NONROOT UNDER REAL XORG FOR DIAG ==="
-# Preserve a COPY of the genuine active Xorg MIT-MAGIC-COOKIE,
-# not an invented token or relaxed Xorg authentication.
-if test -r /var/run/lightdm/root/:0; then
-    cp /var/run/lightdm/root/:0 /home/desktop/.Xauthority
-    chown desktop:desktop /home/desktop/.Xauthority
-    chmod 0600 /home/desktop/.Xauthority
-    timeout 20 su desktop -s /bin/sh -c 'HOME=/home/desktop DISPLAY=:0 XAUTHORITY=/home/desktop/.Xauthority /usr/bin/startxfce4' > /root/naseed-original-xfce-stderr.log 2>&1
-    rc=$?
-    echo "NASEED_DIRECT_ORIGINAL_XFCE_EXIT=$rc"
-    tail -100 /root/naseed-original-xfce-stderr.log
-else
-    echo NASEED_XORG_REAL_AUTHORITY_UNREADABLE
-fi
 echo NASEED_REAL_XFCE_DIAG_END
 exit 0

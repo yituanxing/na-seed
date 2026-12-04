@@ -281,9 +281,8 @@ with log.open("w") as output:
                             "done; echo XFCE_DEBUG_END; true",
                             "FAST_XFCE_USER_SESSION_DIAG", 110, required=False)
                     if fast_desktop:
-                        # Always run the unchanged distro command as the real
-                        # desktop UID and preserve stderr; these are diagnostics
-                        # only and NEVER satisfy the GUI acceptance gate.
+                        # Keep the failed installed session unchanged for
+                        # the live authority diagnostic below.
                         run("sh /root/naseed-xfce-diagnose.sh",
                             "FAST_REAL_XFCE_EXEC_DIAG", 140,
                             required=False)
@@ -346,6 +345,8 @@ with log.open("w") as output:
             print(f"FAIL: {arch}/{phase} real GUI: {exc}", flush=True)
             try:
                 if xfce_mode:
+                    run("sh /root/naseed-xfce-diagnose.sh --xauthority-only",
+                        "LIVE_XAUTH_DIAGNOSTICS", 100, required=False)
                     # If the guest polling loop times out, its normal failure
                     # dump is skipped. The post-PAM Xfce clients write their
                     # errors to the user's real .xsession-errors, not the
