@@ -1256,10 +1256,23 @@ static uint16_t dpoll_tty(unsigned slot,uint16_t events) {
     return out;
 }
 static uint16_t dpoll_pipe_read(unsigned slot,uint16_t events) {
-    if(nas_pipe_poll_readable(slot))
-        return (events&0x0001U)|(nas_pipe_read_hup(slot)?0x0010U:0);
-    /* A disappeared backend must wake blocked readers to report EBADF.
-     * A normally closed writer is already readable as EOF above. */
+    if(nas_pipe_poll_readable(slot)) {
+        /* Linux PIPE/FIFO poll semantics distinguish buffered bytes from
+         * empty EOF. On an empty pipe whose final writer closed, poll
+         * reports POLLHUP ONLY, not POLLIN|POLLHUP. Eudev v3.2.14's genuine
+         * spawn_read() uses epoll on stdout/stderr: it handles EPOLLIN
+         * before EPOLLHUP. Fabricating EPOLLIN on empty EOF makes read()
+         * return 0 and skips removing the watch forever, until the
+         * 180-second udev event timeout. Buffered data + HUP must still
+         * report both bits so the consumer drains data before closure.
+         * Keep AF_UNIX stream EOF behavior independent below. */
+        const bool hup=nas_pipe_read_hup(slot);
+        const bool data=nas_pipe_read_amount(slot,1,true)>0;
+        return (data ? (events&0x0001U) : 0U) |
+               (hup ? 0x0010U : 0U);
+    }
+    /* A disappeared backend must wake blocked readers to report EBADF;
+     * final writer close on a live pipe is reported above as POLLHUP. */
     return nas_pipe_read_ready(slot)?0x0018U:0;
 }
 static uint16_t dpoll_pipe_write(unsigned slot,uint16_t events) {
@@ -1420,7 +1433,12 @@ static uint16_t dpoll_socket(unsigned slot,uint16_t events) {
     /* EOF/POLLHUP on read side; write direction may still be live. */
     if(nas_pipe_socket_read_shutdown(slot))
         return (events&1U)|0x10U|dpoll_pipe_write(slot,events);
-    return dpoll_pipe_read(slot,events) | dpoll_pipe_write(slot,events);
+    /* Linux AF_UNIX stream sockets differ from pipes at empty EOF:
+     * sockets remain POLLIN-readable (read returns zero) together with
+     * POLLHUP. Preserve socket behavior while fixing PIPE/FIFO HUP. */
+    uint16_t read_ready=dpoll_pipe_read(slot,events);
+    if(nas_pipe_read_hup(slot))read_ready|=events&0x0001U;
+    return read_ready | dpoll_pipe_write(slot,events);
 }
 static const struct nas_file_ops ops_socket={
     .read_plan=socket_read_plan,.write_plan=socket_write_plan,
