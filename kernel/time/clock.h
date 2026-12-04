@@ -23,6 +23,8 @@ bool nas_time_realtime_available(void);
 bool nas_time_boot_epoch_seconds(uint64_t *out);
 bool nas_time_realtime_at(uint64_t monotonic_ns, uint64_t *realtime_ns);
 bool nas_time_realtime_ns(uint64_t *realtime_ns);
+/* Changes only after a discontinuous wall-time step, never an NTP slew. */
+uint64_t nas_time_realtime_step_generation(void);
 /* Linux LP64 adjtimex/clock_adjtime user ABI; wall time is genuinely
  * disciplined, CLOCK_MONOTONIC remains unchanged. */
 uint64_t nas_time_adjtimex(uint64_t user_timex);

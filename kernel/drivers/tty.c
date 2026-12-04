@@ -117,6 +117,13 @@ static uint64_t pid_in(uint64_t src,int32_t *pid) {
 uint64_t nas_tty_ioctl(uint64_t cmd,uint64_t arg) {
     struct nas_task *self=nas_current_task;
     switch(cmd) {
+    case NAS_TCGETS2: {
+        struct nas_termios2 value;
+        if(!nas_termios2_snapshot(&tty.t,&value))
+            return (uint64_t)-EOPNOTSUPP;
+        return nas_user_write_bytes(arg,(const uint8_t *)&value,sizeof(value))?
+            0:(uint64_t)-EFAULT;
+    }
     case 0x5401: /* TCGETS */
         return nas_user_write_bytes(arg,(const uint8_t *)&tty.t,36)
                ? 0:(uint64_t)-EFAULT;

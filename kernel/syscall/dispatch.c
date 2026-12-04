@@ -710,6 +710,16 @@ uint64_t nas_ptrace_syscall_dispatch(uint64_t *args) {
         static unsigned original_pid1_sysret_printed;
         const uint64_t linux_nr=args[0];
         const int64_t signed_result=(int64_t)result;
+        /* Record the real CLOCK_REALTIME watcher setup independently of the
+         * earlier noisy error trace. Linux x86-64 timerfd_settime is 286. */
+        static unsigned original_pid1_wallstep_printed;
+        if(linux_nr==286U && args[2]==3U &&
+           original_pid1_wallstep_printed<8U) {
+            original_pid1_wallstep_printed++;
+            nas_print("[ORIGINAL_PID1_WALLSTEP_TIMER] fd=");nas_dec(args[1]);
+            nas_print(" result=");nas_hex(result);
+            nas_print("\n");
+        }
         if(original_pid1_sysret_printed<240U &&
            ((signed_result<0 && signed_result>=-4095) ||
             linux_nr==332U || linux_nr==258U || linux_nr==165U)) {

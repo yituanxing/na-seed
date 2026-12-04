@@ -485,6 +485,13 @@ uint64_t nas_pty_ioctl(uint64_t fd,uint64_t cmd,uint64_t arg) {
     }
     case 0x80045439ULL: /* TIOCGPTLCK */
         return master?copy_u32(arg,p->locked?1U:0U):(uint64_t)-ENOTTY;
+    case NAS_TCGETS2: {
+        struct nas_termios2 value;
+        if(!nas_termios2_snapshot(&p->termios,&value))
+            return (uint64_t)-EOPNOTSUPP;
+        return nas_user_write_bytes(arg,(const uint8_t *)&value,sizeof(value))?
+            0:(uint64_t)-EFAULT;
+    }
     case 0x5401ULL: /* TCGETS */
         return nas_user_write_bytes(arg,(const uint8_t *)&p->termios,36)
                ? 0:(uint64_t)-EFAULT;

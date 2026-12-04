@@ -9,10 +9,15 @@
 /* Linux clocksource/timekeeper split, intentionally single-CPU for now.
  * A Limine RTC calendar sample anchors UTC once; runtime never reads RTC
  * for durations or scheduling. Absent/implausible RTC stays unavailable.
- * No adjustable wall clock, NTP, suspend/resume or leap-second support. */
+ * Wall time supports explicit steps and bounded slew, not suspend/resume. */
 static uint64_t mono_anchor_ns;
 static uint64_t realtime_anchor_ns;
 static bool realtime_ready;
+static uint64_t realtime_step_generation;
+
+uint64_t nas_time_realtime_step_generation(void) {
+    return realtime_step_generation;
+}
 
 /* Linux timex UAPI: LP64 layout shared by x86-64, RV64 and AArch64.
  * Keep NTP discipline in the ONE wall-time timekeeper. No timer-specific
@@ -139,7 +144,7 @@ uint64_t nas_time_adjtimex(uint64_t user_timex) {
             ntp_pending_ns=requested_phase;
         if(modes&NTX_SETOFFSET) {
             if(requested_step<0) {
-                uint64_t minus=(uint64_t)(-requested_step);
+                uint64_t minus=0-(uint64_t)requested_step;
                 if(minus>realtime_anchor_ns)return (uint64_t)-EINVAL;
                 realtime_anchor_ns-=minus;
             } else {
@@ -147,6 +152,7 @@ uint64_t nas_time_adjtimex(uint64_t user_timex) {
                     return (uint64_t)-EINVAL;
                 realtime_anchor_ns+=(uint64_t)requested_step;
             }
+            if(requested_step)++realtime_step_generation;
         }
     }
     uint64_t now;
@@ -171,6 +177,7 @@ uint64_t nas_time_adjtimex(uint64_t user_timex) {
 
 void nas_timekeeper_init(int64_t boot_epoch_seconds) {
     realtime_ready=false;
+    realtime_step_generation=0;
     ntp_freq_scaled=ntp_pending_ns=ntp_maxerror_us=ntp_esterror_us=ntp_constant=0;
     ntp_tick_us=10000;ntp_status=NTX_STA_UNSYNC;ntp_tai=0;
     /* Firmware date must be plausible, within the representable ns horizon.

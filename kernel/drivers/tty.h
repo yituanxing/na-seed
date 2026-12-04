@@ -19,6 +19,29 @@ static inline void nas_termios_defaults(struct nas_termios *t,uint32_t cflag) {
     };
 }
 _Static_assert(sizeof(struct nas_termios)==36,"native Linux TCGETS size");
+/* Linux asm-generic TCGETS2: the same termios prefix followed by two
+ * numeric rates. Legacy TCSETS carries only the encoded standard rates. */
+#define NAS_TCGETS2 0x802c542aU
+struct nas_termios2 { struct nas_termios termios; uint32_t ispeed,ospeed; };
+_Static_assert(sizeof(struct nas_termios2)==44,"native Linux TCGETS2 size");
+static inline bool nas_termios2_snapshot(const struct nas_termios *t,
+                                          struct nas_termios2 *out) {
+    static const uint32_t standard[]={0,50,75,110,134,150,200,300,
+        600,1200,1800,2400,4800,9600,19200,38400};
+    static const uint32_t extended[]={0,57600,115200,230400,460800,500000,
+        576000,921600,1000000,1152000,1500000,2000000,2500000,3000000,
+        3500000,4000000};
+    uint32_t oc=t->cflag&0x100fU;
+    uint32_t ic=(t->cflag>>16)&0x100fU;
+    if(!ic)ic=oc; /* Linux input B0 means use the output rate. */
+    /* BOTHER needs separately configured numeric rates, which are not
+     * carried in legacy termios and not implemented by these owners. */
+    if(oc==0x1000U || ic==0x1000U)return false;
+    *out=(struct nas_termios2){.termios=*t,
+        .ispeed=(ic&0x1000U?extended:standard)[ic&15U],
+        .ospeed=(oc&0x1000U?extended:standard)[oc&15U]};
+    return true;
+}
 void nas_tty_init(void);
 void nas_tty_session_leader_exit(uint64_t sid);
 /* Publish TTY class endpoints independently of the VFS namei path. */

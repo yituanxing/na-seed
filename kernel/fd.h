@@ -133,9 +133,9 @@ struct bootfs_entry;
  * These providers are mutually exclusive, and File installation/finalization
  * initialize and clear this storage as part of the ordinary lifetime. */
 struct nas_timerfd_state {
-    uint64_t deadline_ns,interval_ns,expirations;
+    uint64_t deadline_ns,interval_ns,expirations,realtime_generation;
     uint32_t clockid;
-    bool armed;
+    bool armed,cancel_on_set;
 };
 struct ep_state;
 struct in_instance;

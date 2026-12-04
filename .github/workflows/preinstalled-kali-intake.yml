@@ -52,6 +52,12 @@ jobs:
           /tmp/naseed-cgroup-task
           /tmp/naseed-cgroup-provider
           cc -std=c11 -O2 -static -Wall -Wextra -Werror -pedantic tests/kali-cgroup2-core-probe.c -o /tmp/naseed-kali-guest-probe
+      - name: Check realtime watcher and console termios2 ABI
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections tests/timerfd-wallstep-contract.c kernel/time/clock.c kernel/fs/timerfd.c -o /tmp/naseed-timerfd-wallstep
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/termios2-abi-contract.c -o /tmp/naseed-termios2
+          /tmp/naseed-timerfd-wallstep
+          /tmp/naseed-termios2
       - name: Audit official installed Kali 2026.3 Xfce QCOW2
         run: |
           bash -n tests/preinstalled-kali-image-intake.sh

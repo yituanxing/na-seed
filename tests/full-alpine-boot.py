@@ -307,10 +307,11 @@ with log.open("w") as output:
                             "FAST_REAL_XFCE_EXEC_DIAG", 140,
                             required=False)
                     raise RuntimeError("original Alpine LightDM/Xfce session did not start")
-                run("su desktop -c 'DISPLAY=:0 XAUTHORITY=/home/desktop/.Xauthority "
-                    "xprop -root _NET_SUPPORTING_WM_CHECK' >/root/xfce-wm.log 2>&1 "
-                    "&& grep -q _NET_SUPPORTING_WM_CHECK /root/xfce-wm.log",
-                    "STOCK_XFCE_WINDOW_MANAGER", 100)
+                x11_env = "su desktop -c 'DISPLAY=:0 XAUTHORITY=/home/desktop/.Xauthority "
+                wm_check = x11_env + "timeout 18 sh /usr/local/share/naseed/x11-wm-check.sh'"
+                # Sample startup without aborting the independent host
+                # pixel measurement; final PASS still requires real EWMH.
+                run(wm_check, "STOCK_XFCE_WM_EARLY", 45, required=False)
                 guest.sendline(
                     "su desktop -c 'DISPLAY=:0 XAUTHORITY=/home/desktop/.Xauthority "
                     "thunar /home/desktop' >/root/xfce-thunar.log 2>&1 &")
@@ -331,6 +332,11 @@ with log.open("w") as output:
                 else:
                     print(f"X11_HOST_SCANOUT colors={colors} changed={changed} "
                           f"serial_chars={serial_chars}", flush=True)
+                    run(wm_check, "STOCK_XFCE_WM_ON_BLACK", 45, required=False)
+                    run(x11_env + "timeout 12 xprop -root _NET_CURRENT_DESKTOP _NET_WORKAREA "
+                        "_NET_NUMBER_OF_DESKTOPS _NET_CLIENT_LIST; "
+                        "timeout 12 xwininfo -root -tree | head -45'",
+                        "X11_WINDOWS_ON_BLACK", 65, required=False)
                     # Failure-only sample, after the last host capture. A
                     # colored drawable does not satisfy the scanout gate.
                     run("timeout 30 su desktop -c 'DISPLAY=:0 "
@@ -338,6 +344,7 @@ with log.open("w") as output:
                         "python3 /usr/local/share/naseed/x11-pixel-probe.py'",
                         "X11_DRAWABLE_PIXELS", 70, required=False)
                     raise RuntimeError("stock Xfce did not produce real VirtIO-GPU host pixels")
+                run(wm_check, "STOCK_XFCE_WINDOW_MANAGER", 45)
                 print(f"PASS: {arch}/{phase} stock Alpine Xfce desktop pixels "
                       f"colors={colors} changed={changed} serial_chars={serial_chars}", flush=True)
             else:
