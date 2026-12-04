@@ -543,6 +543,16 @@ PY_SCREEN_IDLE_AB
         ;;
 esac
 
+# Extra guest diagnostics (udevadm trigger/settle/rules tests) are
+# invasive to the genuine eudev event pipeline and expensive under TCG.
+# Leave OFF for real-original-desktop baseline, opt in only when required.
+if [ "${VOID_ARM64_UDEV_REPLAY_AB:-0}" = 1 ]; then
+    sudo touch "$root/etc/naseed-arm64-input-replay-optin"
+    echo VOID_ARM64_UDEV_REPLAY_OPTIN_STAGED=1
+else
+    echo VOID_ARM64_UDEV_REPLAY_OPTIN_STAGED=0
+fi
+
 # Controlled no-ptrace A/B: only the test observer's optional invasive
 # thread snapshots are omitted. Stock Xfce, services, required filesystem
 # and host GPU spatial-pixel acceptance stay completely unchanged.

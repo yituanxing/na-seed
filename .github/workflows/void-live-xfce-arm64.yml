@@ -21,7 +21,10 @@ jobs:
       # GL-context backport. Restore the same Ubuntu system QEMU while
       # keeping original guest rootfs, GPUs, screen idle A/B and all gates.
       matrix:
-        screen_idle_ab: [stock, inhibit]
+        # Earlier 4-way screen-saver/QEMU comparison on 2026-12-04
+        # independently failed all four strict GUI gates. Do not spend
+        # another ARM TCG lane on already-falsified saver hypothesis.
+        screen_idle_ab: [stock]
         qemu_ab: [system]
     steps:
       - uses: actions/checkout@v4
@@ -519,6 +522,9 @@ jobs:
           # This setting only writes Xfconf user preferences in one
           # disposable lane; DPMS and every PASS gate remain identical.
           VOID_ARM64_SCREEN_IDLE_AB: ${{ matrix.screen_idle_ab }}
+          # No synthetic input and no expensive udev worker replay in
+          # the exact upstream software/renderer acceptance baseline.
+          VOID_ARM64_UDEV_REPLAY_AB: '0'
           # Event-driven and read-only root X11 MapNotify/CreateNotify timeline.
           # No ptrace/polling, no desktop or strict pixel gate relaxation.
           VOID_ARM64_X11_EVENT_TRACE_AB: '1'

@@ -384,7 +384,12 @@ while [ "$n" -lt 160 ]; do
         # VirtIO-Input MMIO devices. Query the unchanged distro's actual
         # eudev database, class symlinks and input_id builtin without
         # installing tags, emitting synthetic uevents or altering Xfce.
-        if [ -f /etc/naseed-arm64-observer-lightweight ]; then
+        # Replaying input uevents is NOT passive observation. Every
+        # trigger/settle/test competes with original Xorg and Mesa under
+        # one-vCPU AArch64 TCG; the historical FULL PASS did not run it.
+        # Keep this entire forensic sweep opt-in, never part of the
+        # production Xfce process or GPU acceptance gate.
+        if [ -f /etc/naseed-arm64-input-replay-optin ]; then
             echo VOID_ARM64_REAL_INPUT_UDEV_AUDIT_BEGIN
             for event in 0 1; do
                 dev="/dev/input/event$event"
