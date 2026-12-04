@@ -270,6 +270,9 @@ struct nas_task {
     struct nas_fs_context *fs; /* CLONE_FS shares this owner */
     struct nas_files *files; /* CLONE_FILES owns or shares this resource */
     struct nas_fd_table *fds; /* borrowed compatibility view */
+    /* Zero denotes the unified root. Fork/clone inherit the Task field;
+     * exec preserves the current Task's membership. */
+    uint64_t cgroup_id;
 
 };
 

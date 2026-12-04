@@ -20,6 +20,7 @@
 #include "vfs.h"
 #include "procfs.h"
 #include "devfs.h"
+#include "cgroup2.h"
 #include "namespace_syscall.h"
 #include "path_request.h"
 #define TASK (*nas_current_task)
@@ -550,6 +551,21 @@ static int parse_devpts_options(char *data,uint32_t *gid,uint32_t *mode,
     }
     return 0;
 }
+/* Match the options systemd requests. In this controller-free initial
+ * hierarchy there is no memory accounting to propagate and no other
+ * cgroup namespace at which to establish a delegation boundary. */
+static int cgroup2_options(char *data) {
+    if(!data[0])return 0;
+    while(*data) {
+        char *next=strchr(data,',');
+        if(next)*next=0;
+        if(strcmp(data,"nsdelegate") && strcmp(data,"memory_recursiveprot"))
+            return -EOPNOTSUPP;
+        if(!next)return 0;
+        data=next+1;
+    }
+    return -EINVAL;
+}
 static uint64_t sys_mount(uint64_t source_ptr,uint64_t target_ptr,
                           uint64_t type_ptr,uint64_t flags,
                           uint64_t data_ptr) {
@@ -583,6 +599,14 @@ static uint64_t sys_mount(uint64_t source_ptr,uint64_t target_ptr,
             return (uint64_t)-EOPNOTSUPP;
         return (uint64_t)(int64_t)nas_vfs_remount_root(
             fstype[0]?fstype:NULL,(flags&MS_RDONLY)!=0);
+    }
+    if(!strcmp(fstype,"cgroup2")) {
+        /* Control files have no executable, device or set-ID behavior. */
+        if(strcmp(source,"cgroup2") || strcmp(target,"/sys/fs/cgroup") ||
+           (flags & ~(2ULL|4ULL|8ULL)))return (uint64_t)-EOPNOTSUPP;
+        rc=cgroup2_options(data);
+        if(!rc)rc=nas_vfs_mount_cgroup2();
+        return (uint64_t)(int64_t)rc;
     }
     if(!strcmp(fstype,"devpts")) {
         /* A genuine mounted devpts view, reusing the live class-owned PTY
@@ -668,6 +692,7 @@ static uint64_t sys_umount2(uint64_t target_ptr,uint64_t flags) {
     int rc=mount_target(target_ptr,target);
     if(!rc) {
         if(!strcmp(target,"/dev/pts"))rc=nas_vfs_umount_devpts();
+        else if(!strcmp(target,"/sys/fs/cgroup"))rc=nas_vfs_umount_cgroup2();
         else rc=nas_vfs_umount_tmpfs(target);
     }
     return (uint64_t)(int64_t)rc;

@@ -754,6 +754,7 @@ enum {
     /* Original libdrm follows /sys/dev/char/226:0/device/subsystem. */
     SYS_GPU_MMIO_DEVICE_SUBSYSTEM, SYS_GPU_MMIO_BUS_PLATFORM,
 #endif
+    SYS_FS, SYS_FS_CGROUP,
     SYS_NODE_COUNT
 };
 #define SYS_INO_BASE 900000ULL
@@ -774,6 +775,9 @@ struct sys_entry {
 };
 static const struct sys_entry sys_entries[SYS_NODE_COUNT]={
     [SYS_ROOT]={SYS_ROOT,"",0,SYS_DIR},
+    /* Covered sysfs directories, not a mounted cgroup hierarchy. */
+    [SYS_FS]={SYS_ROOT,"fs",0,SYS_DIR},
+    [SYS_FS_CGROUP]={SYS_FS,"cgroup",0,SYS_DIR},
     [SYS_DEVICES]={SYS_ROOT,"devices",0,SYS_DIR},
     [SYS_SYSTEM]={SYS_DEVICES,"system",0,SYS_DIR},
     [SYS_CPU]={SYS_SYSTEM,"cpu",0,SYS_DIR},

@@ -43,6 +43,15 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
           key: naseed-void-x86-rust-nightly20261113-tgos0e790714-v1
+      - name: Check cgroup2 hierarchy, live Task membership and provider contracts
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/cgroup-core-contract.c kernel/fs/cgroup_core.c -o /tmp/naseed-cgroup-core
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/cgroup-task-contract.c kernel/fs/cgroup_core.c kernel/fs/cgroup_task.c -o /tmp/naseed-cgroup-task
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/cgroup2-provider-contract.c kernel/fs/cgroup_core.c kernel/fs/cgroup_task.c kernel/fs/cgroup2.c -o /tmp/naseed-cgroup-provider
+          /tmp/naseed-cgroup-core
+          /tmp/naseed-cgroup-task
+          /tmp/naseed-cgroup-provider
+          cc -std=c11 -O2 -static -Wall -Wextra -Werror -pedantic tests/kali-cgroup2-core-probe.c -o /tmp/naseed-kali-guest-probe
       - name: Audit official installed Kali 2026.3 Xfce QCOW2
         run: |
           bash -n tests/preinstalled-kali-image-intake.sh
