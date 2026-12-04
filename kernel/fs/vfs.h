@@ -259,6 +259,8 @@ int nas_vfs_remount_root(const char *linux_fstype,bool read_only);
  * Dup/CLONE_FS share their owner; normal fork copies the pin. */
 /* Only a leaf component, never a lexical normalization or mount walk. */
 int nas_vfs_join_child(const char *parent,const char *name,char out[256]);
+int nas_vfs_mount_root_registration(const struct nas_fs_node *node,
+                                     const struct nas_vfs_mount **out);
 int nas_vfs_unregister_mount(const struct nas_vfs_mount *mount);
 /* Runtime independent tmpfs superblocks. The VFS owns the mount tree;
  * the provider owns and reclaims the unaliased root inode. */

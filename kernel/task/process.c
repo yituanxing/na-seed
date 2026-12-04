@@ -837,6 +837,9 @@ uint64_t nas_process_futex(uint64_t *frame,uint64_t addr,uint64_t op,
     nas_current_task->wait.futex_mask=mask;
     nas_current_task->wait.futex_woken=false;
     if(!nas_futex_wait_arm(nas_current_task))return (uint64_t)-ENOMEM;
+#ifdef NAS_DIAG_VOID_XFWM_WAIT
+    nas_futex_diag_begin(nas_current_task,op,(uint32_t)val);
+#endif
     return nas_task_block(frame,NAS_SC_futex,addr,op,val,timeout,
                           futex_wait_finish);
 }

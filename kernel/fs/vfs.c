@@ -283,6 +283,17 @@ static struct mount_slot *mount_slot_at(unsigned index) {
     }
     return NULL;
 }
+/* Namespace-visible traversal is a different query from provider-slot
+ * liveness. The original default view contains every live attachment,
+ * including rootless bootstrap entries; future Path/Task views can
+ * select a narrower set without filtering backend and inode leases. */
+static const struct mount_slot *next_visible_attachment(unsigned *cursor) {
+    while(*cursor<mount_slots) {
+        const struct mount_slot *slot=mount_slot_at((*cursor)++);
+        if(slot->used)return slot;
+    }
+    return NULL;
+}
 /* Heap allocation is only needed after all static slots have owners.
  * Keep allocated chunks for reuse so stale borrowed pointers can be
  * recognized without ever dereferencing freed mount metadata. */
@@ -608,9 +619,9 @@ int nas_vfs_mount_snapshot(unsigned ordinal,
     if(!out)return -EINVAL;
     *out=(struct nas_vfs_mount_snapshot){0};
     ensure_defaults();
-    for(unsigned i=0;i<mount_slots;i++) {
-        const struct mount_slot *slot=mount_slot_at(i);
-        if(!slot->used)continue;
+    unsigned cursor=0;
+    const struct mount_slot *slot;
+    while((slot=next_visible_attachment(&cursor))) {
         if(ordinal--)continue;
         const struct nas_vfs_mount *mnt=&slot->superblock;
         const char *fstype=mnt->type->linux_fstype ?
@@ -675,9 +686,10 @@ int nas_vfs_lookup(const char *absolute,struct nas_fs_node *out) {
          * Intermediate symlinks, dot/dotdot and mounts now use namei. */
         return nas_fs_lookup_node(absolute,false,out,canonical);
     }
-    for(unsigned i=0;i<mount_slots;i++) {
-        const struct mount_slot *slot=mount_slot_at(i);
-        if(!slot->used || strcmp(slot->path,"/"))continue;
+    unsigned cursor=0;
+    const struct mount_slot *slot;
+    while((slot=next_visible_attachment(&cursor))) {
+        if(strcmp(slot->path,"/"))continue;
         const struct nas_vfs_mount *mnt=&slot->superblock;
         int rc=mnt->type->root(mnt,out);
         if(!rc) {
@@ -769,9 +781,9 @@ static int lookup_step_core(const struct nas_fs_node *parent,
     } else if(nas_dac_nonroot())return -EACCES;
     /* Cross a mount only at the EXACT component-aligned mountpoint.
      * An open parent need not belong to the target mount. */
-    for(unsigned i=0;i<mount_slots;i++) {
-        const struct mount_slot *slot=mount_slot_at(i);
-        if(!slot->used)continue;
+    unsigned cursor=0;
+    const struct mount_slot *slot;
+    while((slot=next_visible_attachment(&cursor))) {
         const struct nas_vfs_mount *mnt=&slot->superblock;
         const struct nas_fs_node *anchor=mount_parent_inode(slot);
         if(anchor) {
@@ -1858,9 +1870,11 @@ int nas_vfs_read_dir(const struct nas_fs_node *node,
     if(status)return status;
     if(!node->filesystem->read_dir)return -EOPNOTSUPP;
     unsigned virtual_count=0;
-    for(unsigned i=0;i<mount_slots;i++)
-        if(mounted_child_of(mount_slot_at(i),node) &&
-           !mount_slot_at(i)->covered_path.dentry)++virtual_count;
+    unsigned view_cursor=0;
+    const struct mount_slot *slot;
+    while((slot=next_visible_attachment(&view_cursor)))
+        if(mounted_child_of(slot,node) && !slot->covered_path.dentry)
+            ++virtual_count;
     unsigned written=0;
     if(virtual_count && cursor<2) {
         unsigned first=(unsigned)(2-cursor);
@@ -1880,8 +1894,8 @@ int nas_vfs_read_dir(const struct nas_fs_node *node,
     }
     if(virtual_count && written<maximum && cursor<2+virtual_count) {
         unsigned ordinal=0;
-        for(unsigned i=0;i<mount_slots && written<maximum;i++) {
-            const struct mount_slot *slot=mount_slot_at(i);
+        view_cursor=0;
+        while(written<maximum && (slot=next_visible_attachment(&view_cursor))) {
             if(!mounted_child_of(slot,node) || slot->covered_path.dentry)
                 continue;
             if(cursor>2+ordinal) {++ordinal;continue;}
@@ -1909,8 +1923,8 @@ int nas_vfs_read_dir(const struct nas_fs_node *node,
             if(!valid_vfs_dirent(entry))return -EIO;
             /* A real covered mountpoint is one directory entry, but its
              * inode must be the visible mount root (Linux dcache rule). */
-            for(unsigned i=0;i<mount_slots;i++) {
-                const struct mount_slot *slot=mount_slot_at(i);
+            view_cursor=0;
+            while((slot=next_visible_attachment(&view_cursor))) {
                 if(!mounted_child_of(slot,node) || !slot->covered_path.dentry ||
                    strcmp(entry->name,slot->covered_name))continue;
                 int rc=mounted_directory_entry(slot,entry);
@@ -1924,9 +1938,13 @@ int nas_vfs_read_dir(const struct nas_fs_node *node,
         if(!valid_vfs_dirent(&entries[i]))return -EIO;
     return (int)written;
 }
+/* Authorization for an already validated inode. Keep attachment and
+ * provider policy at one gate so metadata and data writes cannot diverge. */
+static bool vfs_node_read_only(const struct nas_fs_node *node) {
+    return node->filesystem->read_only || node->mount->read_only;
+}
 bool nas_vfs_can_write(const struct nas_fs_node *node) {
-    return !vfs_node_status(node) &&
-           !node->filesystem->read_only && !node->mount->read_only;
+    return !vfs_node_status(node) && !vfs_node_read_only(node);
 }
 /* A namespace operation always resolves the actual mounted PARENT first.
  * A new pathname has no inode to look up, so selecting by its own lookup
@@ -2070,7 +2088,7 @@ int64_t nas_vfs_write_at(const struct nas_fs_node *node,uint64_t offset,
                          const uint8_t *src,uint64_t length) {
     int status=vfs_node_status(node);
     if(status)return status;
-    if(!nas_vfs_can_write(node))return -EROFS;
+    if(vfs_node_read_only(node))return -EROFS;
     if(node->is_dir)return -EISDIR;
     if(!src && length)return -EFAULT;
     if(offset>INT64_MAX || length>INT64_MAX-offset)return -EFBIG;
@@ -2106,7 +2124,7 @@ int nas_vfs_shared_page_resident(const struct nas_fs_node *node,uint64_t offset)
 int nas_vfs_touch_shared(const struct nas_fs_node *node) {
     int status=vfs_node_status(node);
     if(status)return status;
-    if(!nas_vfs_can_write(node))return -EROFS;
+    if(vfs_node_read_only(node))return -EROFS;
     if(node->is_dir)return -EISDIR;
     if(!node->filesystem->touch_shared)return -EOPNOTSUPP;
     int rc=node->filesystem->touch_shared(node);
@@ -2118,7 +2136,7 @@ int nas_vfs_resize(const struct nas_fs_node *node,uint64_t length) {
     if(status)return status;
     if(node->is_dir)return -EISDIR;
     if(length>INT64_MAX)return -EFBIG;
-    if(!nas_vfs_can_write(node))return -EROFS;
+    if(vfs_node_read_only(node))return -EROFS;
     if(!node->filesystem->resize)return -EOPNOTSUPP;
     /* Only a real shrink revokes PTEs. Extending a file or ftruncate to
      * the existing size must not discard a resident private COW copy;
@@ -2140,7 +2158,7 @@ int nas_vfs_preallocate(const struct nas_fs_node *node,uint64_t offset,
     int status=vfs_node_status(node);
     if(status)return status;
     if(node->is_dir)return -EISDIR;
-    if(!nas_vfs_can_write(node))return -EROFS;
+    if(vfs_node_read_only(node))return -EROFS;
     if(!length || offset>INT64_MAX || length>INT64_MAX-offset)
         return -EINVAL;
     if(!node->filesystem->preallocate)return -EOPNOTSUPP;
@@ -2258,7 +2276,7 @@ int nas_vfs_chmod(const struct nas_fs_node *node,uint64_t mode) {
     status=nas_dac_owner(node);
     if(status)return status;
     if(nas_dac_nonroot() && (mode&06000U))return -EPERM;
-    if(node->filesystem->read_only || (node->mount && node->mount->read_only)) {
+    if(vfs_node_read_only(node)) {
         /* Original Void install -d reports EROFS for .ICE-unix while
          * a later independent tmpfs chmod succeeds. Identify the actual
          * provider/mount reached by this failing chmod; never hard-code
@@ -2284,7 +2302,7 @@ int nas_vfs_setxattr(const struct nas_fs_node *node,const char *name,
                      const uint8_t *value,uint64_t size,unsigned flags) {
     int rc=vfs_node_status(node);
     if(rc)return rc;
-    if(node->filesystem->read_only || node->mount->read_only)return -EROFS;
+    if(vfs_node_read_only(node))return -EROFS;
     if(nas_dac_nonroot())return -EPERM; /* xattr namespace rules pending */
     if(!node->filesystem->setxattr)return -EOPNOTSUPP;
     rc=node->filesystem->setxattr(node,name,value,size,flags);
@@ -2314,7 +2332,7 @@ int64_t nas_vfs_listxattr(const struct nas_fs_node *node,
 int nas_vfs_removexattr(const struct nas_fs_node *node,const char *name) {
     int rc=vfs_node_status(node);
     if(rc)return rc;
-    if(node->filesystem->read_only || node->mount->read_only)return -EROFS;
+    if(vfs_node_read_only(node))return -EROFS;
     if(nas_dac_nonroot())return -EPERM;
     if(!node->filesystem->removexattr)return -EOPNOTSUPP;
     rc=node->filesystem->removexattr(node,name);
@@ -2333,7 +2351,7 @@ int nas_vfs_chown(const struct nas_fs_node *node,uint32_t uid,uint32_t gid) {
     int status=vfs_node_status(node);
     if(status)return status;
     if(nas_dac_nonroot())return -EPERM; /* chgrp rules pending */
-    if(node->filesystem->read_only || (node->mount && node->mount->read_only))
+    if(vfs_node_read_only(node))
         return -EROFS;
     if(!node->filesystem->chown)return -EOPNOTSUPP;
     int rc=node->filesystem->chown(node,uid,gid);
@@ -2346,13 +2364,37 @@ int nas_vfs_utimens(const struct nas_fs_node *node,uint64_t atime,
     if(status)return status;
     status=nas_dac_owner(node);
     if(status)return status;
-    if(node->filesystem->read_only || (node->mount && node->mount->read_only))return -EROFS;
+    if(vfs_node_read_only(node))return -EROFS;
     if(!node->filesystem->utimens)return -EOPNOTSUPP;
     int rc=node->filesystem->utimens(node,atime,mtime,set_atime,set_mtime);
     if(!rc)inotify_emit_inode_and_parents(node,NAS_IN_ATTRIB);
     return rc;
 }
 
+/* Return the exact registration token for an already resolved mount root.
+ * The caller borrows it for the current non-sleeping VFS detach. Never
+ * recover the provider from a mutable spelling or raw slot address. */
+int nas_vfs_mount_root_registration(const struct nas_fs_node *node,
+                                     const struct nas_vfs_mount **out) {
+    if(!out)return -EINVAL;
+    *out=NULL;
+    int rc=vfs_node_status(node);
+    if(rc)return rc;
+    uint64_t id=0;
+    bool is_root=false;
+    rc=nas_vfs_statx_mount_identity(node->mount_id,node->ino,&id,&is_root);
+    if(rc)return rc;
+    if(!is_root)return -EINVAL;
+    for(unsigned i=0;i<mount_slots;i++) {
+        const struct mount_slot *slot=mount_slot_at(i);
+        if(slot->used && slot->device_id==id &&
+           &slot->superblock==node->mount) {
+            *out=slot->registration;
+            return 0;
+        }
+    }
+    return -ESTALE;
+}
 /* Unmount by registration token, never by a mutable descriptor's path.
  * A stable internal slot is reclaimed only when all owned File references
  * and children are gone; other slots never move. */

@@ -490,6 +490,10 @@ jobs:
           set -euo pipefail
           bash -n tests/void-live-xfce-arm64.sh
           python3 -m py_compile tests/void-live-xfce-arm64-boot.py
+          cc -std=c11 -Wall -Wextra -Werror -DNAS_DIAG_VOID_XFWM_WAIT=1 \
+            tests/void-xfwm-futex-diag-contract.c kernel/task/futex_wait.c kernel/task/wait_queue.c \
+            -o /tmp/naseed-void-xfwm-futex-contract
+          /tmp/naseed-void-xfwm-futex-contract
           git diff --check
       - name: Boot publisher-built Void ARM64 Xfce on real NaSeed and VirtIO-MMIO VirGL
         id: real-void-arm64

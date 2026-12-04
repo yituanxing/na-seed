@@ -337,6 +337,14 @@ with log.open("w") as output:
                 else:
                     print(f"X11_HOST_SCANOUT colors={colors} changed={changed} "
                           f"serial_chars={serial_chars}", flush=True)
+                    # Observe the shared session path before the many separate
+                    # X11 probes; this does not launch a new bus/activate a service.
+                    if fast_desktop:
+                        roles = ("xfwm4", "xfce4-session", "xfconfd", "Xorg",
+                                 "dbus-daemon", "elogind")
+                        run("python3 /root/naseed-xfce-bus-probe.py " +
+                            " ".join(f'{role} "$(pidof {role})"' for role in roles),
+                            "X11_XFCE_REAL_BUSES_ON_BLACK", 100, required=False)
                     run(wm_check, "STOCK_XFCE_WM_ON_BLACK", 45, required=False)
                     run(x11_env + "timeout 12 xprop -root _NET_CURRENT_DESKTOP _NET_WORKAREA "
                         "_NET_NUMBER_OF_DESKTOPS _NET_CLIENT_LIST; "

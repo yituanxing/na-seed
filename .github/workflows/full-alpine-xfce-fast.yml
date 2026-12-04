@@ -28,9 +28,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # One explicit A/B on the experiment branch; remove the two-lane
-        # push expression once the comparison has produced evidence.
-        xfwm_compositor: ${{ fromJSON(github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && '["stock","off"]' || (inputs.xfwm_compositor == 'off' && '["off"]' || '["stock"]')) }}
+        # Normal pushes exercise only original stock settings.
+        xfwm_compositor: ${{ fromJSON(inputs.xfwm_compositor == 'off' && '["off"]' || '["stock"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -55,7 +54,8 @@ jobs:
           sh -n tests/full-alpine-rootfs.sh
           sh -n tests/full-alpine-install.sh
           python3 -m py_compile tests/full-alpine-boot.py tests/full-alpine-x11-pixel-probe.py \
-            tests/full-alpine-xfwm-preference.py
+            tests/full-alpine-xfwm-preference.py tests/full-alpine-xfce-bus-probe.py
+          python3 tests/full-alpine-xfce-bus-probe-contract.py
           cc -O2 -Wall -Wextra -Werror -c tests/full-alpine-siginfo-probe.c -o /tmp/alpine-siginfo-probe.o
           cc -O2 -Wall -Wextra -Werror -c tests/full-alpine-lightdm-preexec-probe.c -o /tmp/alpine-lightdm-preexec.o
       - name: Require a real KVM accelerator for the x86 timing comparison

@@ -541,17 +541,27 @@ int nas_vfs_mount_tmpfs(const char *target,const char *source,
     return mount_tmpfs(target,source,mode,read_only,max_pages,max_inodes,
                        strict_atime,false);
 }
+static int detach_runtime_tmpfs(struct runtime_tmpfs *entry) {
+    int rc=nas_vfs_unregister_mount(&entry->mount);
+    if(rc)return rc;
+    rc=tmp_destroy_mount_root(entry->root);
+    if(rc)return rc; /* This would violate a VFS ownership invariant. */
+    *entry=(struct runtime_tmpfs){0};
+    return 0;
+}
 int nas_vfs_umount_tmpfs(const char *target) {
     if(!target)return -EINVAL;
+    struct nas_fs_node node;
+    char canonical[256];
+    int rc=nas_fs_lookup_node(target,true,&node,canonical);
+    if(rc)return rc;
+    const struct nas_vfs_mount *registered;
+    rc=nas_vfs_mount_root_registration(&node,&registered);
+    if(rc)return rc;
     for(unsigned i=0;i<NAS_RUNTIME_TMPFS_MAX;i++) {
         struct runtime_tmpfs *entry=&runtime_tmpfs[i];
-        if(!entry->used || strcmp(entry->target,target))continue;
-        int rc=nas_vfs_unregister_mount(&entry->mount);
-        if(rc)return rc;
-        rc=tmp_destroy_mount_root(entry->root);
-        if(rc)return rc; /* This would violate a VFS ownership invariant. */
-        *entry=(struct runtime_tmpfs){0};
-        return 0;
+        if(entry->used && registered==&entry->mount)
+            return detach_runtime_tmpfs(entry);
     }
     return -EINVAL;
 }
@@ -579,7 +589,7 @@ int nas_vfs_shutdown_runtime_tmpfs(void) {
         if(!selected)return 0;
         /* umount owns the VFS registration and actual tmpfs inode tree;
          * do not clear a slot or decrement parent pins behind its back. */
-        int rc=nas_vfs_umount_tmpfs(selected->target);
+        int rc=detach_runtime_tmpfs(selected);
         if(rc)return rc;
     }
     for(unsigned i=0;i<NAS_RUNTIME_TMPFS_MAX;i++)

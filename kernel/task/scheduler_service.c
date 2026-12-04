@@ -8,6 +8,8 @@
 
 #ifdef NAS_DIAG_VOID_XFWM_WAIT
 #include "../task.h"
+#include "futex_wait.h"
+#include "../syscall/ops.h"
 #include "../fs/io.h"
 #include "../fs/unix_socket.h"
 #include "../drivers/serial.h"
@@ -58,6 +60,10 @@ static void trace_xfwm_wait(uint64_t now) {
             nas_print(" linux_nr=");nas_dec(task->arch.user_regs[8]);
             nas_print(" op=");nas_dec(task->wait.blocked_op);
             nas_print(" resume_pc=");nas_hex(task->arch.user_elr);
+            if(task->wait.blocked_op==NAS_SC_futex) {
+                nas_print(" user_lr=");nas_hex(task->arch.user_regs[30]);
+                nas_futex_diag_status(task,now);
+            }
             if(task->wait.deadline_active) {
                 const uint64_t then=task->wait.deadline_ns;
                 nas_print(" deadline_left_ms=");

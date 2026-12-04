@@ -110,6 +110,9 @@ enum nas_blocked_completion nas_blocked_complete(struct nas_task *task,
     if(nr==NAS_SC_ppoll || nr==NAS_SC_pselect6 ||
        nr==NAS_SC_epoll_pwait || nr==NAS_SC_rt_sigsuspend)
         nas_signal_ppoll_restore(task,(int64_t)rc==-EINTR);
+#ifdef NAS_DIAG_VOID_XFWM_WAIT
+    if(nr==NAS_SC_futex)nas_futex_diag_finish(task,rc);
+#endif
     nas_futex_wait_cancel(task);
     nas_task_wait_dispose(task);
     nas_arch_set_saved_return(task,rc);
