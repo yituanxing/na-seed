@@ -9,6 +9,8 @@ import time
 import subprocess
 import pexpect
 
+riscv_observer = import_module("full-alpine-riscv-frontend")
+
 arch, work, phase = sys.argv[1:]
 xfce_mode = os.environ.get("NAS_FULL_XFCE") == "1"
 fast_desktop = os.environ.get("NAS_FAST_DESKTOP") == "1"
@@ -23,6 +25,7 @@ if host_display not in ("sdl", "gtk") or (host_display != "sdl" and not (
         host_display_ab and fast_desktop and accel == "kvm")):
     raise SystemExit("Unsupported Alpine host frontend control")
 display_arg = {"sdl": "sdl,gl=on", "gtk": "gtk,gl=on,show-menubar=off"}[host_display]
+riscv_stock_xfce = arch == "riscv64" and xfce_mode and not fast_desktop
 components_audit = os.environ.get("NAS_ALPINE_XFCE_COMPONENTS_AUDIT") == "1"
 if components_audit and not (fast_desktop and host_display == "sdl" and
                              os.environ.get("NAS_ALPINE_XFWM_SOURCE_AB") == "fix"):
@@ -442,15 +445,28 @@ with log.open("w") as output:
                     "&& break; sleep 1; done; pidof thunar",
                     "STOCK_XFCE_THUNAR", 135 if fast_desktop else 260)
                 serial_chars = 0
-                for _ in range(45 if fast_desktop else 120):
-                    serial_chars += observe_serial(guest, 2 if fast_desktop else 1)
-                    after = screenshot("xfce-desktop")
-                    sample = range(0, len(after), 3*37)
-                    colors = len({after[i:i+3] for i in sample})
-                    changed = sum(before[i:i+3] != after[i:i+3] for i in sample)
-                    if colors > 80 and changed > 300:
-                        break
+                visible = False
+                if riscv_stock_xfce:
+                    # Both actual 7ca boots reached Xfce. The second produced
+                    # colorful KMS frames only after the old ~120s host gate.
+                    # Keep sampling without changing guest config/traffic.
+                    visible, colors, changed, serial_chars = riscv_observer.wait_for_frontend(
+                        before, lambda: screenshot("xfce-desktop"),
+                        lambda seconds: observe_serial(guest, seconds),
+                        report=lambda elapsed, colors, changed: print(
+                            f"ALPINE_RISCV_FRONTEND elapsed={elapsed:.1f} "
+                            f"colors={colors} changed={changed}", flush=True))
                 else:
+                    for _ in range(45 if fast_desktop else 120):
+                        serial_chars += observe_serial(guest, 2 if fast_desktop else 1)
+                        after = screenshot("xfce-desktop")
+                        sample = range(0, len(after), 3*37)
+                        colors = len({after[i:i+3] for i in sample})
+                        changed = sum(before[i:i+3] != after[i:i+3] for i in sample)
+                        if colors > 80 and changed > 300:
+                            visible = True
+                            break
+                if not visible:
                     print(f"X11_HOST_SCANOUT colors={colors} changed={changed} "
                           f"serial_chars={serial_chars}", flush=True)
                     host_scanout_samples("failed-display-gate")
@@ -518,6 +534,16 @@ with log.open("w") as output:
                         except (OSError, subprocess.SubprocessError, AssertionError) as exc:
                             print(f"X11_HOST_LATE_DIAGNOSTIC unavailable={exc}", flush=True)
                         host_scanout_samples("late-display-diagnostic")
+                    if riscv_stock_xfce:
+                        # Failure diagnostics may give a late paint time. Save
+                        # that frame separately, never rewriting the verdict.
+                        try:
+                            late = screenshot("xfce-late-diagnostic")
+                            lc, ld = riscv_observer.pixel_metrics(before, late)
+                            print(f"ALPINE_RISCV_LATE_DIAGNOSTIC colors={lc} changed={ld}",
+                                  flush=True)
+                        except (OSError, subprocess.SubprocessError, AssertionError) as exc:
+                            print(f"ALPINE_RISCV_LATE_DIAGNOSTIC unavailable={exc}", flush=True)
                     raise RuntimeError("stock Xfce did not produce real VirtIO-GPU host pixels")
                 host_samples = host_scanout_samples("passed-display-gate")
                 if host_display_ab:
@@ -546,12 +572,17 @@ with log.open("w") as output:
                         'test -n "$pid" && test "$(cat /proc/$pid/comm)" = elogind && '
                         "echo ALPINE_ELOGIND_REAL_LOGIN1_OWNER_PID=$pid",
                         "ALPINE_REAL_LOGIN1_OWNER", 25, required=False)
-                if components_audit:
+                if components_audit or riscv_stock_xfce:
                     # A managed Thunar window isn't evidence of panel or
                     # background. Assess additional mapped regions against
                     # the actual SDL client, after all original pixel gates.
-                    run(x11_probe + " --desktop-components'",
-                        "STOCK_XFCE_COMPONENT_REGIONS", 45)
+                    if riscv_stock_xfce:
+                        run(x11_env + "timeout 85 python3 "
+                            "/usr/local/share/naseed/x11-pixel-probe.py --desktop-components'",
+                            "STOCK_XFCE_COMPONENT_REGIONS", 110)
+                    else:
+                        run(x11_probe + " --desktop-components'",
+                            "STOCK_XFCE_COMPONENT_REGIONS", 45)
                     output.flush()
                     desktop_client = work / f"{phase}-sdl-visible-components.xwd"
                     observer = import_module("full-alpine-qmp-frame")

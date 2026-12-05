@@ -42,6 +42,7 @@ jobs:
           sh -n tests/full-alpine-rootfs.sh
           sh tests/naseed-uts-release-contract.sh
           sh tests/alpine-drm-capability-contract.sh
+          python3 tests/full-alpine-riscv-frontend-contract.py
           python3 -m py_compile tests/full-alpine-boot.py tests/full-alpine-dac-probe.py tests/full-alpine-devtmpfs-probe.py tests/full-alpine-kobject-probe.py
       - name: Install original Alpine with official APK hooks, boot and use real rootfs twice
         run: sh tests/full-alpine-rootfs.sh "${{ matrix.arch }}"
