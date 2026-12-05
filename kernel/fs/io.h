@@ -106,5 +106,9 @@ unsigned nas_fs_diag_poll_watches(const struct nas_poll_snapshot *snapshot,
                                 struct nas_wait_watch_diag *out,unsigned cap);
 unsigned nas_fs_diag_io_slot(const struct nas_pending_io *pending);
 #endif
+#ifdef NAS_DIAG_ALPINE_XFWM_WAIT
+/* Sample a kernel-owned poll episode without changing its interest set. */
+void nas_fs_diag_alpine_poll_sample(struct nas_poll_snapshot *snapshot);
+#endif
 bool nas_fs_poll_ready(const struct nas_task *task);
 #endif

@@ -170,6 +170,9 @@ static void trace_xfwm_wait(uint64_t now) {
                 nas_print(" deadline_left_ms=");
                 nas_dec(then>now?(then-now)/1000000U:0);
             }
+#ifdef NAS_DIAG_ALPINE_XFWM_WAIT
+            nas_fs_diag_alpine_poll_sample(task->wait.poll_snapshot);
+#endif
             struct nas_wait_watch_diag watching[6];
             const unsigned count=nas_fs_diag_poll_watches(task->wait.poll_snapshot,
                                                           watching,6);
