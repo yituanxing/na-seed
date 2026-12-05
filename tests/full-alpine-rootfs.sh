@@ -198,8 +198,10 @@ test ! -e "$root/.dockerenv" && test ! -e "$root/run/.containerenv"
 # udev daemon. Install the standard Linux built-in-module inventory for the
 # actual kernel's uname release. It is truthful installation metadata, not a
 # pretend loadable driver or a modification of Alpine's init scripts.
-kernel_release=$(sed -n 's/.*"Linux", "", "\([^"]*\)", "NaSeed experimental".*/\1/p' kernel/syscall/dispatch.c | head -n 1)
-test -n "$kernel_release" && test -d "$root/lib" && test ! -L "$root/lib"
+kernel_release=$(sh tests/naseed-uts-release.sh kernel/uts.h)
+test -d "$root/lib"
+test ! -L "$root/lib"
+printf 'ALPINE_STAGE_BUILTIN_UNIX_RELEASE=%s\n' "$kernel_release"
 sudo mkdir -p "$root/lib/modules/$kernel_release"
 printf '%s\n' 'kernel/net/unix/unix.ko' | \
     sudo tee "$root/lib/modules/$kernel_release/modules.builtin" >/dev/null

@@ -54,6 +54,7 @@ static int volatile_cover_unlink(const struct nas_fs_node *parent,const char *le
     return 0;
 }
 void nas_inotify_erase_node(const struct nas_fs_node *node) {assert(node);}
+uint32_t nas_inotify_rename_cookie(void) {return 1;}
 static void detached_mapping_contract(void) {
     struct nas_vfs_type immutable=type;
     immutable.read_only=true;
@@ -473,7 +474,6 @@ static int mutable_rename(const struct nas_fs_node *a,const char *old_name,
     provider_cover_name=!strcmp(new_name,"tmp")?"tmp":"moved";
     return 0;
 }
-uint32_t nas_inotify_rename_cookie(void) {return 1;}
 static void mutable_last_pin(const struct nas_fs_node *node) {
     assert(!provider_is_worker || mount_worker);
     if(node->ino==42)++provider_final_releases;
@@ -802,6 +802,139 @@ static void immutable_root_alias_contract(void) {
     assert(nas_vfs_unregister_mount(&source_mount)==0 && nas_vfs_unregister_mount(&under)==0);
     puts("VFS_IMMUTABLE_ROOT_ALIAS_CONTRACT_PASS");
 }
+/* Exercise canonical mutation coherency over a real alias projection.
+ * Only this fixture changes a provider's promise after registration:
+ * production still refuses registering mutable providers. */
+static const char *mutable_dir_name;
+static uint64_t mutable_data_ino;
+static bool alias_provider_fail;
+static unsigned alias_provider_renames,alias_provider_unlinks;
+static int alias_mutable_lookup(const struct nas_fs_node *node,const char *name,
+                                 struct nas_fs_node *out) {
+    assert(node->mount==verified_source);
+    if(node->ino!=74)return immutable_lookup(node,name,out);
+    if(!strcmp(name,mutable_dir_name)) {
+        *out=(struct nas_fs_node){.ino=75,.inode=node->inode,.mode=0040755,
+                                  .is_dir=true};
+        return 0;
+    }
+    if(strcmp(name,"data") || !mutable_data_ino)return -ENOENT;
+    *out=(struct nas_fs_node){.ino=mutable_data_ino,.inode=node->inode,
+                              .mode=0100644,.nlink=1,.size=1};
+    return 0;
+}
+static int64_t alias_mutable_read(const struct nas_fs_node *node,uint64_t offset,
+                                  uint8_t *dst,uint64_t length) {
+    assert(node->mount==verified_source && (node->ino==71 || node->ino==76));
+    if(offset || !length)return 0;
+    *dst=(uint8_t)node->ino;
+    return 1;
+}
+static int alias_mutable_rename(const struct nas_fs_node *from,const char *before,
+                                 const struct nas_fs_node *to,const char *after,
+                                 uint64_t flags) {
+    assert(from->mount==verified_source && to->mount==verified_source &&
+           from->ino==74 && to->ino==74 && !flags &&
+           !strcmp(before,"nested") && !strcmp(after,"moved"));
+    ++alias_provider_renames;
+    if(alias_provider_fail)return -EIO;
+    mutable_dir_name="moved";
+    return 0;
+}
+static int alias_mutable_unlink(const struct nas_fs_node *parent,const char *name,
+                                 uint64_t flags) {
+    assert(parent->mount==verified_source && parent->ino==74 &&
+           !strcmp(name,"data") && !flags);
+    ++alias_provider_unlinks;
+    if(alias_provider_fail)return -EIO;
+    mutable_data_ino=0;
+    return 0;
+}
+static int alias_mutable_create(const struct nas_fs_node *parent,const char *name,
+                                 uint64_t mode) {
+    assert(parent->mount==verified_source && parent->ino==74 &&
+           !strcmp(name,"data") && mode==0644 && !mutable_data_ino);
+    mutable_data_ino=76;
+    return 0;
+}
+static void mutable_alias_edge_contract(void) {
+    struct nas_vfs_type under_type=type;
+    under_type.read_only=true;
+    struct nas_vfs_type provider={
+        .name="alias mutation fixture",.read_only=true,.immutable_directory_tree=true,
+        .root=immutable_root,.lookup_child=alias_mutable_lookup,
+        .read_at=alias_mutable_read,.rename=alias_mutable_rename,
+        .unlink=alias_mutable_unlink,.unlink_open_file_safe=true,
+        .create=alias_mutable_create
+    };
+    static const uint8_t token=1;
+    const struct nas_vfs_mount under={.type=&under_type,.mountpoint="/"};
+    const struct nas_vfs_mount source_mount={.type=&provider,.mountpoint="/proc",
+                                            .private_data=(void *)&token};
+    const struct nas_vfs_mount receipt={0};
+    struct nas_vfs_mount_view *view=NULL;
+    struct nas_vfs_path src={0},target={0},host={0},anchor_parent={0},alias={0},
+                        old_dir={0},old_file={0},next={0};
+    struct nas_fs_node old_inode={0},new_inode={0};
+    char rendered[256];
+    uint8_t byte=0;
+    uint64_t id=0;
+    mutable_dir_name="nested";
+    mutable_data_ino=71;
+    assert(nas_vfs_register_mount(&under)==0);
+    assert(nas_vfs_register_mount(&source_mount)==0);
+    assert(nas_vfs_mount_view_capture(&view)==0);
+    assert(nas_fs_lookup_path_in_view(view,NULL,NULL,"/proc/outer/sub tree",true,&src)==0);
+    verified_source=src.mount;
+    assert(nas_fs_lookup_path_in_view(view,NULL,NULL,"/child",true,&target)==0);
+    assert(nas_vfs_mount_view_alias_immutable_subtree(view,&src,&target,&receipt,&id)==0);
+    assert(nas_fs_lookup_path_in_view(view,NULL,NULL,"/child",true,&alias)==0);
+    assert(nas_vfs_path_lookup_child(&alias,"nested",&old_dir)==0);
+    assert(nas_vfs_path_lookup_child(&alias,"data",&old_file)==0);
+    assert(nas_vfs_path_node(&old_file,&old_inode)==0 && old_inode.ino==71);
+    assert(nas_vfs_node_pin(&old_inode)==0); /* independent File-style owner */
+    assert(nas_fs_lookup_path_in_view(NULL,NULL,NULL,"/proc/outer/sub tree",true,&host)==0);
+    assert(nas_fs_lookup_path_in_view(NULL,NULL,NULL,"/proc/outer",true,&anchor_parent)==0);
+    provider.immutable_directory_tree=false;
+    provider.read_only=false;
+    assert(nas_vfs_rename_child_with_intent(&anchor_parent,"sub tree",
+           &anchor_parent,"unreachable",0,false)==-EBUSY);
+    assert(alias_provider_renames==0);
+    alias_provider_fail=true;
+    assert(nas_vfs_rename_child_with_intent(&host,"nested",&host,"moved",0,false)==-EIO);
+    assert(nas_vfs_path_parent(&old_dir,&alias,&next)==0 &&
+           next.dentry==alias.dentry && nas_vfs_path_put(&next)==0);
+    assert(nas_vfs_unlink_child(&host,"data",0)==-EIO);
+    assert(nas_vfs_path_string(&old_file,rendered)==0 && !strcmp(rendered,"/child/data"));
+    alias_provider_fail=false;
+    assert(nas_vfs_rename_child_with_intent(&host,"nested",&host,"moved",0,false)==0);
+    assert(nas_vfs_path_parent(&old_dir,&alias,&next)==-ENOENT);
+    assert(nas_vfs_path_read_dir(&old_dir,0,NULL,0)==-ENOENT);
+    assert(nas_vfs_path_lookup_child(&alias,"nested",&next)==-ENOENT);
+    assert(nas_vfs_path_lookup_child(&alias,"moved",&next)==0 &&
+           next.dentry!=old_dir.dentry && nas_vfs_path_put(&next)==0);
+    assert(nas_vfs_unlink_child(&host,"data",0)==0);
+    assert(nas_vfs_path_string(&old_file,rendered)==-ENOENT);
+    assert(nas_vfs_path_lookup_child(&alias,"data",&next)==-ENOENT);
+    assert(nas_vfs_create_child(&host,"data",0644)==0);
+    assert(nas_vfs_path_lookup_child(&alias,"data",&next)==0 &&
+           next.dentry!=old_file.dentry);
+    assert(nas_vfs_path_node(&next,&new_inode)==0 && new_inode.ino==76 &&
+           new_inode.mount_id==old_inode.mount_id);
+    assert(nas_vfs_read_at(&new_inode,0,&byte,1)==1 && byte==76);
+    assert(nas_vfs_read_at(&old_inode,0,&byte,1)==1 && byte==71);
+    assert(nas_vfs_node_unpin(&old_inode)==0);
+    assert(nas_vfs_path_put(&next)==0 && nas_vfs_path_put(&old_dir)==0 &&
+           nas_vfs_path_put(&old_file)==0 && nas_vfs_path_put(&alias)==0);
+    assert(nas_vfs_mount_view_unregister_private(view,&receipt,id)==0);
+    assert(nas_vfs_path_put(&target)==0 && nas_vfs_path_put(&src)==0 &&
+           nas_vfs_path_put(&host)==0 && nas_vfs_path_put(&anchor_parent)==0);
+    nas_vfs_mount_view_put(view);
+    assert(nas_vfs_unregister_mount(&source_mount)==0);
+    assert(nas_vfs_unregister_mount(&under)==0);
+    assert(alias_provider_renames==2 && alias_provider_unlinks==2 && !dentry_live);
+    puts("VFS_MUTABLE_ALIAS_EDGE_CONTRACT_PASS");
+}
 int main(void) {
     defaults_ready=true;
     attachment_writer_contract();
@@ -998,6 +1131,7 @@ int main(void) {
            runtime_tmpfs[1].quota.used_inodes==0);
     detached_mapping_contract();
     immutable_root_alias_contract();
+    mutable_alias_edge_contract();
 #ifdef NAS_ENABLE_M180_FS_USER_IRQ
     mutable_worker_underlay_contract(false);
     mutable_worker_underlay_contract(true);

@@ -1192,7 +1192,7 @@ struct nas_vfs_dentry {
     struct nas_vfs_dentry *next,*parent,*hash_next;
     struct nas_fs_node node;
     unsigned refs;
-    bool detached,private_disconnected_root;
+    bool detached,private_disconnected_root,alias_edge_detached;
     char name[256]; /* '/' root or '/mnt' for direct-ELF rootless bootstrap */
 };
 static struct nas_vfs_dentry *dentry_live;
@@ -1586,6 +1586,10 @@ int nas_vfs_path_parent(const struct nas_vfs_path *current,
     int rc=nas_vfs_path_node(current,&node);
     if(rc)return rc;
     if(!node.is_dir)return -ENOTDIR;
+    /* A mirrored edge invalidated by a foreign mutation has no published
+     * parent. It keeps its inode lease, not its historical namespace. */
+    for(const struct nas_vfs_dentry *d=current->dentry;d;d=d->parent)
+        if(d->alias_edge_detached)return -ENOENT;
     if(root_clamp && root_clamp->dentry) {
         /* A jailed root is a structural limit, not a printable prefix. */
         if(!nas_vfs_path_beneath(current,root_clamp)) {
@@ -1969,6 +1973,62 @@ static bool dentry_contains(const struct nas_vfs_dentry *ancestor,
         if(d==ancestor)return true;
     return false;
 }
+/* Child namei already asks the provider for each edge before consulting
+ * the positive Dentry index. A pinned alias Path, however, can otherwise
+ * continue walking its OLD ancestry after the canonical edge changes.
+ * A closed read-only projection may retire those mirrored edges after
+ * a successful canonical mutation; never destroy existing inode owners.
+ * Moving an alias's source root or a mirrored mount cover instead needs
+ * its own topology transaction, so reject it before calling the provider. */
+static bool alias_mirrors_edge(const struct nas_vfs_dentry *d,
+                               const struct nas_vfs_path *parent,
+                               const char *name) {
+    if(d->detached || !d->parent || d->parent==parent->dentry ||
+       d->node.mount!=d->parent->node.mount ||
+       d->node.mount_id!=d->parent->node.mount_id || strcmp(d->name,name))
+        return false;
+    const struct mount_slot *slot=node_attachment_slot(&d->node);
+    return slot && slot->alias_source.dentry &&
+           nas_vfs_nodes_same_backing_inode(&d->parent->node,&parent->dentry->node);
+}
+static int alias_mutation_prepare(const struct nas_vfs_path *parent,
+                                  const char *name,
+                                  const struct nas_vfs_dentry *changed,
+                                  bool *mirrors) {
+    *mirrors=false;
+    const struct inode_backing_identity owner=node_backing(&parent->dentry->node);
+    for(unsigned i=0;i<mount_slots;i++) {
+        const struct mount_slot *s=mount_slot_at(i);
+        if(!s->used || !s->alias_source.dentry || !backing_equal(s->backing,owner))
+            continue;
+        /* Current projections never sit on a worker provider. Do not
+         * allow a future blocking mutation to carry an unchecked cover
+         * proof across a scheduling point. */
+        if(parent->mount->worker_io)return -EOPNOTSUPP;
+        if(changed && dentry_contains(changed,s->alias_source.dentry))
+            return -EBUSY;
+        *mirrors=true;
+    }
+    if(!*mirrors)return 0;
+    for(struct nas_vfs_dentry *d=dentry_live;d;d=d->next) {
+        if(!alias_mirrors_edge(d,parent,name))continue;
+        for(unsigned i=0;i<mount_slots;i++) {
+            const struct mount_slot *s=mount_slot_at(i);
+            if(s->used &&
+                (dentry_contains(d,s->parent_path.dentry) ||
+                 dentry_contains(d,s->covered_path.dentry) ||
+                 dentry_contains(d,s->alias_source.dentry)))return -EBUSY;
+        }
+    }
+    return 0;
+}
+static void alias_mutation_publish(const struct nas_vfs_path *parent,const char *name) {
+    for(struct nas_vfs_dentry *d=dentry_live;d;d=d->next)
+        if(alias_mirrors_edge(d,parent,name)) {
+            dentry_detach(d);
+            d->alias_edge_detached=true;
+        }
+}
 /* Mountpoints and ancestor directories containing mounted children must
  * never be mutated behind an active attachment.  The test is against the
  * same owned parent Dentry as mount registration, never an old spelling. */
@@ -2215,8 +2275,11 @@ int nas_vfs_unlink_child(const struct nas_vfs_path *parent,
               !owner.filesystem->unlink_open_file_safe)))rc=-EBUSY;
     else if(!owner.filesystem->unlink)rc=-EOPNOTSUPP;
     else {
-        rc=owner.filesystem->unlink(&owner,leaf,flags);
+        bool alias_mirrors;
+        rc=alias_mutation_prepare(parent,leaf,victim.dentry,&alias_mirrors);
+        if(!rc)rc=owner.filesystem->unlink(&owner,leaf,flags);
         if(!rc) {
+            if(alias_mirrors)alias_mutation_publish(parent,leaf);
             private_cover_disconnect(victim.dentry);
             dentry_detach(victim.dentry);
             nas_inotify_emit_child(&owner,leaf,NAS_IN_DELETE,0,target.is_dir);
@@ -2269,6 +2332,9 @@ int nas_vfs_rename_child_with_intent(const struct nas_vfs_path *old_parent,
         rc=flags==1U ? -EEXIST : 0;
         goto finish;
     }
+    bool old_mirrors=false,new_mirrors=false;
+    rc=alias_mutation_prepare(old_parent,old_name,source.dentry,&old_mirrors);
+    if(rc)goto finish;
     rc=child_exists(new_parent,new_name,&target);
     if(!rc) {
         struct nas_fs_node victim;
@@ -2289,6 +2355,7 @@ int nas_vfs_rename_child_with_intent(const struct nas_vfs_path *old_parent,
         }
         if(!rc && flags!=2ULL && !private_cover_detachable(target.dentry))
             rc=-EBUSY;
+        if(!rc)rc=alias_mutation_prepare(new_parent,new_name,target.dentry,&new_mirrors);
         if(!rc && flags!=2ULL && (victim.is_dir || victim.nlink<=1)) {
             overwritten=victim;
             erased_overwritten=true;
@@ -2310,6 +2377,10 @@ int nas_vfs_rename_child_with_intent(const struct nas_vfs_path *old_parent,
         if(rc)goto finish;
     } else if(rc!=-ENOENT)goto finish;
     else if(flags==2ULL)goto finish; /* exchange requires both names */
+    else {
+        rc=alias_mutation_prepare(new_parent,new_name,NULL,&new_mirrors);
+        if(rc)goto finish;
+    }
     /* Reserve the new parent owner BEFORE the provider's irreversible
      * rename. A refcount overflow must not detach the renamed File after
      * filesystem mutation has already succeeded. */
@@ -2336,6 +2407,8 @@ int nas_vfs_rename_child_with_intent(const struct nas_vfs_path *old_parent,
     else rc=0;
     if(!rc)rc=before.filesystem->rename(&before,old_name,&after,new_name,flags);
     if(!rc) {
+        if(old_mirrors)alias_mutation_publish(old_parent,old_name);
+        if(new_mirrors)alias_mutation_publish(new_parent,new_name);
         if(flags==2ULL)
             dentry_notice_exchange(&source,&target,old_parent,new_parent);
         else dentry_notice_rename(&source,&target,new_parent,new_name);
@@ -2580,7 +2653,10 @@ int nas_vfs_path_read_dir(const struct nas_vfs_path *path,
                           unsigned maximum) {
     struct nas_fs_node node;
     int rc=nas_vfs_path_node(path,&node);
-    return rc ? rc : read_dir_in_view(path->view,path->dentry,&node,cursor,entries,maximum);
+    if(rc)return rc;
+    for(const struct nas_vfs_dentry *d=path->dentry;d;d=d->parent)
+        if(d->alias_edge_detached)return -ENOENT;
+    return read_dir_in_view(path->view,path->dentry,&node,cursor,entries,maximum);
 }
 /* Authorization for an already validated inode. Keep attachment and
  * provider policy at one gate so metadata and data writes cannot diverge. */

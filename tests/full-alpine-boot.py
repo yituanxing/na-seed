@@ -201,7 +201,9 @@ with log.open("w") as output:
             # OpenRC legitimately loads built-in AF_UNIX via stock modprobe;
             # then assert actual Linux listen(0) and record boundaries, not
             # merely a socket() success stub.
-            run("modprobe -q unix && test -s /lib/modules/$(uname -r)/modules.builtin",
+            run("release=$(uname -r) && "
+                "printf 'ALPINE_GUEST_BUILTIN_UNIX_RELEASE=%s\\n' \"$release\" && "
+                "test -s /lib/modules/\"$release\"/modules.builtin && modprobe -q unix",
                 "UNIX_BUILTIN")
             run("python3 /root/naseed-unix-probe.py", "UNIX_REAL_ABI", 120)
             run("python3 /root/naseed-pidfd-probe.py", "PIDFD_WAITID_ABI", 120)

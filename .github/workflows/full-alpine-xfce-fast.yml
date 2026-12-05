@@ -67,6 +67,7 @@ jobs:
       - name: Validate the actual scripts (no ignored errors)
         run: |
           sh -n tests/full-alpine-rootfs.sh
+          sh tests/naseed-uts-release-contract.sh
           sh -n tests/full-alpine-install.sh
           python3 -m py_compile tests/full-alpine-boot.py tests/full-alpine-x11-pixel-probe.py \
             tests/full-alpine-xfwm-preference.py tests/full-alpine-xfce-bus-probe.py \

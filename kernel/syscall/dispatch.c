@@ -420,7 +420,7 @@ static uint64_t sys_uname_naseed(uint64_t buffer) {
      * keep the true NaSeed 0.1 project version in uts.version. This
      * does not assert any unimplemented clock discipline syscall works. */
     struct uts data = {
-        "Linux", "", "2.6.39-naseed", "NaSeed 0.1 experimental",
+        "Linux", "", NAS_UTS_RELEASE, "NaSeed 0.1 experimental",
         NAS_UTS_MACHINE, "localdomain"
     };
     nas_uts_copy_hostname(data.node);
