@@ -369,6 +369,17 @@ with log.open("w") as output:
                         70, required=False)
                     raise RuntimeError("stock Xfce did not produce real VirtIO-GPU host pixels")
                 run(wm_check, "STOCK_XFCE_WINDOW_MANAGER", 45)
+                if fast_desktop:
+                    # A visual PASS and an actual bus-owned login service
+                    # are separate results. Read the daemon's existing
+                    # owner after the pixel gate, without early activation.
+                    run("pid=$(dbus-send --system --print-reply --reply-timeout=2500 "
+                        "--dest=org.freedesktop.DBus /org/freedesktop/DBus "
+                        "org.freedesktop.DBus.GetConnectionUnixProcessID "
+                        "string:org.freedesktop.login1 | awk '/uint32/ {print $2}') && "
+                        'test -n "$pid" && test "$(cat /proc/$pid/comm)" = elogind && '
+                        "echo ALPINE_ELOGIND_REAL_LOGIN1_OWNER_PID=$pid",
+                        "ALPINE_REAL_LOGIN1_OWNER", 25, required=False)
                 if xfwm_compositor == "off":
                     # Keep normal WM and pixel acceptance. Additionally
                     # disqualify this control if a compositor did register.

@@ -6,6 +6,7 @@
 #include "netlink_common.h"
 #include "file_ops.h"
 #include "../errno.h"
+#include "../mm/heap.h"
 #include "../fd.h"
 #include "../task.h"
 #include "../drivers/input/core.h"
@@ -38,6 +39,8 @@ struct kobject_socket {
     uint32_t groups;
     bool passcred,overrun;
     unsigned queued_bytes;
+    struct nas_kobject_filter_insn *filter;
+    unsigned filter_count;
     uint32_t last_sender[3],last_group;
     struct kobject_record queue[KOBJECT_QUEUE_LIMIT];
 };
@@ -122,17 +125,114 @@ int nas_netlink_kobject_get_passcred(unsigned slot,bool *value) {
     return 0;
 }
 
+/* Deliberately limited classic BPF ISA: bounded big-endian packet reads,
+ * immediate AND, forward branches and explicit verdicts. This covers the
+ * native libudev emitter and never treats an unknown program as allow-all.
+ * No VM stores, register-indirect loads, extensions or executable memory. */
+enum {
+    CBPF_LD_W_ABS=0x20U, CBPF_LD_H_ABS=0x28U, CBPF_LD_B_ABS=0x30U,
+    CBPF_AND_K=0x54U, CBPF_JA=0x05U, CBPF_JEQ_K=0x15U,
+    CBPF_RET_K=0x06U, CBPF_RET_A=0x16U
+};
+static int verify_filter(const struct nas_kobject_filter_insn *p,unsigned count) {
+    if(!p || !count || count>NAS_KOBJECT_FILTER_LIMIT)return -EINVAL;
+    if(p[count-1U].code!=CBPF_RET_K && p[count-1U].code!=CBPF_RET_A)
+        return -EINVAL;
+    for(unsigned i=0;i<count;i++) {
+        const struct nas_kobject_filter_insn ins=p[i];
+        const unsigned remaining=count-i-1U;
+        switch(ins.code) {
+        case CBPF_JA:
+            if(ins.k>=remaining)return -EINVAL;
+            break;
+        case CBPF_JEQ_K:
+            if(ins.jt>=remaining || ins.jf>=remaining)return -EINVAL;
+            break;
+        case CBPF_LD_W_ABS: case CBPF_LD_H_ABS: case CBPF_LD_B_ABS:
+            /* Negative offsets in classic BPF describe extensions or
+             * alternate headers; none is implemented by this provider. */
+            if(ins.k>=UINT32_C(0x80000000))return -EOPNOTSUPP;
+            break;
+        case CBPF_AND_K: case CBPF_RET_K: case CBPF_RET_A:
+            break;
+        default:
+            return -EOPNOTSUPP;
+        }
+    }
+    return 0;
+}
+int nas_netlink_kobject_attach_filter(unsigned slot,
+        struct nas_kobject_filter_insn *program,unsigned count) {
+    struct kobject_socket *s=live(slot);
+    if(!s)return -EBADF;
+    int rc=verify_filter(program,count);
+    if(rc)return rc;
+    struct nas_kobject_filter_insn *old=s->filter;
+    s->filter=program;
+    s->filter_count=count;
+    if(old)(void)nas_heap_free(old);
+    return 0;
+}
+static void drop_filter(struct kobject_socket *s) {
+    struct nas_kobject_filter_insn *old=s->filter;
+    s->filter=NULL;
+    s->filter_count=0;
+    if(old)(void)nas_heap_free(old);
+}
+int nas_netlink_kobject_detach_filter(unsigned slot) {
+    struct kobject_socket *s=live(slot);
+    if(!s)return -EBADF;
+    if(!s->filter)return -ENOENT;
+    drop_filter(s);
+    return 0;
+}
+static unsigned filter_length(const struct kobject_socket *s,
+                              const uint8_t *packet,unsigned length) {
+    if(!s->filter)return length;
+    uint32_t a=0;
+    for(unsigned pc=0;pc<s->filter_count;pc++) {
+        const struct nas_kobject_filter_insn ins=s->filter[pc];
+        switch(ins.code) {
+        case CBPF_LD_W_ABS: case CBPF_LD_H_ABS: case CBPF_LD_B_ABS: {
+            const unsigned width=ins.code==CBPF_LD_W_ABS?4U:
+                                 ins.code==CBPF_LD_H_ABS?2U:1U;
+            if(ins.k>length || width>length-ins.k)return 0;
+            a=0;
+            for(unsigned j=0;j<width;j++)
+                a=(a<<8)|packet[ins.k+j];
+            break;
+        }
+        case CBPF_AND_K:a&=ins.k;break;
+        case CBPF_JA:pc+=ins.k;break;
+        case CBPF_JEQ_K:pc+=a==ins.k?ins.jt:ins.jf;break;
+        case CBPF_RET_K:return ins.k<length?ins.k:length;
+        case CBPF_RET_A:return a<length?a:length;
+        default:return 0; /* never grant admission on an unknown opcode */
+        }
+    }
+    return 0;
+}
+
 /* Ordinary libudev multicast uses group=2 and actual caller identity,
  * never Linux's trusted kernel group=1. Both groups share one bounded FIFO
  * per subscribed socket; no application may inject a kernel-origin event. */
-static bool queue_event(struct kobject_socket *s,const uint8_t *bytes,
+enum queue_outcome {QUEUE_FULL,QUEUE_FILTERED,QUEUE_ACCEPTED};
+static enum queue_outcome queue_event(struct kobject_socket *s,const uint8_t *bytes,
                         unsigned length,unsigned group,uint32_t port_id,
                         uint32_t pid,uint32_t uid,uint32_t gid) {
-    if(!s || length>KOBJECT_EVENT_BYTES ||
-       s->ep.count>=KOBJECT_QUEUE_LIMIT ||
+    if(!s)return QUEUE_FULL;
+    if(length>KOBJECT_EVENT_BYTES) {
+        s->overrun=true;
+        return QUEUE_FULL;
+    }
+    /* Run the recipient's program before checking queue capacity. A
+     * rejected packet consumes no memory/quota and raises no overrun. */
+    length=filter_length(s,bytes,length);
+    if(!length)return QUEUE_FILTERED;
+    if(s->ep.count>=KOBJECT_QUEUE_LIMIT ||
        (uint64_t)s->queued_bytes+length>s->ep.receive_quota) {
-        if(s)s->overrun=true;
-        return false;
+        s->overrun=true;
+        return QUEUE_FULL;
     }
     struct kobject_record *m=&s->queue[
         (s->ep.head+s->ep.count)%KOBJECT_QUEUE_LIMIT];
@@ -143,7 +243,7 @@ static bool queue_event(struct kobject_socket *s,const uint8_t *bytes,
     memcpy(m->data,bytes,length);
     s->queued_bytes+=length;
     s->ep.count++;
-    return true;
+    return QUEUE_ACCEPTED;
 }
 /* A sysfs "uevent" write can re-announce only a device that is still
  * registered with the real input core. This is the same operation invoked
@@ -225,11 +325,11 @@ int nas_netlink_kobject_emit_input(unsigned index,bool event_node,
     for(unsigned slot=0;slot<NAS_OPEN_FILE_LIMIT;slot++) {
         struct kobject_socket *s=live(slot);
         if(!s || !(s->groups&KOBJECT_KERNEL_GROUP))continue;
-        bool queued=queue_event(s,b.data,b.length,KOBJECT_KERNEL_GROUP,
+        enum queue_outcome queued=queue_event(s,b.data,b.length,KOBJECT_KERNEL_GROUP,
                                 0,0,0,0);
 #if defined(__aarch64__) && defined(NAS_ENABLE_VIRTIO_INPUT)
         ++subscribers;
-        if(queued)++accepted;else ++rejected;
+        if(queued==QUEUE_ACCEPTED)++accepted;else ++rejected;
 #else
         (void)queued;
 #endif
@@ -354,7 +454,7 @@ int64_t nas_netlink_kobject_sendto(unsigned slot,const uint8_t *bytes,
                dst->ep.port_id!=target_pid)continue;
             const int64_t delivered=
                 queue_event(dst,bytes,length,0U,source_port,
-                            task_pid,uid,gid) ? (int64_t)length:-EAGAIN;
+                            task_pid,uid,gid)==QUEUE_FULL ? -EAGAIN:(int64_t)length;
 #if defined(__aarch64__) && defined(NAS_ENABLE_VIRTIO_INPUT)
             if(audit_eudev) {
                 eudev_send_audits++;
@@ -388,11 +488,11 @@ int64_t nas_netlink_kobject_sendto(unsigned slot,const uint8_t *bytes,
     for(unsigned i=0;i<NAS_OPEN_FILE_LIMIT;i++) {
         struct kobject_socket *dst=live(i);
         if(dst && (dst->groups&KOBJECT_UDEV_GROUP)) {
-            const bool queued=queue_event(dst,bytes,length,
+            const enum queue_outcome queued=queue_event(dst,bytes,length,
                                           KOBJECT_UDEV_GROUP,source_port,
                                           task_pid,uid,gid);
 #if defined(__aarch64__) && defined(NAS_ENABLE_VIRTIO_INPUT)
-            if(queued)group2_accepted++;else group2_dropped++;
+            if(queued==QUEUE_ACCEPTED)group2_accepted++;else group2_dropped++;
 #else
             (void)queued;
 #endif
@@ -483,6 +583,8 @@ static uint16_t poll_description(unsigned slot,uint16_t events) {
              s->overrun):POLL_ERR;
 }
 static void release(unsigned slot) {
+    struct kobject_socket *s=socket_at(slot);
+    if(s)drop_filter(s);
     nas_nl_socket_release(slot,&ops);
 }
 static const struct nas_file_ops ops={

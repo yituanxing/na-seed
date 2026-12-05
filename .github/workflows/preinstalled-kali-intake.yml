@@ -75,6 +75,10 @@ jobs:
           /tmp/naseed-vfs-mount-root-identity
           cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -I build/deps -I kernel tests/vfs-mount-view-lease-contract.c -o /tmp/naseed-vfs-mount-view-lease
           /tmp/naseed-vfs-mount-view-lease
+      - name: Check Task mount-view ownership and fork rollback
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -I build/deps -I kernel tests/task-mount-view-contract.c kernel/task/wait_queue.c -o /tmp/naseed-task-view
+          /tmp/naseed-task-view
       - name: Audit official installed Kali 2026.3 Xfce QCOW2
         run: |
           bash -n tests/preinstalled-kali-image-intake.sh

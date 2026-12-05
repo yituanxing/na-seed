@@ -268,6 +268,8 @@ struct nas_task {
     uint64_t signal_force_deliver;
     struct nas_arch_context signal_saved_arch;
     struct nas_fs_context *fs; /* CLONE_FS shares this owner */
+    /* Independent Task lease; NULL selects the legacy live default. */
+    struct nas_vfs_mount_view *mount_view;
     struct nas_files *files; /* CLONE_FILES owns or shares this resource */
     struct nas_fd_table *fds; /* borrowed compatibility view */
     /* Zero denotes the unified root. Fork/clone inherit the Task field;
@@ -294,6 +296,10 @@ bool nas_task_kernel_stack_ok(const struct nas_task *task);
 struct nas_task *nas_task_current(void);
 struct nas_task *nas_task_fork_slot(void);
 void nas_task_release(struct nas_task *task);
+/* Take a new reference before dropping the previous view. NULL restores
+ * the default. Internal resource plumbing, not an isolation syscall. */
+int nas_task_replace_mount_view(struct nas_task *,struct nas_vfs_mount_view *);
+void nas_task_drop_mount_view(struct nas_task *);
 /* Linux orphan semantics: children of an exiting non-init task are adopted
  * by PID 1 (which is responsible for eventually wait4-reaping zombies). */
 void nas_task_adopt_orphans(uint64_t exiting_pid);

@@ -56,6 +56,9 @@ jobs:
           python3 -m py_compile tests/full-alpine-boot.py tests/full-alpine-x11-pixel-probe.py \
             tests/full-alpine-xfwm-preference.py tests/full-alpine-xfce-bus-probe.py
           python3 tests/full-alpine-xfce-bus-probe-contract.py
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections \
+            tests/kobject-socket-filter-contract.c -o /tmp/naseed-kobject-filter
+          /tmp/naseed-kobject-filter
           cc -O2 -Wall -Wextra -Werror -c tests/full-alpine-siginfo-probe.c -o /tmp/alpine-siginfo-probe.o
           cc -O2 -Wall -Wextra -Werror -c tests/full-alpine-lightdm-preexec-probe.c -o /tmp/alpine-lightdm-preexec.o
       - name: Require a real KVM accelerator for the x86 timing comparison

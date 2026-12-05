@@ -695,14 +695,15 @@ static void mount_field(struct nas_mount_stream *s,const char *field) {
         }
     }
 }
-static int64_t proc_mounts_read(uint64_t offset,uint8_t *output,unsigned size) {
+static int64_t proc_mounts_read(const struct nas_vfs_mount_view *view,
+                                uint64_t offset,uint8_t *output,unsigned size) {
     if(!size)return 0;
     struct nas_mount_stream stream={
         .skip=offset,.output=output,.capacity=size
     };
     for(unsigned ordinal=0;;ordinal++) {
         struct nas_vfs_mount_snapshot mount;
-        int rc=nas_vfs_mount_snapshot(ordinal,&mount);
+        int rc=nas_vfs_mount_view_snapshot(view,ordinal,&mount);
         if(rc==-ENOENT)return (int64_t)stream.produced;
         if(rc)return stream.produced ? (int64_t)stream.produced : rc;
         mount_field(&stream,mount.source);mount_ch(&stream,' ');
@@ -718,16 +719,16 @@ static void mount_decimal(struct nas_mount_stream *s,uint64_t n) {
     while(n && count<sizeof(digits));
     while(count)mount_ch(s,digits[--count]);
 }
-/* A mountinfo line describes one actual default-namespace attachment.
- * Current providers mount their entire superblock at root (/); bind roots
- * and shared/slave tags are absent, never synthesized. This enumerator
- * will need to select the target Task's view before enabling NEWNS. */
-static int64_t proc_mountinfo_read(uint64_t offset,uint8_t *output,unsigned size) {
+/* A mountinfo line describes one actual attachment in the selected view.
+ * Providers currently mount their entire superblock at root (/); bind
+ * roots and shared/slave tags are absent, never synthesized. */
+static int64_t proc_mountinfo_read(const struct nas_vfs_mount_view *view,
+                                    uint64_t offset,uint8_t *output,unsigned size) {
     if(!size)return 0;
     struct nas_mount_stream s={.skip=offset,.output=output,.capacity=size};
     for(unsigned ordinal=0;;ordinal++) {
         struct nas_vfs_mount_snapshot mount;
-        int rc=nas_vfs_mount_snapshot(ordinal,&mount);
+        int rc=nas_vfs_mount_view_snapshot(view,ordinal,&mount);
         if(rc==-ENOENT)return (int64_t)s.produced;
         if(rc)return s.produced ? (int64_t)s.produced : rc;
         mount_decimal(&s,mount.mount_id);mount_ch(&s,' ');
@@ -991,6 +992,18 @@ int64_t nas_proc_write(struct nas_proc_node node,uint64_t offset,
     if(!nas_uts_set_hostname((const char *)source,(size_t)n))return -EINVAL;
     return (int64_t)length;
 }
+static int64_t proc_task_mount_table_read(enum nas_proc_kind kind,
+                                          const struct nas_task *target,
+                                          uint64_t offset,uint8_t *output,
+                                          unsigned size) {
+    /* Once final exit released its resources, there is no Task mount
+     * table. A deferred leader still has one until its last peer exits. */
+    if(target && target->state==NAS_TASK_ZOMBIE && !target->group_exit_pending)
+        return -ENOENT;
+    const struct nas_vfs_mount_view *view=target ? target->mount_view : NULL;
+    return kind==NAS_PROC_MOUNTS ? proc_mounts_read(view,offset,output,size) :
+                                 proc_mountinfo_read(view,offset,output,size);
+}
 int64_t nas_proc_read(struct nas_proc_node node,uint64_t offset,
                       uint8_t *output,unsigned size) {
     if(nas_proc_is_dir(node))return -EISDIR;
@@ -1000,10 +1013,9 @@ int64_t nas_proc_read(struct nas_proc_node node,uint64_t offset,
     if(node.tgid && (!t || t->tgid!=node.tgid))return -ENOENT;
     if(node.kind==NAS_PROC_PID_MAPS)
         return proc_maps_read(t,offset,output,size);
-    if(node.kind==NAS_PROC_MOUNTS)
-        return proc_mounts_read(offset,output,size);
-    if(node.kind==NAS_PROC_PID_MOUNTINFO)
-        return proc_mountinfo_read(offset,output,size);
+    if(node.kind==NAS_PROC_MOUNTS || node.kind==NAS_PROC_PID_MOUNTINFO)
+        return proc_task_mount_table_read(node.kind,node.pid ? t : nas_current_task,
+                                          offset,output,size);
     if(node.kind==NAS_PROC_PID_CGROUP) {
         char path[512];
         int rc=nas_cgroup2_task_path(t,path,sizeof(path));

@@ -61,6 +61,7 @@ void nas_sched_child_exit(uint32_t code, uint32_t signum) {
         child->state=NAS_TASK_ZOMBIE;
         child->resume_valid=false;
         nas_task_wait_dispose(child);
+        nas_task_drop_mount_view(child);
         struct nas_task *leader=child->group_leader;
         if(leader->group_exit_pending && !nas_task_group_has_live_peers(leader)) {
             /* Leader finished earlier: group becomes waitable NOW, only
@@ -122,6 +123,9 @@ void nas_sched_child_exit(uint32_t code, uint32_t signum) {
         nas_fs_context_put(child->fs);
         child->fs=0;
     }
+    /* The final zombie must not pin mounted filesystems until wait4.
+     * Keep this after the last-peer check and after cwd/file teardown. */
+    nas_task_drop_mount_view(child);
     /* All inherited jobserver pipe ends and cwd refs are released
      * before SIGCHLD is observed by a parent. */
     nas_signal_child_exit(child);
@@ -164,6 +168,7 @@ void nas_sched_thread_group_exit(uint32_t code,uint32_t signum) {
         caller->state=NAS_TASK_ZOMBIE;
         caller->resume_valid=false;
         nas_task_wait_dispose(caller);
+        nas_task_drop_mount_view(caller);
         /* Temporarily take ownership of the common process FD cleanup
          * as the group leader. Real CPU root/TLS are restored to caller
          * before unwinding its syscall frame. */

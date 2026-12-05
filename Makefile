@@ -690,7 +690,7 @@ $(OUT)/fs_namespace_syscall.o: kernel/fs/namespace_syscall.c kernel/fs/namespace
 	mkdir -p $(dir $@)
 	clang $(CFLAGS) -MMD -MP -c $< -o $@
 
-$(OUT)/fs_socket_syscall.o: kernel/fs/socket_syscall.c kernel/fs/socket_syscall.h kernel/fs/unix_socket.h kernel/fs/netlink_core.h kernel/fd.h kernel/task.h
+$(OUT)/fs_socket_syscall.o: kernel/fs/socket_syscall.c kernel/fs/socket_syscall.h kernel/fs/unix_socket.h kernel/fs/netlink_core.h kernel/fd.h kernel/task.h kernel/fs/netlink_kobject.h
 	mkdir -p $(dir $@)
 	clang $(CFLAGS) -MMD -MP -c $< -o $@
 

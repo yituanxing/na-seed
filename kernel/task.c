@@ -1,6 +1,8 @@
 #include "task.h"
 #include "task/rusage.h"
 #include "fs/mode.h"
+#include "fs/vfs.h"
+#include "errno.h"
 #include "arch/abi.h"
 #include "fd.h"
 #include "task/wait.h"
@@ -103,6 +105,26 @@ void nas_task_boot_init(void) {
 }
 struct nas_task *nas_task_current(void) { return nas_current_task; }
 
+void nas_task_drop_mount_view(struct nas_task *task) {
+    if(!task || !task->mount_view)return;
+    struct nas_vfs_mount_view *previous=task->mount_view;
+    task->mount_view=NULL;
+    nas_vfs_mount_view_put(previous);
+}
+int nas_task_replace_mount_view(struct nas_task *task,
+                                 struct nas_vfs_mount_view *next) {
+    if(!task || task->state==NAS_TASK_FREE || task->state==NAS_TASK_ZOMBIE)
+        return -EINVAL;
+    if(task->mount_view==next)return 0;
+    if(next) {
+        int rc=nas_vfs_mount_view_get(next);
+        if(rc)return rc;
+    }
+    nas_task_drop_mount_view(task);
+    task->mount_view=next;
+    return 0;
+}
+
 /* Reuse slots, NEVER PID identities. FD tables are copied, but
  * shared open-file references are adjusted after a successful VM fork.
  */
@@ -128,6 +150,14 @@ struct nas_task *nas_task_fork_slot(void) {
             nas_signal_group_put(child_group);
             return NULL;
         }
+        struct nas_vfs_mount_view *child_view=nas_current_task->mount_view;
+        if(child_view && nas_vfs_mount_view_get(child_view)) {
+            nas_files_put(child_files);
+            nas_signal_group_put(child_group);
+            nas_sighand_put(child_sighand);
+            nas_fs_context_put(child_fs);
+            return NULL;
+        }
         /* Snapshot actual supplementary GIDs with the rest of Task state.
          * Both fork and CLONE_THREAD use this owner; exec does not reset it. */
         memcpy(child, nas_current_task, sizeof(*child));
@@ -135,6 +165,7 @@ struct nas_task *nas_task_fork_slot(void) {
         child->fds=&child_files->table;
         child->group_leader=child;
         child->fs=child_fs;
+        child->mount_view=child_view;
         child->sighand=child_sighand;
         child->signal_group=child_group;
         /* memcpy must never transfer a reference without incrementing it. */
@@ -267,6 +298,7 @@ void nas_task_release(struct nas_task *task) {
     if (task->sighand) { nas_sighand_put(task->sighand); task->sighand=0; }
     if (task->signal_group) { nas_signal_group_put(task->signal_group); task->signal_group=0; }
     if (task->files) { nas_files_put(task->files); task->files=0; }
+    nas_task_drop_mount_view(task);
     task->state = NAS_TASK_FREE;
     task->cpu_runtime_ns=0;
     task->exited_thread_cpu_ns=0;

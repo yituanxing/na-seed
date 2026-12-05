@@ -1407,10 +1407,44 @@ static uint64_t sys_netlink_getsockopt(uint64_t fd,uint64_t level,
            nas_user_write_bytes(length_ptr,(const uint8_t *)&actual,4) ?
            0:(uint64_t)-EFAULT;
 }
+/* Linux LP64 sock_fprog: 16-bit count at offset 0, 64-bit pointer
+ * at offset 8. All supported native architectures use this layout.
+ * Import once into an owned heap snapshot; provider rejects unsafe code
+ * without replacing the prior filter. */
+static int import_kobject_filter(unsigned slot,uint64_t value,uint64_t length) {
+    struct {uint16_t count; uint8_t padding[6]; uint64_t program;} opt;
+    _Static_assert(sizeof(opt)==16 && offsetof(__typeof__(opt),program)==8,
+                   "native sock_fprog ABI");
+    if(length!=sizeof(opt))return -EINVAL;
+    if(!value || !nas_user_read_bytes(value,(uint8_t *)&opt,sizeof(opt)))
+        return -EFAULT;
+    if(!opt.count || opt.count>NAS_KOBJECT_FILTER_LIMIT)return -EINVAL;
+    if(!opt.program)return -EFAULT;
+    size_t bytes=(size_t)opt.count*sizeof(struct nas_kobject_filter_insn);
+    struct nas_kobject_filter_insn *copy=nas_heap_alloc(bytes);
+    if(!copy)return -ENOMEM;
+    int rc=nas_user_read_bytes(opt.program,(uint8_t *)copy,bytes)?
+        nas_netlink_kobject_attach_filter(slot,copy,opt.count):-EFAULT;
+    if(rc)(void)nas_heap_free(copy);
+    return rc;
+}
 static uint64_t sys_netlink_setsockopt(uint64_t fd,uint64_t level,
                                       uint64_t option,uint64_t value,
                                       uint64_t length) {
     if(!netlink_fd(fd))return (uint64_t)-EBADF;
+    const unsigned slot=TASK.fds->entries[fd].slot;
+    if(level==1U && (option==26U || option==27U)) {
+        if(nas_netlink_core_protocol(slot)!=15)return (uint64_t)-ENOPROTOOPT;
+        if(option==26U)
+            return (uint64_t)(int64_t)import_kobject_filter(slot,value,length);
+        /* SO_DETACH_FILTER uses the normal SOL_SOCKET int optval
+         * validation even though its value is not used. */
+        uint8_t ignored[4];
+        if(length<sizeof(ignored))return (uint64_t)-EINVAL;
+        if(!value || !nas_user_read_bytes(value,ignored,sizeof(ignored)))
+            return (uint64_t)-EFAULT;
+        return (uint64_t)(int64_t)nas_netlink_kobject_detach_filter(slot);
+    }
     /* NETLINK_ADD_MEMBERSHIP=1 at SOL_NETLINK=270 is distinct
      * from SOL_SOCKET. The nlctrl group has real per-socket membership. */
     bool membership=level==270U && option==1U;
@@ -1422,7 +1456,6 @@ static uint64_t sys_netlink_setsockopt(uint64_t fd,uint64_t level,
     if(!nas_user_read_bytes(value,(uint8_t *)&requested,4))
         return (uint64_t)-EFAULT;
     if(requested<0)return (uint64_t)-EINVAL;
-    unsigned slot=TASK.fds->entries[fd].slot;
     if(membership) {
         int proto=nas_netlink_core_protocol(slot);
         if(proto==16)return (uint64_t)(int64_t)nas_netlink_generic_add_membership(
