@@ -43,6 +43,14 @@ int nas_fs_lookup_path_at(const struct nas_vfs_path *start,
                           const struct nas_vfs_path *root_clamp,
                           const char *path,bool follow_final,
                           struct nas_vfs_path *out);
+/* Explicit capture read routing: start, root clamp, and any followed
+ * magic path must already belong to view. The caller keeps view borrowed
+ * for the walk; a successful result owns its own independent reference. */
+int nas_fs_lookup_path_in_view(struct nas_vfs_mount_view *view,
+                               const struct nas_vfs_path *start,
+                               const struct nas_vfs_path *root_clamp,
+                               const char *path,bool follow_final,
+                               struct nas_vfs_path *out);
 int nas_fs_lookup_parent_at(const struct nas_vfs_path *start,
                             const struct nas_vfs_path *root_clamp,
                             const char *path,struct nas_vfs_path *parent,

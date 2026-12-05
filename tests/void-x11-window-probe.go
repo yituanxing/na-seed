@@ -126,9 +126,30 @@ func watchRootEvents(conn net.Conn, root uint32) error {
  return nil
 }
 
+// Only a complete single item of the expected X11 type is evidence.
+func backdropScalar(r []byte, typ uint32) (uint32, error) {
+	if len(r) < 32 {
+		return 0, errors.New("short backdrop GetProperty reply")
+	}
+	le := binary.LittleEndian
+	actual, after, count := le.Uint32(r[8:12]), le.Uint32(r[12:16]), le.Uint32(r[16:20])
+	switch {
+	case actual == 0 && after == 0 && count == 0 && r[1] == 0 && len(r) == 32:
+		return 0, nil
+	case actual == typ && after == 0 && count == 1 && r[1] == 32 && len(r) == 36:
+		return le.Uint32(r[32:36]), nil
+	default:
+		return 0, fmt.Errorf("invalid backdrop property type=%d format=%d items=%d bytes_after=%d", actual, r[1], count, after)
+	}
+}
+
 // wmStage is a read-only snapshot. It doesn't select events, create windows,
 // change X properties, or acquire a compositing overlay.
 func wmStage(conn net.Conn, root uint32) error {
+	return rootStage(conn, root, false)
+}
+
+func rootStage(conn net.Conn, root uint32, backdrop bool) error {
 	le := binary.LittleEndian
 	vanished := errors.New("X11 window disappeared")
 	var seq uint16
@@ -197,6 +218,57 @@ func wmStage(conn net.Conn, root uint32) error {
 			return 0, fmt.Errorf("%s invalid GetSelectionOwner reply length", name)
 		}
 		return le.Uint32(r[8:12]), nil
+	}
+	if backdrop {
+		scalar := func(name string, typ uint32) (uint32, error) {
+			id, err := atom(name)
+			if err != nil || id == 0 {
+				return 0, err
+			}
+			q := make([]byte, 24)
+			q[0] = 20 // GetProperty; leave the root property in place.
+			le.PutUint32(q[4:8], root)
+			le.PutUint32(q[8:12], id)
+			le.PutUint32(q[12:16], typ)
+			le.PutUint32(q[20:24], 1)
+			r, err := round(q, name)
+			if err != nil {
+				return 0, err
+			}
+			return backdropScalar(r, typ)
+		}
+		common, err := owner("_NET_DESKTOP_MANAGER_S0")
+		if err != nil {
+			return err
+		}
+		xfce, err := owner("XFDESKTOP_SELECTION_0")
+		if err != nil {
+			return err
+		}
+		desktop, err := scalar("XFCE_DESKTOP_WINDOW", 33) // WINDOW
+		if err != nil {
+			return err
+		}
+		pixmap, err := scalar("_XROOTPMAP_ID", 20) // PIXMAP
+		if err != nil {
+			return err
+		}
+		mapState := "absent"
+		if desktop != 0 {
+			attrs, err := byID(3, desktop, "desktop GetWindowAttributes")
+			if errors.Is(err, vanished) {
+				mapState = "vanished"
+			} else if err != nil {
+				return err
+			} else if len(attrs) != 44 || attrs[26] > 2 {
+				return errors.New("invalid desktop GetWindowAttributes reply")
+			} else {
+				mapState = [...]string{"unmapped", "unviewable", "viewable"}[attrs[26]]
+			}
+		}
+		fmt.Printf("VOID_X11_BACKDROP_STAGE root=0x%x desktop_manager=0x%x xfdesktop_selection=0x%x desktop=0x%x map=%s root_pixmap=0x%x\n",
+			root, common, xfce, desktop, mapState, pixmap)
+		return nil
 	}
 	check := func(w, prop uint32) (uint32, error) {
 		if prop == 0 {
@@ -380,6 +452,7 @@ func run()error {
  fmt.Printf("VOID_X11_PROBE_AUTH_PASS root=0x%x roots=%d vendor=%q\n",root,roots,body[32:32+vendor])
  if len(os.Args)>1 && os.Args[1]=="--watch" { return watchRootEvents(conn,root) }
  if len(os.Args)>1 && os.Args[1]=="--wm-stage" { return wmStage(conn,root) }
+ if len(os.Args)>1 && os.Args[1]=="--backdrop-stage" { return rootStage(conn,root,true) }
  query:=func(window uint32)([]uint32,error){
   q:=make([]byte,8);q[0]=15
   binary.LittleEndian.PutUint16(q[2:],2)

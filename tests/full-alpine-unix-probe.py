@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Real original Python AF_UNIX ABI acceptance; no synthetic kernel sockets."""
+import errno
 import os
 import socket
 import tempfile
@@ -47,6 +48,41 @@ with tempfile.TemporaryDirectory(prefix="naseed-unix-",dir="/tmp") as directory:
     finally:
         sender.close()
         receiver.close()
+# Stock sd-bus binds a binary abstract source address before its first
+# nonblocking connect to the filesystem system-bus socket.
+with tempfile.TemporaryDirectory(prefix="naseed-bound-connect-",dir="/tmp") as directory:
+    path=os.path.join(directory,"bus-socket")
+    source=b"\0naseed-sdbus-"+str(os.getpid()).encode()+b"\0source"
+    missing=os.path.join(directory,"missing-socket")
+    with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as server:
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as client:
+            server.bind(path)
+            server.listen(4)
+            client.setblocking(False)
+            client.bind(source)
+            try:
+                client.connect(missing)
+            except OSError as exc:
+                assert exc.errno==errno.ENOENT, exc
+            else:
+                raise AssertionError("missing UNIX listener unexpectedly connected")
+            assert client.getsockname()==source
+            client.connect(path)
+            accepted,_=server.accept()
+            with accepted:
+                assert client.getsockname()==source
+                assert client.getpeername()==path
+                assert accepted.getpeername()==source
+                client.sendall(b"AUTH")
+                assert accepted.recv(4)==b"AUTH"
+                try:
+                    client.connect(path)
+                except OSError as exc:
+                    assert exc.errno==errno.EISCONN, exc
+                else:
+                    raise AssertionError("second connect unexpectedly succeeded")
+print("NASEED_REAL_BOUND_AF_UNIX_STREAM_CONNECT_PASS",flush=True)
+
 # Original eudevd uses internal Unix IPC socketpair(), not just bound
 # listener sockets. Verify the same kernel ABI with real Python sockets.
 for kind in (socket.SOCK_STREAM,socket.SOCK_DGRAM,socket.SOCK_SEQPACKET):

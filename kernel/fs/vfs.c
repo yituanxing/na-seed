@@ -1218,18 +1218,35 @@ int nas_vfs_path_bind(const struct nas_fs_node *inode,
     out->dentry=current;
     return 0;
 }
+/* Transfer one already-owned dentry reference into a Path. If the view
+ * reference cannot be retained, unwind the dentry and leave out untouched. */
+static int path_take_dentry(struct nas_vfs_dentry *d,
+                             struct nas_vfs_mount_view *view,
+                             struct nas_vfs_path *out) {
+    if(view) {
+        int rc=nas_vfs_mount_view_get(view);
+        if(rc) {(void)dentry_put(d);return rc;}
+    }
+    *out=(struct nas_vfs_path){.mount=d->node.mount,.mount_id=d->node.mount_id,
+                               .dentry=d,.view=view};
+    return 0;
+}
 int nas_vfs_path_get(const struct nas_vfs_path *source,
                      struct nas_vfs_path *out) {
-    if(!source || !out || !source->dentry)return -EINVAL;
+    if(!source || !out || source==out || !source->dentry)return -EINVAL;
+    if(source->mount!=source->dentry->node.mount ||
+       source->mount_id!=source->dentry->node.mount_id)return -ESTALE;
     int rc=dentry_ref(source->dentry);
-    if(!rc)*out=*source;
-    return rc;
+    return rc ? rc : path_take_dentry(source->dentry,source->view,out);
 }
 int nas_vfs_path_put(struct nas_vfs_path *path) {
     if(!path || !path->dentry)return -EINVAL;
     struct nas_vfs_dentry *d=path->dentry;
+    struct nas_vfs_mount_view *view=path->view;
     *path=(struct nas_vfs_path){0};
-    return dentry_put(d);
+    int rc=dentry_put(d);
+    nas_vfs_mount_view_put(view);
+    return rc;
 }
 int nas_vfs_path_string_buf(const struct nas_vfs_path *path,
                             char *absolute,size_t capacity) {
@@ -1281,20 +1298,24 @@ int nas_vfs_path_node(const struct nas_vfs_path *path,
     return 0;
 }
 int nas_vfs_path_root(struct nas_vfs_path *out) {
+    return nas_vfs_path_root_in_view(NULL,out);
+}
+int nas_vfs_path_root_in_view(struct nas_vfs_mount_view *view,
+                             struct nas_vfs_path *out) {
     if(!out)return -EINVAL;
     *out=(struct nas_vfs_path){0};
     struct nas_fs_node node={0};
-    int rc=nas_vfs_lookup("/",&node);
+    int rc=nas_vfs_mount_view_lookup_root(view,&node);
     if(rc)return rc; /* Do not manufacture '/' for a rootless ELF boot. */
     struct nas_vfs_dentry *d=NULL;
     rc=dentry_acquire(NULL,"/",&node,&d);
     if(rc)return rc;
-    *out=(struct nas_vfs_path){node.mount,node.mount_id,d};
-    return 0;
+    return path_take_dentry(d,view,out);
 }
 bool nas_vfs_path_beneath(const struct nas_vfs_path *path,
                          const struct nas_vfs_path *root) {
-    if(!path || !path->dentry || !root || !root->dentry)return false;
+    if(!path || !path->dentry || !root || !root->dentry ||
+       path->view!=root->view)return false;
     /* Real parent-identity graph, including cross-mount Dentries.
      * Comparing printable paths would let renamed or bind-mounted links
      * bypass a process root during procfd magic traversal. */
@@ -1314,10 +1335,7 @@ int nas_vfs_path_parent(const struct nas_vfs_path *current,
     if(!node.is_dir)return -ENOTDIR;
     if(root_clamp && root_clamp->dentry) {
         /* A jailed root is a structural limit, not a printable prefix. */
-        bool inside=false;
-        for(struct nas_vfs_dentry *d=current->dentry;d;d=d->parent)
-            if(d==root_clamp->dentry) {inside=true;break;}
-        if(!inside)return -EXDEV;
+        if(!nas_vfs_path_beneath(current,root_clamp))return -EXDEV;
         if(current->dentry==root_clamp->dentry)
             return nas_vfs_path_get(current,out);
     }
@@ -1330,9 +1348,7 @@ int nas_vfs_path_parent(const struct nas_vfs_path *current,
     }
     rc=dentry_ref(parent);
     if(rc)return rc;
-    *out=(struct nas_vfs_path){parent->node.mount,
-                               parent->node.mount_id,parent};
-    return 0;
+    return path_take_dentry(parent,current->view,out);
 }
 /* The historical CPIO upper/lower overlay is the only caller that needs a
  * spelling beneath an upper mount.  Replay the owned Dentry chain against
@@ -1349,6 +1365,14 @@ static int lookup_covered_from_path(const struct nas_vfs_path *parent,
     if(!slot || !slot->superblock.fallback_on_miss)return -ENOENT;
     const struct nas_fs_node *covered=mount_covered_inode(slot);
     if(!covered)return -ENOENT;
+    if(parent->view) {
+        unsigned cursor=0;
+        const struct mount_slot *visible;
+        while((visible=next_visible_attachment(parent->view,&cursor)) &&
+              (covered->mount!=&visible->superblock ||
+               covered->mount_id!=visible->device_id)) {}
+        if(!visible)return -ENOENT;
+    }
     unsigned depth=0;
     for(struct nas_vfs_dentry *d=parent->dentry;
         d && d->parent && d->parent->node.mount==parent->mount;
@@ -1395,12 +1419,19 @@ static int lookup_covered_from_path(const struct nas_vfs_path *parent,
 }
 int nas_vfs_path_lookup_child(const struct nas_vfs_path *parent,
                               const char *name,struct nas_vfs_path *out) {
+    return nas_vfs_path_lookup_child_in_view(parent?parent->view:NULL,
+                                             parent,name,out);
+}
+int nas_vfs_path_lookup_child_in_view(struct nas_vfs_mount_view *view,
+                                    const struct nas_vfs_path *parent,
+                                    const char *name,struct nas_vfs_path *out) {
     if(!name || !name[0] || !out || strchr(name,'/') ||
        !strcmp(name,".") || !strcmp(name,"..") || out==parent)
         return -EINVAL;
     *out=(struct nas_vfs_path){0};
     size_t length=strlen(name);
     if(length>=256)return -ENAMETOOLONG;
+    if(parent && parent->view!=view)return -EXDEV;
     struct nas_fs_node next={0};
     struct nas_vfs_dentry *parent_dentry=NULL;
     int rc;
@@ -1419,7 +1450,7 @@ int nas_vfs_path_lookup_child(const struct nas_vfs_path *parent,
         /* Path-first namei has no fake absolute input. Mount crossings are
          * selected by the exact parent inode; the rare legacy overlay miss
          * is resolved through its covered Dentry chain below. */
-        rc=lookup_step_core(NULL,&parent_node,NULL,name,&next);
+        rc=lookup_step_core(view,&parent_node,NULL,name,&next);
         if(rc==-ENOENT && parent_node.mount->fallback_on_miss)
             rc=lookup_covered_from_path(parent,name,&next);
     } else {
@@ -1429,7 +1460,7 @@ int nas_vfs_path_lookup_child(const struct nas_vfs_path *parent,
         char absolute[256];
         absolute[0]='/';
         memcpy(absolute+1,name,length+1);
-        rc=nas_vfs_lookup_step(NULL,absolute,name,&next);
+        rc=nas_vfs_mount_view_lookup_step(view,NULL,absolute,name,&next);
     }
     if(rc)return rc;
     struct nas_vfs_dentry *entry=NULL;
@@ -1437,8 +1468,7 @@ int nas_vfs_path_lookup_child(const struct nas_vfs_path *parent,
                       /* Rootless bootstrap Dentry has an absolute anchor. */
                       next.mount->mountpoint,&next,&entry);
     if(rc)return rc;
-    *out=(struct nas_vfs_path){next.mount,next.mount_id,entry};
-    return 0;
+    return path_take_dentry(entry,view,out);
 }
 /* Namespace transactions invoke these only AFTER the backend has succeeded,
  * using parent Path owners acquired BEFORE the mutation. No allocation
@@ -1544,6 +1574,9 @@ static int child_parent_node_access(const struct nas_vfs_path *parent,
      * but no mutation may create unreachable descendants through it. */
     for(struct nas_vfs_dentry *d=parent->dentry;d;d=d->parent)
         if(d->detached)return -ENOENT;
+    /* Explicit captured-view Paths only support read traversal for now.
+     * In particular a hardlink cannot mix a captured source and live target. */
+    if(parent->view)return -EOPNOTSUPP;
     int rc=nas_vfs_path_node(parent,node);
     if(rc)return rc;
     if(!node->is_dir)return -ENOTDIR;
@@ -1683,7 +1716,7 @@ int nas_vfs_mknod_child(const struct nas_vfs_path *parent,
         struct nas_vfs_dentry *entry=NULL;
         rc=dentry_acquire_ready(parent->dentry,leaf,&inode,reserved,&entry);
         if(!rc) {
-            *created=(struct nas_vfs_path){inode.mount,inode.mount_id,entry};
+            *created=(struct nas_vfs_path){.mount=inode.mount,.mount_id=inode.mount_id,.dentry=entry};
             if(entry!=reserved)(void)nas_heap_free(reserved);
             nas_inotify_emit_child(&owner,leaf,NAS_IN_CREATE,0,false);
             return 0;
@@ -1912,9 +1945,10 @@ int nas_vfs_link_path_child(const struct nas_vfs_path *source,
                             const char *new_name) {
     if(!source || !source->dentry || source->dentry->detached ||
        !source->dentry->parent)return -ENOENT;
-    struct nas_vfs_path parent={source->dentry->parent->node.mount,
-                                source->dentry->parent->node.mount_id,
-                                source->dentry->parent};
+    if(source->view)return -EOPNOTSUPP;
+    struct nas_vfs_path parent={.mount=source->dentry->parent->node.mount,
+                                .mount_id=source->dentry->parent->node.mount_id,
+                                .dentry=source->dentry->parent};
     return nas_vfs_link_child(&parent,source->dentry->name,
                               new_parent,new_name);
 }
@@ -1965,7 +1999,8 @@ static int mounted_directory_entry(const struct mount_slot *slot,
  * Real covered mountpoints retain their provider cookie/name, but report
  * the mounted ROOT inode, not the obscured underlay's inode number.
  * There is no filesystem-specific getdents syscall or vendor change. */
-int nas_vfs_read_dir(const struct nas_fs_node *node,
+static int read_dir_in_view(const struct nas_vfs_mount_view *view,
+                     const struct nas_fs_node *node,
                      uint64_t cursor,struct nas_vfs_dirent *entries,
                      unsigned maximum) {
     if(!node || !node->filesystem || !node->mount ||
@@ -1978,7 +2013,7 @@ int nas_vfs_read_dir(const struct nas_fs_node *node,
     unsigned virtual_count=0;
     unsigned view_cursor=0;
     const struct mount_slot *slot;
-    while((slot=next_visible_attachment(NULL,&view_cursor)))
+    while((slot=next_visible_attachment(view,&view_cursor)))
         if(mounted_child_of(slot,node) && !slot->covered_path.dentry)
             ++virtual_count;
     unsigned written=0;
@@ -2001,7 +2036,7 @@ int nas_vfs_read_dir(const struct nas_fs_node *node,
     if(virtual_count && written<maximum && cursor<2+virtual_count) {
         unsigned ordinal=0;
         view_cursor=0;
-        while(written<maximum && (slot=next_visible_attachment(NULL,&view_cursor))) {
+        while(written<maximum && (slot=next_visible_attachment(view,&view_cursor))) {
             if(!mounted_child_of(slot,node) || slot->covered_path.dentry)
                 continue;
             if(cursor>2+ordinal) {++ordinal;continue;}
@@ -2030,7 +2065,7 @@ int nas_vfs_read_dir(const struct nas_fs_node *node,
             /* A real covered mountpoint is one directory entry, but its
              * inode must be the visible mount root (Linux dcache rule). */
             view_cursor=0;
-            while((slot=next_visible_attachment(NULL,&view_cursor))) {
+            while((slot=next_visible_attachment(view,&view_cursor))) {
                 if(!mounted_child_of(slot,node) || !slot->covered_path.dentry ||
                    strcmp(entry->name,slot->covered_name))continue;
                 int rc=mounted_directory_entry(slot,entry);
@@ -2043,6 +2078,18 @@ int nas_vfs_read_dir(const struct nas_fs_node *node,
     for(unsigned i=0;i<written;i++)
         if(!valid_vfs_dirent(&entries[i]))return -EIO;
     return (int)written;
+}
+int nas_vfs_read_dir(const struct nas_fs_node *node,
+                     uint64_t cursor,struct nas_vfs_dirent *entries,
+                     unsigned maximum) {
+    return read_dir_in_view(NULL,node,cursor,entries,maximum);
+}
+int nas_vfs_path_read_dir(const struct nas_vfs_path *path,
+                          uint64_t cursor,struct nas_vfs_dirent *entries,
+                          unsigned maximum) {
+    struct nas_fs_node node;
+    int rc=nas_vfs_path_node(path,&node);
+    return rc ? rc : read_dir_in_view(path->view,&node,cursor,entries,maximum);
 }
 /* Authorization for an already validated inode. Keep attachment and
  * provider policy at one gate so metadata and data writes cannot diverge. */
@@ -2110,8 +2157,8 @@ int nas_vfs_open_path_at(const struct nas_vfs_path *start,
                 rc=dentry_acquire_ready(parent.dentry,leaf,&new_node,
                                          reserved,&entry);
                 if(!rc) {
-                    target_path=(struct nas_vfs_path){new_node.mount,
-                                new_node.mount_id,entry};
+                    target_path=(struct nas_vfs_path){.mount=new_node.mount,
+                                .mount_id=new_node.mount_id,.dentry=entry};
                     reserved=NULL;
                     created=true;
                 }

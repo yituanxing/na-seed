@@ -241,6 +241,9 @@ gcc -static -O2 -Wall -Wextra -o "$work/naseed-stall-snapshot" \
 sudo install -m 0755 "$work/naseed-stall-snapshot" \
     "$root/usr/local/bin/naseed-stall-snapshot"
 sudo install -m 0755 tests/void-desktop-observer.sh "$root/root/naseed-void-desktop-observer.sh"
+if [ "$libc" = glibc ]; then
+    sudo install -m 0644 /dev/null "$root/etc/naseed-x86-glibc-backdrop-stages"
+fi
 sudo sed -i '3i /bin/sh /root/naseed-void-desktop-observer.sh \&' "$root/etc/runit/2"
 # Stage a deterministic lab password for the ORIGINAL Void login/PAM chain.
 # Do not bypass agetty, login, or LightDM authentication.

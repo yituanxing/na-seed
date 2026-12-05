@@ -559,6 +559,22 @@ while [ "$n" -lt 160 ]; do
             echo VOID_ARM64_UDEV_RULES_ONLY_END
         fi
         echo VOID_DESKTOP_OBSERVER_PASS_REAL_XFCE_PROCESSES
+        # The current glibc failure has real foreground windows but no
+        # backdrop. Read Xfdesktop's actual ownership, mapped-window and
+        # root-pixmap milestones after PASS, never activating a service.
+        if [ -f /etc/naseed-x86-glibc-backdrop-stages ] &&
+           [ -x /usr/local/bin/naseed-x11-window-probe ]; then
+            (
+                start=$(date +%s)
+                for target in 1 30; do
+                    delay=$((start + target - $(date +%s)))
+                    if [ "$delay" -gt 0 ]; then sleep "$delay"; fi
+                    echo "VOID_X11_BACKDROP_STAGE_SAMPLE target_elapsed=$target"
+                    su -s /bin/sh anon -c 'DISPLAY=:0 XAUTHORITY=/home/anon/.Xauthority timeout 5 /usr/local/bin/naseed-x11-window-probe --backdrop-stage'
+                    echo "VOID_X11_BACKDROP_STAGE_EXIT rc=$?"
+                done
+            ) </dev/null >/dev/console 2>&1 &
+        fi
         # Opt-in read-only snapshots relative to the stock PID gate. The
         # real session user supplies normal authentication, not PASS.
         if [ -f /etc/naseed-arm64-x11-event-trace ] && \

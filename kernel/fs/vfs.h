@@ -9,10 +9,12 @@ struct nas_fs_node;
 struct nas_vfs_mount;
 struct nas_posix_locks;
 /* Live positive Dentry identity: refcounted parent/name/inode, with its
- * backend mount pinned for its exact incarnation. One nas_vfs_path
- * owns one dentry reference; get/put duplicate/release it explicitly.
+ * backend mount pinned for its exact incarnation. One nas_vfs_path owns
+ * one Dentry reference and, if scoped, one mount-view reference; get/put
+ * duplicate/release both explicitly.
  * The mount field is a typed identity, not a string prefix. */
 struct nas_vfs_dentry;
+struct nas_vfs_mount_view;
 /* Linux PATH_MAX: shared syscall path copy and namei expansion limit.
  * Individual components retain NAME_MAX=255; legacy diagnostic path
  * projections may still use shorter fixed buffers without owning namei. */
@@ -21,6 +23,7 @@ struct nas_vfs_path {
     const struct nas_vfs_mount *mount;
     uint64_t mount_id;
     struct nas_vfs_dentry *dentry;
+    struct nas_vfs_mount_view *view; /* owned, NULL for live default */
 };
 int nas_vfs_path_bind(const struct nas_fs_node *inode,
                       const char *canonical,struct nas_vfs_path *out);
@@ -42,6 +45,12 @@ void nas_vfs_notify_file_close(const struct nas_fs_node *node,bool writable);
  * Borrowed start/root remain caller-owned throughout lookup.  Rootless
  * direct-ELF boot still reports ENOENT for '/' without inventing an inode. */
 int nas_vfs_path_root(struct nas_vfs_path *out);
+/* Explicit read-only routing for held snapshots; not ambient task namei. */
+int nas_vfs_path_root_in_view(struct nas_vfs_mount_view *view,
+                             struct nas_vfs_path *out);
+int nas_vfs_path_lookup_child_in_view(struct nas_vfs_mount_view *view,
+                                    const struct nas_vfs_path *parent,
+                                    const char *name,struct nas_vfs_path *out);
 int nas_vfs_path_node(const struct nas_vfs_path *path,struct nas_fs_node *out);
 int nas_vfs_path_parent(const struct nas_vfs_path *current,
                         const struct nas_vfs_path *root_clamp,
@@ -251,7 +260,6 @@ int nas_vfs_mount_snapshot(unsigned ordinal,
  * the live default. Captured membership excludes later
  * registrations, but metadata (including provider RO) remains live. This
  * is not a mount namespace: no syscall uses this handle for isolation. */
-struct nas_vfs_mount_view;
 int nas_vfs_mount_view_capture(struct nas_vfs_mount_view **out);
 int nas_vfs_mount_view_get(struct nas_vfs_mount_view *view);
 void nas_vfs_mount_view_put(struct nas_vfs_mount_view *view);
@@ -364,6 +372,9 @@ int64_t nas_vfs_read_at(const struct nas_fs_node *node, uint64_t offset,
 int nas_vfs_read_dir(const struct nas_fs_node *node,
                      uint64_t cursor,struct nas_vfs_dirent *entries,
                      unsigned maximum);
+int nas_vfs_path_read_dir(const struct nas_vfs_path *path,
+                          uint64_t cursor,struct nas_vfs_dirent *entries,
+                          unsigned maximum);
 int nas_vfs_chmod(const struct nas_fs_node *node, uint64_t mode);
 int nas_vfs_chown(const struct nas_fs_node *node,uint32_t uid,uint32_t gid);
 int nas_vfs_utimens(const struct nas_fs_node *node, uint64_t atime,

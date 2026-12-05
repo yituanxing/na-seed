@@ -255,7 +255,17 @@ int nas_unix_socket_listen(unsigned slot,unsigned backlog) {
     socket_at(slot)->owner_gid=nas_current_task->credentials.egid;
     return 0;
 }
+static int stream_connect_source(const struct local_socket *client) {
+    if(!client)return -EBADF;
+    /* A local address is independent of remote connection state. sd-bus,
+     * for example, binds a fresh abstract source name before connecting. */
+    if(client->state==SOCK_NEW || client->state==SOCK_BOUND)return 0;
+    return client->state==SOCK_CONNECTED ? -EISCONN : -EINVAL;
+}
 static int connect_listener(unsigned slot,unsigned listener) {
+    struct local_socket *client=socket_at(slot);
+    int source_result=stream_connect_source(client);
+    if(source_result)return source_result;
     struct local_socket *s=socket_at(listener);
     if(!s || s->state!=SOCK_LISTEN)return -ECONNREFUSED;
     if(s->count>=s->backlog)return -EAGAIN;
@@ -287,7 +297,10 @@ static int connect_listener(unsigned slot,unsigned listener) {
     /* Accepted endpoints inherit the address, not ownership of the bind. */
     memcpy(peer_socket->name,s->name,s->name_len);
     peer_socket->name_len=s->name_len;
-    struct local_socket *client=socket_at(slot);
+    /* Transfer a name snapshot, not ownership of the client's bound
+     * dentry/abstract name. Zero bytes within abstract names are data. */
+    memcpy(peer_socket->peer_name,client->name,client->name_len);
+    peer_socket->peer_name_len=client->name_len;
     memcpy(client->peer_name,s->name,s->name_len);
     client->peer_name_len=s->name_len;
     client->state=SOCK_CONNECTED;
@@ -301,15 +314,16 @@ static int connect_listener(unsigned slot,unsigned listener) {
 }
 int nas_unix_socket_connect_abstract(unsigned slot,const uint8_t *name,
                                     unsigned length) {
-    if(!socket_at(slot) || socket_at(slot)->state!=SOCK_NEW)return -EISCONN;
+    int rc=stream_connect_source(socket_at(slot));
+    if(rc)return rc;
     if(!name || !length || length>108 || name[0])return -EINVAL;
     return connect_listener(slot,abstract_lookup(name,length));
 }
 int nas_unix_socket_connect(unsigned slot,const struct nas_vfs_path *target) {
-    if(!socket_at(slot) || socket_at(slot)->state!=SOCK_NEW)
-        return -EISCONN;
+    int rc=stream_connect_source(socket_at(slot));
+    if(rc)return rc;
     struct nas_fs_node node={0};
-    int rc=nas_vfs_path_node(target,&node);
+    rc=nas_vfs_path_node(target,&node);
     if(rc)return rc;
     if((node.mode&0170000U)!=0140000U)return -ECONNREFUSED;
     unsigned listener=NAS_OPEN_FILE_LIMIT;

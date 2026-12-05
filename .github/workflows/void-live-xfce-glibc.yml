@@ -388,6 +388,9 @@ jobs:
         with:
           path: build/void-xfce/x86_64-glibc/void-live-x86_64-20250202-xfce.iso
           key: naseed-void-x86_64-glibc-20250202-xfce-v1
+      - name: Check passive X11 backdrop records and WM regression
+        run: |
+          go test tests/void-x11-window-probe.go tests/void-x11-window-probe-stage_test.go tests/void-x11-backdrop-stage_test.go
       - name: Check staging scripts before running full guest
         run: |
           bash -n tests/void-live-xfce.sh
