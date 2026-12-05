@@ -32,18 +32,20 @@ jobs:
             python3 python3-pexpect cpio xorriso qemu-system-x86 qemu-system-arm qemu-system-misc \
             qemu-system-gui qemu-user-static binfmt-support qemu-efi-aarch64 qemu-efi-riscv64 \
             ipxe-qemu ovmf dosfstools mtools e2fsprogs fdisk openssl libvirglrenderer1 \
-            libegl1 libgl1-mesa-dri libgl1 xvfb xauth x11-apps imagemagick
+            libegl1 libgl1-mesa-dri libgl1 xvfb xauth x11-apps x11-utils imagemagick
           sudo update-binfmts --enable
           rustup toolchain install nightly-2026-11-13 --profile minimal \
             --component rust-src --target ${{ matrix.rust_target }}
       - name: Syntax validation
         run: |
+          command -v xwininfo
           sh -n tests/full-alpine-install.sh
           sh -n tests/full-alpine-rootfs.sh
           sh tests/naseed-uts-release-contract.sh
           sh tests/alpine-drm-capability-contract.sh
           python3 tests/full-alpine-riscv-frontend-contract.py
           sh tests/full-alpine-riscv-defaults-ab-contract.sh
+          python3 tests/full-alpine-desktop-components-contract.py
           python3 -m py_compile tests/full-alpine-boot.py tests/full-alpine-dac-probe.py tests/full-alpine-devtmpfs-probe.py tests/full-alpine-kobject-probe.py
       - name: Install original Alpine with official APK hooks, boot and use real rootfs twice
         env:

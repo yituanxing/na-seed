@@ -32,6 +32,13 @@ int nas_vfs_path_root(struct nas_vfs_path *out) {
     *out=(struct nas_vfs_path){.dentry=fake_dentry};
     return 0;
 }
+int nas_vfs_path_root_in_view(struct nas_vfs_mount_view *view,
+                              struct nas_vfs_path *out) {
+    /* This isolated descriptor fixture has no captured mount view. Any
+     * scoped lookup in it is a regression, not a synthetic success. */
+    assert(!view);
+    return nas_vfs_path_root(out);
+}
 int nas_vfs_path_get(const struct nas_vfs_path *in,struct nas_vfs_path *out) {
     *out=*in;
     return 0;

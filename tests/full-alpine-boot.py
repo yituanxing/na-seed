@@ -601,8 +601,8 @@ with log.open("w") as output:
                     # the actual SDL client, after all original pixel gates.
                     if riscv_stock_xfce:
                         run(x11_env + "timeout 85 python3 "
-                            "/usr/local/share/naseed/x11-pixel-probe.py --desktop-components'",
-                            "STOCK_XFCE_COMPONENT_REGIONS", 110)
+                            "/usr/local/share/naseed/x11-pixel-probe.py --desktop-components "
+                            "--component-tree-timeout 30'", "STOCK_XFCE_COMPONENT_REGIONS", 110)
                     else:
                         run(x11_probe + " --desktop-components'",
                             "STOCK_XFCE_COMPONENT_REGIONS", 45)

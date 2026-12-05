@@ -183,9 +183,9 @@ def known_clients(tree, max_per_role=3):
     return found
 
 
-def xwininfo(*args):
+def xwininfo(*args, timeout=4):
     result = subprocess.run(["xwininfo", *args], text=True, capture_output=True,
-                            timeout=4, env={**os.environ, "LC_ALL": "C"})
+                            timeout=timeout, env={**os.environ, "LC_ALL": "C"})
     return result.stdout if not result.returncode else ""
 
 
@@ -353,7 +353,7 @@ def component_regions(screen, stack, candidates):
     return {"version": 1, "size": screen, "roles": result}
 
 
-def desktop_components(lib, display, root, screen):
+def desktop_components(lib, display, root, screen, tree_timeout=4):
     """Observe only existing guest windows, never map/raise/paint any."""
     ptr, num, integer = c.c_void_p, c.c_ulong, c.c_int
 
@@ -416,7 +416,7 @@ def desktop_components(lib, display, root, screen):
         border = value.border_width if include_border else 0
         return (x-border, y-border, x+value.width+border, y+value.height+border)
 
-    listing = xwininfo("-root", "-tree")
+    listing = xwininfo("-root", "-tree", timeout=tree_timeout)
     if not listing:
         raise ValueError("cannot identify desktop clients")
     roles = known_clients(listing, max_per_role=8)
@@ -553,7 +553,7 @@ def sample_core_roundtrips(lib, display):
 
 def probe(lib, wm_stage=False, wm_resources=False, require_uncomposited=False,
           require_composited=False, offscreen=False, client_pixmaps=False, core_rtt=False,
-          components=False):
+          components=False, component_tree_timeout=4):
     def api(name, result, *args):
         fn = getattr(lib, name)
         fn.restype = result
@@ -584,7 +584,8 @@ def probe(lib, wm_stage=False, wm_resources=False, require_uncomposited=False,
             if size != (800, 600):
                 raise SystemExit(f"X11_DESKTOP_COMPONENTS_UNAVAILABLE dimensions={size}")
             try:
-                evidence = desktop_components(lib, display, root_window(display, screen), size)
+                evidence = desktop_components(lib, display, root_window(display, screen),
+                                              size, component_tree_timeout)
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 raise SystemExit(f"X11_DESKTOP_COMPONENTS_UNAVAILABLE {exc}") from exc
             print(COMPONENT_MARK + json.dumps(evidence, separators=(",", ":")), flush=True)
@@ -686,7 +687,11 @@ if __name__ == "__main__":
     modes.add_argument("--desktop-components-host", nargs=2,
                        metavar=("GUEST_SERIAL", "MAPPED_QEMU_XWD"),
                        help="verify those regions in one exact mapped SDL screenshot")
+    parser.add_argument("--component-tree-timeout", type=int, choices=(4, 30), default=4,
+                        help="bounded xwininfo request budget for the guest component probe")
     args = parser.parse_args()
+    if args.component_tree_timeout != 4 and not args.desktop_components:
+        parser.error("--component-tree-timeout applies only to guest --desktop-components")
     if args.desktop_components_host:
         try:
             ok = run_host_components(*args.desktop_components_host)
@@ -698,7 +703,8 @@ if __name__ == "__main__":
                    require_uncomposited=args.require_uncomposited,
                    require_composited=args.require_composited, offscreen=args.offscreen,
                    client_pixmaps=args.client_pixmaps, core_rtt=args.core_rtt,
-                   components=args.desktop_components)
+                   components=args.desktop_components,
+                   component_tree_timeout=args.component_tree_timeout)
     if result is not None:
         w, h, samples, colors, nonblack = result
         print(f"X11_ROOT_DRAWABLE size={w}x{h} samples={samples} "

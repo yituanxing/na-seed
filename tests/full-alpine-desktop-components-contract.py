@@ -65,4 +65,14 @@ except ValueError:
     pass
 else:
     raise AssertionError("overlapping samples accepted")
+# Verify the actual read-only X tool receives the exact bounded budget.
+from unittest.mock import patch
+with patch.object(probe.subprocess, "run") as run:
+    run.return_value.returncode = 0
+    run.return_value.stdout = "authentic-tree"
+    assert probe.xwininfo("-root", "-tree") == "authentic-tree"
+    assert run.call_args.kwargs["timeout"] == 4
+    assert probe.xwininfo("-root", "-tree", timeout=30) == "authentic-tree"
+    assert run.call_args.kwargs["timeout"] == 30
+    assert run.call_args.args[0] == ["xwininfo", "-root", "-tree"]
 print("ALPINE_DESKTOP_COMPONENTS_CONTRACT_PASS")
