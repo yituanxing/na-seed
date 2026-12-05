@@ -270,6 +270,14 @@ void nas_vfs_mount_view_put(struct nas_vfs_mount_view *view);
  * their inode leases. No provider, read-only flag, or propagation is changed. */
 int nas_vfs_mount_view_hide_leaf(struct nas_vfs_mount_view *view,
                                  const struct nas_vfs_path *root);
+/* Paired internal provider registration. A private read-only attachment
+ * is anchored to a currently visible directory over immutable underlay;
+ * it retains the view until exact-id unregister. No Linux ABI is exposed. */
+int nas_vfs_mount_view_register_private(struct nas_vfs_mount_view *view,
+                const struct nas_vfs_path *target,
+                const struct nas_vfs_mount *registration,uint64_t *id);
+int nas_vfs_mount_view_unregister_private(struct nas_vfs_mount_view *view,
+                 const struct nas_vfs_mount *registration,uint64_t id);
 int nas_vfs_mount_view_snapshot(const struct nas_vfs_mount_view *view,
                               unsigned ordinal,
                               struct nas_vfs_mount_snapshot *out);
@@ -303,6 +311,12 @@ int nas_vfs_unregister_mount(const struct nas_vfs_mount *mount);
 int nas_vfs_mount_tmpfs(const char *target,const char *source,
                         uint32_t mode,bool read_only,uint64_t max_pages,
                         uint64_t max_inodes,bool strict_atime);
+/* The caller owns the returned nonzero receipt and must pair it with
+ * detach. A busy detach preserves the receipt and all provider ownership. */
+int nas_vfs_mount_private_tmpfs(struct nas_vfs_mount_view *view,
+                 const struct nas_vfs_path *target,uint32_t mode,
+                 uint64_t max_pages,uint64_t max_inodes,uint64_t *receipt);
+int nas_vfs_umount_private_tmpfs(uint64_t receipt);
 int nas_vfs_umount_tmpfs(const char *target);
 /* After every userspace Task has exited, unmount runtime tmpfs attachments
  * deepest-first before detaching bootstrap pseudo mounts and the ext4 root.

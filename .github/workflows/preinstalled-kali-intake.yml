@@ -83,6 +83,11 @@ jobs:
         run: |
           cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -I kernel tests/vfs-mount-view-namei-contract.c -o /tmp/naseed-vfs-mount-namei
           /tmp/naseed-vfs-mount-namei
+      - name: Verify namespace-private tmpfs ownership and teardown
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -I kernel \
+            tests/vfs-private-tmpfs-contract.c kernel/tmpfs.c kernel/fs/tmp_namespace.c kernel/bootfs.c -o /tmp/naseed-private-tmpfs
+          /tmp/naseed-private-tmpfs
       - name: Audit official installed Kali 2026.3 Xfce QCOW2
         run: |
           bash -n tests/preinstalled-kali-image-intake.sh

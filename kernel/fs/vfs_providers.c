@@ -494,13 +494,16 @@ static struct runtime_tmpfs {
     char target[256];
     char source[64];
     struct nas_tmp_file *root;
+    struct nas_vfs_mount_view *view; /* leased until exact VFS unregister */
+    uint64_t private_receipt;
     bool used;
 } runtime_tmpfs[NAS_RUNTIME_TMPFS_MAX];
 
 static int mount_tmpfs(const char *target,const char *source,
                         uint32_t mode,bool read_only,uint64_t max_pages,
                         uint64_t max_inodes,bool strict_atime,
-                        bool bootstrap) {
+                        bool bootstrap,struct nas_vfs_mount_view *view,
+                        const struct nas_vfs_path *covered,uint64_t *receipt) {
     if(!target || !source || !source[0] ||
        strlen(target)>=sizeof(runtime_tmpfs[0].target) ||
        strlen(source)>=sizeof(runtime_tmpfs[0].source) ||
@@ -525,7 +528,10 @@ static int mount_tmpfs(const char *target,const char *source,
         .private_data=root,.source_label=entry->source,
         .allow_missing_mountpoint=bootstrap,.read_only=read_only
     };
-    int rc=nas_vfs_register_mount(&entry->mount);
+    uint64_t id=0;
+    int rc=view ? nas_vfs_mount_view_register_private(
+                        view,covered,&entry->mount,&id) :
+                  nas_vfs_register_mount(&entry->mount);
     if(rc) {
         root->is_mount_root=false;
         tmp_inode_unlink(root);
@@ -533,6 +539,9 @@ static int mount_tmpfs(const char *target,const char *source,
         return rc;
     }
     entry->used=true;
+    entry->view=view;
+    entry->private_receipt=id;
+    if(receipt)*receipt=id;
     return 0;
 }
 
@@ -540,7 +549,20 @@ int nas_vfs_mount_tmpfs(const char *target,const char *source,
                         uint32_t mode,bool read_only,uint64_t max_pages,
                         uint64_t max_inodes,bool strict_atime) {
     return mount_tmpfs(target,source,mode,read_only,max_pages,max_inodes,
-                       strict_atime,false);
+                       strict_atime,false,NULL,NULL,NULL);
+}
+int nas_vfs_mount_private_tmpfs(struct nas_vfs_mount_view *view,
+                 const struct nas_vfs_path *target,uint32_t mode,
+                 uint64_t max_pages,uint64_t max_inodes,uint64_t *receipt) {
+    if(!receipt)return -EINVAL;
+    *receipt=0;
+    if(!view || !target)return -EINVAL;
+    if(target->view!=view)return -EXDEV;
+    char path[256];
+    int rc=nas_vfs_path_string(target,path);
+    if(rc)return rc;
+    return mount_tmpfs(path,"tmpfs",mode,true,max_pages,max_inodes,
+                       false,false,view,target,receipt);
 }
 static int detach_runtime_tmpfs(struct runtime_tmpfs *entry) {
     int rc=nas_vfs_unregister_mount(&entry->mount);
@@ -549,6 +571,30 @@ static int detach_runtime_tmpfs(struct runtime_tmpfs *entry) {
     if(rc)return rc; /* This would violate a VFS ownership invariant. */
     *entry=(struct runtime_tmpfs){0};
     return 0;
+}
+int nas_vfs_umount_private_tmpfs(uint64_t receipt) {
+    if(!receipt)return -EINVAL;
+    for(unsigned i=0;i<NAS_RUNTIME_TMPFS_MAX;i++) {
+        struct runtime_tmpfs *entry=&runtime_tmpfs[i];
+        if(!entry->used || entry->private_receipt!=receipt)
+            continue;
+        if(entry->view) {
+            int rc=nas_vfs_mount_view_unregister_private(
+                        entry->view,&entry->mount,receipt);
+            if(rc)return rc;
+            /* This may have released the final view owner. Keep the
+             * receipt/provider only; never dereference that view again,
+             * including on a later provider-destroy retry. */
+            entry->view=NULL;
+        }
+        /* No Path/node references can remain; the mount was RO from its
+         * first publication. Its provider root/quota are receipt-owned. */
+        int rc=tmp_destroy_mount_root(entry->root);
+        if(rc)return rc;
+        *entry=(struct runtime_tmpfs){0};
+        return 0;
+    }
+    return -ENOENT;
 }
 int nas_vfs_umount_tmpfs(const char *target) {
     if(!target)return -EINVAL;
@@ -561,7 +607,7 @@ int nas_vfs_umount_tmpfs(const char *target) {
     if(rc)return rc;
     for(unsigned i=0;i<NAS_RUNTIME_TMPFS_MAX;i++) {
         struct runtime_tmpfs *entry=&runtime_tmpfs[i];
-        if(entry->used && registered==&entry->mount)
+        if(entry->used && !entry->private_receipt && registered==&entry->mount)
             return detach_runtime_tmpfs(entry);
     }
     return -EINVAL;
@@ -580,7 +626,7 @@ int nas_vfs_shutdown_runtime_tmpfs(void) {
         size_t deepest=0;
         for(unsigned i=0;i<NAS_RUNTIME_TMPFS_MAX;i++) {
             struct runtime_tmpfs *entry=&runtime_tmpfs[i];
-            if(!entry->used)continue;
+            if(!entry->used || entry->private_receipt)continue;
             size_t depth=strlen(entry->target);
             if(!selected || depth>deepest) {
                 selected=entry;
@@ -594,7 +640,7 @@ int nas_vfs_shutdown_runtime_tmpfs(void) {
         if(rc)return rc;
     }
     for(unsigned i=0;i<NAS_RUNTIME_TMPFS_MAX;i++)
-        if(runtime_tmpfs[i].used)return -EBUSY;
+        if(runtime_tmpfs[i].used && !runtime_tmpfs[i].private_receipt)return -EBUSY;
     return 0;
 }
 static void proc_fill(struct nas_proc_node p,struct nas_fs_node *out) {
@@ -2064,7 +2110,8 @@ int nas_vfs_register_pseudo_mounts(void) {
      * The external root's /tmp is a normal sticky temporary directory. */
     uint64_t limit=nas_managed_frames()/2U;
     if(!limit)limit=1;
-    rc=mount_tmpfs("/tmp","tmpfs",01777U,false,limit,limit,false,true);
+    rc=mount_tmpfs("/tmp","tmpfs",01777U,false,limit,limit,false,
+                    true,NULL,NULL,NULL);
     if(rc)goto rollback;
     external_pseudos_mounted=true;
     return 0;

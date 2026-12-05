@@ -237,6 +237,8 @@ struct mount_slot {
      * attachment lifetime. Its registration pointer is only an unmount
      * token. Slots are never relocated or compacted. */
     bool used;
+    /* Live backend identity, but visible solely in the receipt's view. */
+    bool private_attachment;
     const struct nas_vfs_mount *registration;
     struct nas_vfs_mount superblock;
     char path[256];
@@ -295,7 +297,7 @@ struct mount_view_member {
 };
 struct nas_vfs_mount_view {
     uint32_t refs;
-    unsigned count;
+    unsigned count,capacity;
     struct mount_view_member members[];
 };
 /* Namespace-visible traversal is separate from provider-slot liveness.
@@ -312,7 +314,7 @@ static const struct mount_slot *next_visible_attachment(
     }
     while(*cursor<mount_slots) {
         const struct mount_slot *slot=mount_slot_at((*cursor)++);
-        if(slot->used)return slot;
+        if(slot->used && !slot->private_attachment)return slot;
     }
     return NULL;
 }
@@ -412,7 +414,8 @@ int nas_vfs_register_mount(const struct nas_vfs_mount *mount) {
             /* One registration token owns at most one live mount, even if
              * its caller later mutates the borrowed source descriptor. */
             if(mount_slot_at(i)->registration==mount ||
-               !strcmp(mount_slot_at(i)->path,mount->mountpoint))return -EEXIST;
+               (!mount_slot_at(i)->private_attachment &&
+                !strcmp(mount_slot_at(i)->path,mount->mountpoint)))return -EEXIST;
         } else if(slot==mount_slots)slot=i;
     }
     if(slot==mount_slots && mount_slots>=NAS_VFS_MOUNT_MAX)return -ENOSPC;
@@ -569,7 +572,8 @@ int nas_vfs_create_anonymous(const struct nas_vfs_type *type,uint64_t mode,
     bool found_mount=false;
     for(unsigned i=0;i<mount_slots;i++) {
         const struct mount_slot *slot=mount_slot_at(i);
-        if(!slot->used || slot->superblock.type!=type)continue;
+        if(!slot->used || slot->private_attachment ||
+           slot->superblock.type!=type)continue;
         found_mount=true;
         if(slot->superblock.read_only || type->read_only)continue;
         if(slot->open_refs==UINT32_MAX)return -EMFILE;
@@ -651,16 +655,18 @@ int nas_vfs_mount_view_capture(struct nas_vfs_mount_view **out) {
     ensure_defaults();
     /* Registry and heap obey the single-CPU, process-context VFS rule.
      * Bound allocation by slot capacity; retain only actual members. */
-    const unsigned capacity=mount_slots;
+    unsigned capacity=mount_slots+NAS_VFS_MOUNT_CHUNK_SIZE;
+    if(capacity>NAS_VFS_MOUNT_MAX)capacity=NAS_VFS_MOUNT_MAX;
     struct nas_vfs_mount_view *view=nas_heap_alloc(
         sizeof(*view)+(size_t)capacity*sizeof(*view->members));
     if(!view)return -ENOMEM;
     view->refs=1;
     view->count=0;
+    view->capacity=capacity;
     int rc=0;
-    for(unsigned i=0;i<capacity;i++) {
+    for(unsigned i=0;i<mount_slots;i++) {
         struct mount_slot *slot=mount_slot_at(i);
-        if(!slot->used)continue;
+        if(!slot->used || slot->private_attachment)continue;
         if(!slot->device_id) {rc=-ESTALE;break;}
         if(slot->view_refs==UINT32_MAX) {rc=-EMFILE;break;}
         ++slot->view_refs;
@@ -1550,7 +1556,8 @@ static bool mounted_child(const struct nas_vfs_path *parent,
                           const char *name) {
     for(unsigned i=0;i<mount_slots;i++) {
         const struct mount_slot *slot=mount_slot_at(i);
-        if(slot->used && slot->parent_path.dentry==parent->dentry &&
+        if(slot->used && !slot->private_attachment &&
+           slot->parent_path.dentry==parent->dentry &&
            !strcmp(slot->covered_name,name))return true;
     }
     return false;
@@ -1558,7 +1565,7 @@ static bool mounted_child(const struct nas_vfs_path *parent,
 static bool ancestor_of_mounted_child(const struct nas_vfs_path *path) {
     for(unsigned i=0;i<mount_slots;i++) {
         const struct mount_slot *slot=mount_slot_at(i);
-        if(slot->used && slot->parent_path.dentry &&
+        if(slot->used && !slot->private_attachment && slot->parent_path.dentry &&
            dentry_contains(path->dentry,slot->parent_path.dentry))
             return true;
     }
@@ -2374,7 +2381,7 @@ int nas_vfs_sync_all(void) {
     ensure_defaults();
     int first_error=0;
     for(unsigned i=0;i<mount_slots;i++) {
-        if(!mount_slot_at(i)->used)continue;
+        if(!mount_slot_at(i)->used || mount_slot_at(i)->private_attachment)continue;
         const struct nas_vfs_mount *mounted=&mount_slot_at(i)->superblock;
         if(mounted->read_only || mounted->type->read_only)continue;
         struct nas_fs_node root={0};
@@ -2583,7 +2590,8 @@ int nas_vfs_mount_view_hide_leaf(struct nas_vfs_mount_view *view,
     struct mount_slot *slot=view->members[at].slot;
     /* A scope's bootstrap roots and permanent infrastructure are not
      * hideable. Dropping a parent would leave a disconnected member. */
-    if(slot->superblock.permanent || !mount_parent_inode(slot))
+    if(slot->private_attachment || slot->superblock.permanent ||
+       !mount_parent_inode(slot))
         return -EBUSY;
     uint64_t id=0;
     bool is_root=false;
@@ -2607,18 +2615,124 @@ int nas_vfs_mount_view_hide_leaf(struct nas_vfs_mount_view *view,
     return 0;
 }
 
+/* Internal provider registration only. A private attachment keeps backend
+ * identity in the same stable registry, but participates exclusively in
+ * its receipt's view membership. Its Dentry anchors do NOT own that view. */
+int nas_vfs_mount_view_register_private(struct nas_vfs_mount_view *view,
+                const struct nas_vfs_path *target,
+                const struct nas_vfs_mount *registration,uint64_t *id) {
+    if(!id)return -EINVAL;
+    *id=0;
+    if(!view || !target || !target->dentry || !registration ||
+       !registration->type || !registration->type->root ||
+       !registration->type->lookup_child || !registration->type->name ||
+       !registration->read_only || registration->permanent ||
+       registration->fallback_on_miss || registration->allow_missing_mountpoint ||
+       registration->worker_io)return -EINVAL;
+    if(target->view!=view)return -EXDEV;
+    struct nas_fs_node covered;
+    int rc=nas_vfs_path_node(target,&covered);
+    if(rc)return rc;
+    if(!covered.is_dir)return -ENOTDIR;
+    struct nas_vfs_dentry *parent=target->dentry->parent;
+    if(!parent)return -EBUSY;
+    if(!parent->node.filesystem->read_only || covered.mount!=parent->node.mount ||
+       covered.mount_id!=parent->node.mount_id)return -EOPNOTSUPP;
+    /* No mutable shared-underlay target until rename/unlink across
+     * namespaces get explicit semantics. RO here means provider intrinsic. */
+    for(struct nas_vfs_dentry *d=target->dentry;d;d=d->parent)
+        if(d->detached)return -ENOENT;
+    bool parent_visible=false;
+    unsigned cursor=0;
+    const struct mount_slot *visible;
+    while((visible=next_visible_attachment(view,&cursor))) {
+        if(&visible->superblock==parent->node.mount &&
+           visible->device_id==parent->node.mount_id)parent_visible=true;
+        if(visible->parent_path.dentry==parent &&
+           !strcmp(visible->covered_name,target->dentry->name))return -EEXIST;
+        /* The narrow attach case cannot strand inherited ordinary
+         * child mounts behind this overlay. Preserve their namei and
+         * mountinfo connectivity until real stacking/reparenting exists. */
+        if(visible->parent_path.dentry &&
+           dentry_contains(target->dentry,visible->parent_path.dentry))
+            return -EBUSY;
+    }
+    if(!parent_visible)return -ENOENT;
+    char path[256];
+    rc=nas_vfs_path_string(target,path);
+    if(rc)return rc;
+    if(!canonical_mountpoint(registration->mountpoint) ||
+       strcmp(path,registration->mountpoint))return -EINVAL;
+    /* A held directory in a covered ancestor is a valid File anchor,
+     * but not a currently reachable namespace mount target. */
+    struct nas_vfs_path present={0};
+    rc=nas_fs_lookup_path_in_view(view,NULL,NULL,path,true,&present);
+    if(rc)return rc;
+    bool same=present.dentry==target->dentry;
+    rc=nas_vfs_path_put(&present);
+    if(rc)return rc;
+    if(!same)return -ESTALE;
+    const char *source=registration->source_label ?
+                       registration->source_label : registration->type->name;
+    if(strlen(source)>=sizeof(((struct mount_slot *)0)->source_label))
+        return -ENAMETOOLONG;
+    if(view->count==view->capacity || next_device_id==UINT64_MAX)return -ENOSPC;
+    unsigned at=mount_slots;
+    struct mount_slot *parent_slot=NULL;
+    for(unsigned i=0;i<mount_slots;i++) {
+        struct mount_slot *s=mount_slot_at(i);
+        if(!s->used && at==mount_slots)at=i;
+        if(!s->used)continue;
+        if(s->registration==registration)return -EEXIST;
+        if(&s->superblock==parent->node.mount &&
+           s->device_id==parent->node.mount_id)parent_slot=s;
+    }
+    if(!parent_slot)return -ESTALE;
+    if(parent_slot->child_refs==UINT32_MAX)return -EMFILE;
+    if(at==mount_slots) {
+        rc=grow_mount_slots();
+        if(rc)return rc;
+    }
+    rc=nas_vfs_mount_view_get(view); /* private registration owns this lease */
+    if(rc)return rc;
+    rc=dentry_ref(parent);
+    if(rc) {
+        nas_vfs_mount_view_put(view);
+        return rc;
+    }
+    rc=dentry_ref(target->dentry);
+    if(rc) {
+        (void)dentry_put(parent);
+        nas_vfs_mount_view_put(view);
+        return rc;
+    }
+    struct mount_slot *slot=mount_slot_at(at);
+    *slot=(struct mount_slot){
+        .private_attachment=true,.registration=registration,
+        .superblock=*registration,.device_id=next_device_id++,.view_refs=1,
+        .parent_path={.dentry=parent,.mount=parent->node.mount,
+                      .mount_id=parent->node.mount_id},
+        .covered_path={.dentry=target->dentry,.mount=covered.mount,
+                       .mount_id=covered.mount_id}
+    };
+    memcpy(slot->path,path,strlen(path)+1);
+    memcpy(slot->covered_name,target->dentry->name,strlen(target->dentry->name)+1);
+    memcpy(slot->source_label,source,strlen(source)+1);
+    slot->superblock.mountpoint=slot->path;
+    slot->superblock.source_label=slot->source_label;
+    ++parent_slot->child_refs;
+    slot->used=true;
+    view->members[view->count++]=(struct mount_view_member){
+        .slot=slot,.incarnation=slot->device_id
+    };
+    *id=slot->device_id;
+    return 0;
+}
+
 /* Unmount by registration token, never by a mutable descriptor's path.
  * A stable internal slot is reclaimed only when all owned File references
  * and children are gone; other slots never move. */
-int nas_vfs_unregister_mount(const struct nas_vfs_mount *registration) {
-    if(!registration)return -EINVAL;
-    ensure_defaults();
-    unsigned at=mount_slots;
-    for(unsigned i=0;i<mount_slots;i++)
-        if(mount_slot_at(i)->used && mount_slot_at(i)->registration==registration) {
-            at=i;break;
-        }
-    if(at==mount_slots)return -ENOENT;
+static int unregister_mount_slot(unsigned at) {
     if(mount_slot_at(at)->superblock.permanent || mount_slot_at(at)->open_refs ||
        mount_slot_at(at)->child_refs || mount_slot_at(at)->view_refs) {
 #ifdef NAS_ENABLE_M191_ALPINE_ROOT
@@ -2666,6 +2780,47 @@ int nas_vfs_unregister_mount(const struct nas_vfs_mount *registration) {
     if(parent_at!=mount_slots)--mount_slot_at(parent_at)->child_refs;
     (*mount_slot_at(at))=(struct mount_slot){0};
     return 0;
+}
+int nas_vfs_unregister_mount(const struct nas_vfs_mount *registration) {
+    if(!registration)return -EINVAL;
+    ensure_defaults();
+    for(unsigned i=0;i<mount_slots;i++) {
+        const struct mount_slot *s=mount_slot_at(i);
+        if(s->used && !s->private_attachment && s->registration==registration)
+            return unregister_mount_slot(i);
+    }
+    return -ENOENT;
+}
+int nas_vfs_mount_view_unregister_private(struct nas_vfs_mount_view *view,
+                 const struct nas_vfs_mount *registration,uint64_t id) {
+    if(!view || !registration || !id)return -EINVAL;
+    unsigned member=0;
+    for(;member<view->count;member++) {
+        const struct mount_view_member *m=&view->members[member];
+        struct mount_slot *slot=m->slot;
+        if(!slot->private_attachment || slot->registration!=registration ||
+           m->incarnation!=id || slot->device_id!=id)continue;
+        if(slot->open_refs || slot->child_refs)return -EBUSY;
+        if(slot->view_refs!=1)return -ESTALE;
+        unsigned at=0;
+        for(;at<mount_slots && mount_slot_at(at)!=slot;at++) {}
+        if(at==mount_slots)return -ESTALE;
+        /* Do not release/destroy the provider until the exact slot's
+         * real inode and child references are absent. The receipt holds
+         * the view through the transaction. */
+        slot->view_refs=0;
+        int rc=unregister_mount_slot(at);
+        if(rc) {
+            slot->view_refs=1;
+            return rc;
+        }
+        --view->count;
+        for(unsigned i=member;i<view->count;i++)view->members[i]=view->members[i+1];
+        view->members[view->count]=(struct mount_view_member){0};
+        nas_vfs_mount_view_put(view);
+        return 0;
+    }
+    return -ENOENT;
 }
 int nas_vfs_node_pin(const struct nas_fs_node *node) {
     if(!node || !node->filesystem || !node->mount ||
