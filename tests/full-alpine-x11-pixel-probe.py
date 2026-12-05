@@ -4,6 +4,7 @@ import ctypes as c
 import os
 import re
 import subprocess
+import time
 
 
 def dump_properties(target, properties):
@@ -280,8 +281,25 @@ def sample_existing_clients(lib, display, get_image, get_pixel, destroy_image):
         set_error(prior)
 
 
+def sample_core_roundtrips(lib, display):
+    # Read-only core opcode 43: no window, compositor, or pixel operations.
+    # Each call waits for a distinct server reply on this independent client.
+    focus = c.c_ulong()
+    revert = c.c_int()
+    get_focus = lib.XGetInputFocus
+    get_focus.restype = c.c_int
+    get_focus.argtypes = [c.c_void_p, c.POINTER(c.c_ulong), c.POINTER(c.c_int)]
+    for sample in range(1, 9):
+        started = time.monotonic_ns()
+        if not get_focus(display, c.byref(focus), c.byref(revert)):
+            raise SystemExit(f"X11_CORE_RPC_UNAVAILABLE sample={sample}")
+        elapsed = time.monotonic_ns() - started
+        print(f"X11_CORE_RPC sample={sample} start_ms={started // 1000000} "
+              f"elapsed_us={elapsed // 1000}", flush=True)
+
+
 def probe(lib, wm_stage=False, wm_resources=False, require_uncomposited=False,
-          require_composited=False, offscreen=False, client_pixmaps=False):
+          require_composited=False, offscreen=False, client_pixmaps=False, core_rtt=False):
     def api(name, result, *args):
         fn = getattr(lib, name)
         fn.restype = result
@@ -307,6 +325,9 @@ def probe(lib, wm_stage=False, wm_resources=False, require_uncomposited=False,
         raise SystemExit("X11_DRAWABLE_UNAVAILABLE: XOpenDisplay")
     try:
         screen = default_screen(display)
+        if core_rtt:
+            sample_core_roundtrips(lib, display)
+            return None
         if client_pixmaps:
             sample_existing_clients(lib, display, get_image, get_pixel, destroy_image)
             return None
@@ -395,12 +416,13 @@ if __name__ == "__main__":
                        help="verify the vblank comparison still has xfwm as compositor")
     modes.add_argument("--offscreen", action="store_true", help="test factual core/XRender pixmap pixels")
     modes.add_argument("--client-pixmaps", action="store_true", help="inspect genuine existing desktop client pixels")
+    modes.add_argument("--core-rtt", action="store_true", help="time eight read-only X11 round trips")
     args = parser.parse_args()
     result = probe(c.CDLL("libX11.so.6"), wm_stage=args.wm_stage,
                    wm_resources=args.wm_resources,
                    require_uncomposited=args.require_uncomposited,
                    require_composited=args.require_composited, offscreen=args.offscreen,
-                   client_pixmaps=args.client_pixmaps)
+                   client_pixmaps=args.client_pixmaps, core_rtt=args.core_rtt)
     if result is not None:
         w, h, samples, colors, nonblack = result
         print(f"X11_ROOT_DRAWABLE size={w}x{h} samples={samples} "

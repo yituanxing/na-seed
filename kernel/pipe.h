@@ -73,6 +73,11 @@ int64_t nas_socket_write_amount(unsigned slot, uint64_t requested, bool nonblock
 void nas_pipe_write_byte(unsigned slot, unsigned offset, uint8_t value);
 void nas_pipe_write_commit(unsigned slot, unsigned count);
 
+#ifdef NAS_DIAG_ALPINE_XFWM_WAIT
+void nas_pipe_diag_alpine_x11_begin(unsigned client,unsigned server);
+void nas_pipe_diag_alpine_x11_sample(unsigned client);
+#endif
+
 /* Read-only diagnostic snapshot, not a public pipe object. */
 bool nas_pipe_snapshot(unsigned index, unsigned *bytes,
                        bool *readers, bool *writers);

@@ -77,6 +77,10 @@ jobs:
           cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -I kernel \
             tests/external-pseudo-shutdown-contract.c kernel/fs/cgroup_core.c kernel/fs/cgroup_task.c kernel/fs/cgroup2.c -o /tmp/naseed-external-pseudo
           /tmp/naseed-external-pseudo
+      - name: Verify opt-in X11 RPC framing through real pipe rings
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror -I kernel tests/alpine-x11-rpc-contract.c -o /tmp/naseed-alpine-x11-rpc
+          /tmp/naseed-alpine-x11-rpc
       - name: Validate offscreen probe against native Xorg protocol
         run: |
           set -euo pipefail
@@ -84,6 +88,8 @@ jobs:
           grep -F 'X11_OFFSCREEN_RESULT kind=core status=expected' /tmp/naseed-offscreen-control
           grep -F 'X11_OFFSCREEN_RESULT kind=xrender status=expected' /tmp/naseed-offscreen-control
           xvfb-run -a -s "-screen 0 128x96x24" python3 tests/full-alpine-x11-pixel-probe.py --client-pixmaps | tee /tmp/naseed-no-clients
+          xvfb-run -a -s "-screen 0 128x96x24" python3 tests/full-alpine-x11-pixel-probe.py --core-rtt | tee /tmp/naseed-x11-core-rtt
+          test "$(grep -Ec '^X11_CORE_RPC sample=[1-8] start_ms=[0-9]+ elapsed_us=[0-9]+$' /tmp/naseed-x11-core-rtt)" -eq 8
           grep -F 'X11_CLIENT_PIXMAP role=thunar status=no-known-window' /tmp/naseed-no-clients
       - name: Require a real KVM accelerator for the x86 timing comparison
         run: |

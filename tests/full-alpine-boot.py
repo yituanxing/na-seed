@@ -406,6 +406,11 @@ with log.open("w") as output:
                             " ".join(f'{role} "$(pidof {role})"' for role in roles),
                             "X11_XFCE_REAL_BUSES_ON_BLACK", 100, required=False)
                         run(elogind_stderr, "ALPINE_ELOGIND_ON_BLACK", 30, required=False)
+                    if fast_desktop and os.environ.get("NAS_DIAG_ALPINE_XFWM_WAIT") == "1":
+                        # After the verdict, on an independent authenticated
+                        # client; narrow whether all Xorg RPCs are slow.
+                        run(x11_probe + " --core-rtt'", "X11_CORE_RTT_ON_BLACK",
+                            38, required=False)
                     run(wm_check, "STOCK_XFCE_WM_ON_BLACK", 45, required=False)
                     run(x11_env + "timeout 12 xprop -root _NET_CURRENT_DESKTOP _NET_WORKAREA "
                         "_NET_NUMBER_OF_DESKTOPS _NET_CLIENT_LIST; "

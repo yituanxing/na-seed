@@ -87,6 +87,10 @@ jobs:
         run: |
           cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -I kernel tests/vfs-dentry-mutation-contract.c -o /tmp/naseed-vfs-exact-edges
           /tmp/naseed-vfs-exact-edges
+      - name: Check private mount projection from the pinned cover
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -I kernel tests/vfs-private-anchor-projection-contract.c -o /tmp/naseed-vfs-private-anchor
+          /tmp/naseed-vfs-private-anchor
       - name: Verify namespace-private tmpfs ownership and teardown
         run: |
           cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -I build/deps -I kernel \

@@ -88,6 +88,9 @@ static void trace_xfwm_x11_queue(const struct nas_task *task,unsigned slot,
      * path. Report the real mask for the same events as the parked watch. */
     nas_print("/client_revents=");
     nas_hex(nas_fs_poll_description_task(slot,events,task));
+#ifdef NAS_DIAG_ALPINE_XFWM_WAIT
+    nas_pipe_diag_alpine_x11_sample(slot);
+#endif
 }
 
 #ifdef NAS_DIAG_ALPINE_XFWM_WAIT

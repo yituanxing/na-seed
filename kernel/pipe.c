@@ -41,6 +41,10 @@ static struct nas_pipe *pipe_for_slot(unsigned slot, bool writing) {
     struct nas_pipe *pipe = &pipe_table[owner - 1];
     return pipe->used ? pipe : 0;
 }
+#ifdef NAS_DIAG_ALPINE_XFWM_WAIT
+#include "alpine_x11_diag.h"
+#endif
+
 /* Notify the actual peer descriptions, not the issuing task's fd number.
  * Named FIFOs may have multiple independently opened descriptions. */
 static void pipe_notify(const struct nas_pipe *pipe,bool writing){
@@ -266,6 +270,9 @@ bool nas_pipe_socket_write_shutdown(unsigned slot) {
 }
 void nas_pipe_release_description(unsigned slot) {
     if(slot>=NAS_OPEN_FILE_LIMIT)return;
+#ifdef NAS_DIAG_ALPINE_XFWM_WAIT
+    x11_forget(slot);
+#endif
     /* Forget both directions on final File close; half-close leaves its
      * peer end and buffered stream bytes alone until they can be consumed. */
     pipe_release_direction(slot,false);
@@ -310,6 +317,9 @@ uint8_t nas_pipe_read_byte(unsigned slot, unsigned offset) {
 void nas_pipe_read_commit(unsigned slot, unsigned count) {
     struct nas_pipe *pipe = pipe_for_slot(slot,false);
     if (!pipe) return;
+#ifdef NAS_DIAG_ALPINE_XFWM_WAIT
+    x11_read(pipe,slot,count);
+#endif
     pipe->head = (pipe->head + count) % pipe->capacity;
     pipe->count -= count;
     if(count)pipe_notify(pipe,true);
@@ -351,6 +361,9 @@ void nas_pipe_write_byte(unsigned slot, unsigned offset, uint8_t value) {
 void nas_pipe_write_commit(unsigned slot, unsigned count) {
     struct nas_pipe *pipe = pipe_for_slot(slot,true);
     if(pipe && count){
+#ifdef NAS_DIAG_ALPINE_XFWM_WAIT
+        x11_write(pipe,slot,count);
+#endif
         pipe->count += count;
         pipe_notify(pipe,false);
     }
