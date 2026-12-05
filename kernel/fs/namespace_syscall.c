@@ -42,8 +42,7 @@ void nas_fs_path_end(struct nas_fs_path_request *request) {
  * pathname entry points. The caller has already copied a complete pathname
  * into either inline or owned heap memory. */
 static int begin_anchored_path(uint64_t dirfd,
-                               struct nas_fs_path_request *request) {
-    int rc=nas_vfs_path_root(&request->root);
+                      struct nas_fs_path_request *request,int rc) {
     /* Original direct-ELF boots can have mounted children but no root
      * archive. Path namei has a rootless fallback; keep a NULL clamp only
      * for this precise case, never for a failed mounted lookup. */
@@ -84,12 +83,11 @@ int nas_fs_kernel_path_begin(uint64_t dirfd,const char *kernel_path,
         if(!request->pathname)return -ENOMEM;
     }
     memcpy(request->pathname,kernel_path,length+1);
-    return begin_anchored_path(dirfd,request);
+    return begin_anchored_path(dirfd,request,nas_vfs_path_root(&request->root));
 }
 
-int nas_fs_user_path_begin_empty(uint64_t dirfd,uint64_t user_pointer,
-                                 bool allow_empty,
-                                 struct nas_fs_path_request *request) {
+static int copy_user_path(uint64_t user_pointer,bool allow_empty,
+                          struct nas_fs_path_request *request) {
     if(!request)return -EINVAL;
     *request=(struct nas_fs_path_request){0};
     request->pathname=request->inline_path;
@@ -109,7 +107,14 @@ int nas_fs_user_path_begin_empty(uint64_t dirfd,uint64_t user_pointer,
         rc=-ENOENT;
     }
     if(rc) {nas_fs_path_end(request);return rc;}
-    return begin_anchored_path(dirfd,request);
+    return 0;
+}
+int nas_fs_user_path_begin_empty(uint64_t dirfd,uint64_t user_pointer,
+                                 bool allow_empty,
+                                 struct nas_fs_path_request *request) {
+    int rc=copy_user_path(user_pointer,allow_empty,request);
+    if(rc || !request->pathname[0])return rc; /* valid allow_empty */
+    return begin_anchored_path(dirfd,request,nas_vfs_path_root(&request->root));
 }
 int nas_fs_user_path_begin(uint64_t dirfd,uint64_t user_pointer,
                            struct nas_fs_path_request *request) {
@@ -447,6 +452,51 @@ static int mount_target(uint64_t pointer,char target[256]) {
     if(found.dentry && nas_vfs_path_put(&found))nas_fail("mount target ref");
     nas_fs_path_end(&request);
     return rc;
+}
+/* Scoped mount targets are File-owned identities, not procfd readlink
+ * spellings. In particular the magic-link walker checks its provider,
+ * exact view, and root ancestry before passing through the opened Path.
+ * The topology check below may look up its printable name only to reject
+ * ambiguous/hidden targets; it can never substitute a different Path.
+ * Private registration revalidates reachability again at publication. */
+int nas_fs_mount_target_in_view(uint64_t pointer,
+                    struct nas_vfs_mount_view *view,
+                    struct nas_vfs_path *target) {
+    if(!target)return -EINVAL;
+    *target=(struct nas_vfs_path){0};
+    if(!view)return -EINVAL;
+    if(!nas_current_task || TASK.mount_view!=view)return -EXDEV;
+    if(nas_dac_nonroot())return -EPERM;
+    struct nas_fs_path_request request;
+    int rc=copy_user_path(pointer,false,&request);
+    if(rc)return rc;
+    rc=begin_anchored_path((uint64_t)-100,&request,
+                            nas_vfs_path_root_in_view(view,&request.root));
+    if(rc)return rc;
+    struct nas_vfs_path exact={0},visible={0};
+    struct nas_fs_node node={0};
+    if(!request.root.dentry)rc=-ENOENT;
+    if(!rc)rc=nas_fs_lookup_path_in_view(view,
+                         request.start.dentry?&request.start:NULL,
+                         &request.root,request.pathname,true,&exact);
+    if(!rc)rc=nas_vfs_path_node(&exact,&node);
+    if(!rc && !node.is_dir)rc=-ENOTDIR;
+    if(!rc && !nas_vfs_path_beneath(&exact,&request.root))rc=-EXDEV;
+    /* Private registration currently accepts at most this projector's
+     * bounded absolute name. It is never passed to a mount as a target. */
+    char name[256];
+    if(!rc)rc=nas_vfs_path_string(&exact,name);
+    if(!rc)rc=nas_fs_lookup_path_in_view(view,NULL,&request.root,name,true,&visible);
+    if(!rc && (visible.dentry!=exact.dentry || visible.mount!=exact.mount ||
+               visible.mount_id!=exact.mount_id))rc=-ESTALE;
+    if(visible.dentry && nas_vfs_path_put(&visible))nas_fail("mount visible ref");
+    nas_fs_path_end(&request);
+    if(rc) {
+        if(exact.dentry && nas_vfs_path_put(&exact))nas_fail("mount exact ref");
+        return rc;
+    }
+    *target=exact;
+    return 0;
 }
 /* Values are enforced by the tmpfs superblock's actual data-page and inode
  * accounting, not discarded because OpenRC happens to request large limits.

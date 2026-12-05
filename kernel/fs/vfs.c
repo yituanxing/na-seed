@@ -238,7 +238,7 @@ struct mount_slot {
      * token. Slots are never relocated or compacted. */
     bool used;
     /* Live backend identity, but visible solely in the receipt's view. */
-    bool private_attachment;
+    bool private_attachment,private_disconnected;
     const struct nas_vfs_mount *registration;
     struct nas_vfs_mount superblock;
     char path[256];
@@ -311,7 +311,8 @@ static const struct mount_slot *next_visible_attachment(
     if(view) {
         while(*cursor<view->count) {
             const struct mount_view_member *member=&view->members[(*cursor)++];
-            if(member->slot->used && member->slot->device_id==member->incarnation)
+            if(member->slot->used && !member->slot->private_disconnected &&
+               member->slot->device_id==member->incarnation)
                 return member->slot;
         }
         return NULL;
@@ -325,10 +326,13 @@ static const struct mount_slot *next_visible_attachment(
 static bool private_write_target(const struct nas_vfs_mount_view *view,
                                   const struct nas_fs_node *node) {
     if(!view)return false;
-    unsigned cursor=0;
-    const struct mount_slot *slot;
-    while((slot=next_visible_attachment(view,&cursor))) {
-        if(!slot->private_attachment || slot->superblock.read_only ||
+    /* Disconnected mounts are not topology, but owned Paths in their
+     * private filesystem remain legal I/O and create anchors. */
+    for(unsigned i=0;i<view->count;i++) {
+        const struct mount_view_member *m=&view->members[i];
+        const struct mount_slot *slot=m->slot;
+        if(!slot->used || slot->device_id!=m->incarnation ||
+           !slot->private_attachment || slot->superblock.read_only ||
            slot->superblock.type->read_only)continue;
         if(!node || (&slot->superblock==node->mount &&
                      slot->device_id==node->mount_id))return true;
@@ -1002,7 +1006,7 @@ struct nas_vfs_dentry {
     struct nas_vfs_dentry *next,*parent,*hash_next;
     struct nas_fs_node node;
     unsigned refs;
-    bool detached;
+    bool detached,private_disconnected_root;
     char name[256]; /* '/' root or '/mnt' for direct-ELF rootless bootstrap */
 };
 static struct nas_vfs_dentry *dentry_live;
@@ -1126,7 +1130,8 @@ static int dentry_put(struct nas_vfs_dentry *entry) {
         while(*slot && *slot!=entry)slot=&(*slot)->next;
         if(!*slot)return -EIO;
         *slot=entry->next;
-        if(!entry->detached && !dentry_index_remove(entry) && !first_error)
+        if(!entry->detached && !entry->private_disconnected_root &&
+           !dentry_index_remove(entry) && !first_error)
             first_error=-EIO;
         struct nas_vfs_dentry *parent=entry->parent;
         int rc=nas_vfs_node_unpin(&entry->node);
@@ -1320,7 +1325,7 @@ int nas_vfs_path_string_buf(const struct nas_vfs_path *path,
      * a second pathname lookup nor memory proportional to depth. */
     size_t required=0;
     for(struct nas_vfs_dentry *d=path->dentry;d;d=d->parent) {
-        if(d->detached)return -ENOENT;
+        if(d->detached || d->private_disconnected_root)return -ENOENT;
         size_t length=strlen(d->name);
         if(!length)return -ESTALE;
         if(!d->parent && d->name[0]!='/')return -ESTALE;
@@ -1396,14 +1401,24 @@ int nas_vfs_path_parent(const struct nas_vfs_path *current,
     if(!node.is_dir)return -ENOTDIR;
     if(root_clamp && root_clamp->dentry) {
         /* A jailed root is a structural limit, not a printable prefix. */
-        if(!nas_vfs_path_beneath(current,root_clamp))return -EXDEV;
+        if(!nas_vfs_path_beneath(current,root_clamp)) {
+            /* A real namespace root may coexist with owned Paths in its
+             * disconnected tree. No logical parent can escape that tree.
+             * An explicit subtree/jail clamp still denies outside Paths. */
+            if(current->view!=root_clamp->view || root_clamp->dentry->parent ||
+               strcmp(root_clamp->dentry->name,"/"))return -EXDEV;
+            const struct nas_vfs_dentry *top=current->dentry;
+            while(top->parent)top=top->parent;
+            if(!top->private_disconnected_root)return -EXDEV;
+        }
         if(current->dentry==root_clamp->dentry)
             return nas_vfs_path_get(current,out);
     }
     struct nas_vfs_dentry *parent=current->dentry->parent;
     if(!parent) {
         /* '/' is its own parent; CPIO-less '/mnt' has no root to ascend. */
-        if(!strcmp(current->dentry->name,"/"))
+        if(current->dentry->private_disconnected_root ||
+           !strcmp(current->dentry->name,"/"))
             return nas_vfs_path_get(current,out);
         return -ENOENT;
     }
@@ -1531,14 +1546,6 @@ int nas_vfs_path_lookup_child_in_view(struct nas_vfs_mount_view *view,
     if(rc)return rc;
     return path_take_dentry(entry,view,out);
 }
-static bool private_cover_has_attachment(const struct nas_vfs_dentry *cover) {
-    for(unsigned i=0;i<mount_slots;i++) {
-        const struct mount_slot *slot=mount_slot_at(i);
-        if(slot->used && slot->private_attachment &&
-           slot->covered_path.dentry==cover)return true;
-    }
-    return false;
-}
 static struct nas_vfs_dentry *private_cover_root(const struct mount_slot *slot,
                                                 const struct nas_vfs_dentry *cover) {
     unsigned bucket=dentry_bucket(cover->parent,cover->name,slot->device_id);
@@ -1547,6 +1554,41 @@ static struct nas_vfs_dentry *private_cover_root(const struct mount_slot *slot,
            d->node.mount==&slot->superblock && d->node.mount_id==slot->device_id)
             return d;
     return NULL;
+}
+/* Foreign delete/overwrite is supported only for private leaf mounts.
+ * A child attachment needs a subtree-detach transaction, not merely a
+ * hidden parent, so detect it before the provider's irreversible call. */
+static bool private_cover_detachable(const struct nas_vfs_dentry *cover) {
+    for(unsigned i=0;i<mount_slots;i++) {
+        const struct mount_slot *s=mount_slot_at(i);
+        if(s->used && s->private_attachment && !s->private_disconnected &&
+           s->covered_path.dentry==cover &&
+           (s->child_refs || !mount_project_edge(s,NULL,NULL)))return false;
+    }
+    return true;
+}
+static void private_cover_disconnect(struct nas_vfs_dentry *cover) {
+    if(!cover)return;
+    for(unsigned i=0;i<mount_slots;i++) {
+        struct mount_slot *s=mount_slot_at(i);
+        if(!s->used || !s->private_attachment || s->private_disconnected ||
+           s->covered_path.dentry!=cover)continue;
+        if(s->child_refs)__builtin_trap();
+        struct nas_vfs_dentry *root=private_cover_root(s,cover);
+        /* Keep the receipt's exact membership and backend anchors. They
+         * will release the provider only once Files/Paths/VMAs have drained.
+         * The materialized root becomes a distinct anonymous tree, not an
+         * unlinked directory: its existing children remain traversable. */
+        s->private_disconnected=true;
+        if(root) {
+            struct nas_vfs_dentry *old=root->parent;
+            if(!dentry_index_remove(root))__builtin_trap();
+            root->parent=NULL;
+            root->private_disconnected_root=true;
+            /* The receipt still owns old, so this cannot finalize it. */
+            (void)dentry_put(old);
+        }
+    }
 }
 static void private_cover_rename_same_parent(struct nas_vfs_dentry *cover,
                                               const char *name) {
@@ -1661,6 +1703,7 @@ static void dentry_notice_rename(const struct nas_vfs_path *source,
                                  const struct nas_vfs_path *new_parent,
                                  const char *new_name) {
     struct nas_vfs_dentry *moved=source->dentry;
+    private_cover_disconnect(victim->dentry);
     dentry_detach(victim->dentry);
     if(moved->parent==new_parent->dentry)
         private_cover_rename_same_parent(moved,new_name);
@@ -1715,6 +1758,29 @@ static bool dentry_contains(const struct nas_vfs_dentry *ancestor,
 /* Mountpoints and ancestor directories containing mounted children must
  * never be mutated behind an active attachment.  The test is against the
  * same owned parent Dentry as mount registration, never an old spelling. */
+static bool mounted_private_child(const struct nas_vfs_path *parent,
+                                  const char *name) {
+    if(!parent || !parent->view || !parent->dentry || !name)return false;
+    unsigned cursor=0;
+    const struct mount_slot *slot;
+    while((slot=next_visible_attachment(parent->view,&cursor))) {
+        const struct nas_vfs_dentry *edge_parent;
+        const char *edge_name;
+        if(slot->private_attachment &&
+           mount_project_edge(slot,&edge_parent,&edge_name) &&
+           edge_parent==parent->dentry && !strcmp(edge_name,name))return true;
+    }
+    return false;
+}
+/* Keep the original scoped mutation gate for inaccessible directories;
+ * only an authorized task should distinguish a local private mount edge. */
+static bool local_private_mutation_busy(const struct nas_vfs_path *parent,
+                                        const char *name) {
+    if(!mounted_private_child(parent,name))return false;
+    struct nas_fs_node owner;
+    return !nas_vfs_path_node(parent,&owner) &&
+           !nas_dac_mode(&owner,NAS_DAC_WRITE|NAS_DAC_SEARCH);
+}
 static bool mounted_child(const struct nas_vfs_path *parent,
                           const char *name) {
     for(unsigned i=0;i<mount_slots;i++) {
@@ -1723,16 +1789,7 @@ static bool mounted_child(const struct nas_vfs_path *parent,
            slot->parent_path.dentry==parent->dentry &&
            !strcmp(slot->covered_name,name))return true;
     }
-    unsigned cursor=0;
-    const struct mount_slot *slot;
-    while(parent->view && (slot=next_visible_attachment(parent->view,&cursor))) {
-        const struct nas_vfs_dentry *edge_parent;
-        const char *edge_name;
-        if(slot->private_attachment &&
-           mount_project_edge(slot,&edge_parent,&edge_name) &&
-           edge_parent==parent->dentry && !strcmp(edge_name,name))return true;
-    }
-    return false;
+    return mounted_private_child(parent,name);
 }
 static bool ancestor_of_mounted_child(const struct nas_vfs_path *path) {
     for(unsigned i=0;i<mount_slots;i++) {
@@ -1918,6 +1975,7 @@ int nas_vfs_mkdir_child(const struct nas_vfs_path *parent,
 int nas_vfs_unlink_child(const struct nas_vfs_path *parent,
                          const char *leaf,uint64_t flags) {
     if(flags&~0x200ULL)return -EINVAL;
+    if(local_private_mutation_busy(parent,leaf))return -EBUSY;
     struct nas_fs_node owner;
     int rc=child_parent_node(parent,leaf,&owner);
     if(rc)return rc;
@@ -1925,7 +1983,7 @@ int nas_vfs_unlink_child(const struct nas_vfs_path *parent,
     struct nas_vfs_path victim={0};
     rc=child_exists(parent,leaf,&victim);
     if(rc)return rc;
-    if(ancestor_of_mounted_child(&victim)) {
+    if(ancestor_of_mounted_child(&victim) || !private_cover_detachable(victim.dentry)) {
         (void)nas_vfs_path_put(&victim);
         return -EBUSY;
     }
@@ -1945,6 +2003,7 @@ int nas_vfs_unlink_child(const struct nas_vfs_path *parent,
     else {
         rc=owner.filesystem->unlink(&owner,leaf,flags);
         if(!rc) {
+            private_cover_disconnect(victim.dentry);
             dentry_detach(victim.dentry);
             nas_inotify_emit_child(&owner,leaf,NAS_IN_DELETE,0,target.is_dir);
             if(target.is_dir || target.nlink<=1)nas_inotify_erase_node(&target);
@@ -1959,6 +2018,8 @@ int nas_vfs_rename_child_with_intent(const struct nas_vfs_path *old_parent,
                                      const char *new_name,uint64_t flags,
                                      bool new_trailing_slash) {
     if((flags&~3ULL) || flags==3ULL)return -EINVAL;
+    if(local_private_mutation_busy(old_parent,old_name) ||
+       local_private_mutation_busy(new_parent,new_name))return -EBUSY;
     struct nas_fs_node before,after;
     int rc=child_parent_node(old_parent,old_name,&before);
     if(rc)return rc;
@@ -2012,9 +2073,7 @@ int nas_vfs_rename_child_with_intent(const struct nas_vfs_path *old_parent,
             if(dropped && !rc)rc=dropped;
             goto finish;
         }
-        /* Moving a source attachment is supported here. Replacing a
-         * foreign cover needs its own disconnected-receipt transaction. */
-        if(!rc && flags!=2ULL && private_cover_has_attachment(target.dentry))
+        if(!rc && flags!=2ULL && !private_cover_detachable(target.dentry))
             rc=-EBUSY;
         if(!rc && flags!=2ULL && (victim.is_dir || victim.nlink<=1)) {
             overwritten=victim;

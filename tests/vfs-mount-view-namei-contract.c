@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include "../kernel/fs/vfs.c"
 #include "../kernel/fs/lookup.c"
+#include "../kernel/fs/namespace_syscall.c"
 
 static unsigned allocated,freed,erased;
 static bool fail_alloc;
@@ -12,6 +13,17 @@ static bool permit_resize_invalidate;
 static struct nas_vfs_dentry covered_parent;
 struct nas_task *nas_current_task;
 static struct nas_vfs_path magic_target;
+static int magic_error;
+struct nas_open_file nas_open_files[NAS_OPEN_FILE_LIMIT];
+int nas_user_read_cstr(uint64_t addr,char *dst,uint64_t cap) {
+    if(!addr)return -EFAULT;
+    const char *user=(const char *)(uintptr_t)addr;
+    if(strlen(user)>=cap)return -ENAMETOOLONG;
+    memcpy(dst,user,strlen(user)+1);
+    return 0;
+}
+void nas_print(const char *msg) { (void)msg; abort(); }
+void nas_arch_halt(void) { abort(); }
 static int root(const struct nas_vfs_mount *mount,struct nas_fs_node *out) {
     assert(mount && out);
     *out=(struct nas_fs_node){.ino=1,.is_dir=true,.mode=0040755};
@@ -20,6 +32,18 @@ static int root(const struct nas_vfs_mount *mount,struct nas_fs_node *out) {
 static int child_lookup(const struct nas_fs_node *node,const char *leaf,
                         struct nas_fs_node *out) {
     assert(node && leaf && out);
+    uint64_t dir=0;
+    if(node->ino==1 && !strcmp(leaf,"proc"))dir=31;
+    if(node->ino==31 && !strcmp(leaf,"self"))dir=32;
+    if(node->ino==32 && !strcmp(leaf,"fd"))dir=33;
+    if(dir) {
+        *out=(struct nas_fs_node){.ino=dir,.is_dir=true,.mode=0040755};
+        return 0;
+    }
+    if(node->ino==33 && !strcmp(leaf,"7")) {
+        *out=(struct nas_fs_node){.ino=22,.is_symlink=true,.mode=0120777};
+        return 0;
+    }
     if(!strcmp(leaf,"jump") || !strcmp(leaf,"magic")) {
         *out=(struct nas_fs_node){.ino=!strcmp(leaf,"jump")?21:22,
             .is_symlink=true,.mode=0120777};
@@ -57,6 +81,7 @@ static int read_jump(const struct nas_fs_node *node,char target[256]) {
 }
 static int follow_jump(const struct nas_fs_node *node,struct nas_vfs_path *out) {
     if(node->ino!=22)return -EOPNOTSUPP;
+    if(magic_error)return magic_error;
     return nas_vfs_path_get(&magic_target,out);
 }
 static int64_t read_regular(const struct nas_fs_node *node,uint64_t offset,
@@ -202,6 +227,54 @@ static void test_scoped_visibility(void) {
     assert(allocated-freed==retained);
 }
 
+static void test_mount_target_identity(void) {
+    const uint64_t pointer=(uintptr_t)"/proc/self/fd/7";
+    unsigned retained=allocated-freed;
+    assert(!nas_vfs_register_mount(&visible_leaf));
+    struct nas_vfs_mount_view *view=NULL,*peer=NULL;
+    assert(!nas_vfs_mount_view_capture(&view));
+    assert(!nas_vfs_mount_view_capture(&peer));
+    static struct nas_task task;
+    task.mount_view=view;
+    nas_current_task=&task;
+    struct nas_vfs_path exact={0};
+    assert(!nas_fs_lookup_path_in_view(view,NULL,NULL,"/child",true,&magic_target));
+    unsigned refs=view->refs;
+    assert(!nas_fs_mount_target_in_view(pointer,view,&exact));
+    assert(exact.dentry==magic_target.dentry && exact.view==view && view->refs==refs+1);
+    assert(!nas_vfs_path_put(&exact) && view->refs==refs);
+    assert(nas_fs_mount_target_in_view(pointer,peer,&exact)==-EXDEV && !exact.dentry);
+    task.credentials.euid=1;
+    assert(nas_fs_mount_target_in_view(pointer,view,&exact)==-EPERM && !exact.dentry);
+    task.credentials.euid=0;
+    assert(nas_fs_mount_target_in_view(0,view,&exact)==-EFAULT && !exact.dentry);
+    magic_error=-EACCES;
+    assert(nas_fs_mount_target_in_view(pointer,view,&exact)==-EACCES && !exact.dentry);
+    magic_error=0;
+    assert(!nas_vfs_mount_view_hide_leaf(view,&magic_target));
+    /* Hidden attachment still pins a valid Dentry. Its now-visible,
+     * same-spelled underlay must NOT become the mount target. */
+    assert(nas_fs_mount_target_in_view(pointer,view,&exact)==-ESTALE && !exact.dentry);
+    assert(view->refs==refs && !nas_vfs_path_put(&magic_target));
+    assert(!nas_fs_lookup_path_in_view(peer,NULL,NULL,"/child",true,&magic_target));
+    assert(nas_fs_mount_target_in_view(pointer,view,&exact)==-EXDEV && !exact.dentry);
+    assert(!nas_vfs_path_put(&magic_target));
+    assert(!nas_fs_lookup_path_in_view(view,NULL,NULL,"/jump",false,&magic_target));
+    assert(nas_fs_mount_target_in_view(pointer,view,&exact)==-ENOTDIR && !exact.dentry);
+    assert(!nas_vfs_path_put(&magic_target));
+    assert(!nas_fs_lookup_path_in_view(view,NULL,NULL,"/child",true,&magic_target));
+    dentry_detach(magic_target.dentry);
+    assert(nas_fs_mount_target_in_view(pointer,view,&exact)==-ENOENT && !exact.dentry);
+    assert(!nas_vfs_path_put(&magic_target));
+    assert(view->refs==1 && peer->refs==1);
+    nas_current_task=NULL;
+    task.mount_view=NULL;
+    nas_vfs_mount_view_put(view);
+    nas_vfs_mount_view_put(peer);
+    assert(!nas_vfs_unregister_mount(&visible_leaf));
+    assert(allocated-freed==retained);
+}
+
 int main(void) {
     defaults_ready=true;
     struct mount_slot *a=fixture(0,8,&alpha),*b=fixture(3,9,&bravo);
@@ -326,6 +399,7 @@ int main(void) {
     assert(nas_vfs_path_put(&q)==0 && nas_vfs_path_put(&cwd)==0);
     assert(nas_vfs_unregister_mount(&bravo)==0 && erased==1);
     test_scoped_visibility();
+    test_mount_target_identity();
     puts("VFS_MOUNT_VIEW_NAMEI_CONTRACT_PASS");
     return 0;
 }

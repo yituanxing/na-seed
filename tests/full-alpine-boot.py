@@ -19,6 +19,10 @@ xfwm_compositor = os.environ.get("NAS_ALPINE_XFWM_COMPOSITOR", "stock")
 if xfwm_compositor not in ("stock", "off", "vblank-off") or (
         xfwm_compositor != "stock" and not (fast_desktop and accel == "kvm")):
     raise SystemExit("Alpine xfwm comparison is only a fast x86_64 KVM diagnostic")
+bootstrap_defaults = os.environ.get("NAS_ALPINE_XFWM_BOOTSTRAP_DEFAULTS") == "1"
+if bootstrap_defaults and (not fast_desktop or xfwm_compositor != "stock" or
+                           os.environ.get("NAS_EXPERIMENT_READY_STREAM_LATENCY") != "1"):
+    raise SystemExit("vendor-default bootstrap is only the explicitly opted-in Alpine diagnostic")
 work = Path(work).resolve()
 assert phase in ("install", "reboot")
 def fw(*paths):
@@ -439,6 +443,17 @@ with log.open("w") as output:
                             55, required=False)
                     if stream_rtt:
                         run(stream_rtt_probe, "ALPINE_STREAM_RTT_ON_BLACK", 22, required=False)
+                        # Observe once after existing failure diagnostics; this
+                        # never changes the earlier gate or waits for recovery.
+                        try:
+                            late = screenshot("xfce-late-diagnostic")
+                            late_samples = range(0, len(late), 3 * 37)
+                            print("X11_HOST_LATE_DIAGNOSTIC "
+                                  f"colors={len({late[i:i+3] for i in late_samples})} "
+                                  f"changed={sum(before[i:i+3] != late[i:i+3] for i in late_samples)}",
+                                  flush=True)
+                        except (OSError, subprocess.SubprocessError, AssertionError) as exc:
+                            print(f"X11_HOST_LATE_DIAGNOSTIC unavailable={exc}", flush=True)
                     raise RuntimeError("stock Xfce did not produce real VirtIO-GPU host pixels")
                 run(wm_check, "STOCK_XFCE_WINDOW_MANAGER", 45)
                 if stream_rtt:
@@ -472,6 +487,9 @@ with log.open("w") as output:
                     print(f"DIAGNOSTIC PASS: {arch}/{phase} Alpine Xfce vblank-off pixels "
                           f"colors={colors} changed={changed} serial_chars={serial_chars}",
                           flush=True)
+                elif bootstrap_defaults:
+                    print(f"DIAGNOSTIC PASS: {arch}/{phase} Alpine vendor defaults prefilled, "
+                          f"desktop pixels colors={colors} changed={changed}", flush=True)
                 else:
                     print(f"PASS: {arch}/{phase} stock Alpine Xfce desktop pixels "
                           f"colors={colors} changed={changed} serial_chars={serial_chars}", flush=True)
@@ -554,7 +572,9 @@ if gui_failures:
 if not (udev_ok and seatd_ok and system_dbus_ok):
     raise RuntimeError(f"{arch}/{phase}: original system services failed "
                        f"udev={udev_ok} seatd={seatd_ok} dbus={system_dbus_ok} (see guest diagnostics)")
-if xfwm_compositor != "stock":
+if bootstrap_defaults:
+    print(f"DIAGNOSTIC PASS: {arch}/{phase} Alpine vendor defaults prefilled, clean shutdown", flush=True)
+elif xfwm_compositor != "stock":
     print(f"DIAGNOSTIC PASS: {arch}/{phase} Alpine {xfwm_compositor}, clean shutdown", flush=True)
 else:
     print(f"PASS: {arch}/{phase} full installed Alpine rootfs and clean shutdown", flush=True)

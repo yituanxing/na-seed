@@ -35,6 +35,14 @@ case "$stream_latency" in
          { echo "stream-latency comparison requires the unchanged stock KVM Xfce lane and timing observer" >&2; exit 2; } ;;
     *) exit 2 ;;
 esac
+bootstrap_defaults=${NAS_ALPINE_XFWM_BOOTSTRAP_DEFAULTS:-0}
+case "$bootstrap_defaults" in
+    0) ;;
+    1) test "$stream_latency" = 1 && test "$xfwm_wait" = 1 &&
+         test "$xfwm_compositor" = stock ||
+         { echo "vendor-default bootstrap is only an explicit Alpine diagnostic" >&2; exit 2; } ;;
+    *) exit 2 ;;
+esac
 root="$work/root"
 mkdir -p "$work"
 version=3.23.7
@@ -68,6 +76,10 @@ fi
 sudo rm -rf "$root"
 mkdir -p "$root"
 sudo tar --numeric-owner -xf "$work/installed-root.tar" -C "$root"
+if [ "$bootstrap_defaults" = 1 ]; then
+    # Touch only the extracted profile, not the vendor image or shortcuts.
+    sudo python3 tests/full-alpine-xfwm-bootstrap-defaults.py "$root"
+fi
 if [ "$xfwm_compositor" != stock ]; then
     # Only the throwaway extracted guest/user preference changes. Never
     # rewrite packages, distro binaries, the cached tar or the visual gate.
@@ -277,13 +289,17 @@ for phase in install reboot; do
     if LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
       xvfb-run -a -s "-screen 0 1280x800x24 +extension GLX" \
       env NAS_ENABLE_M253_PROBE=1 python3 tests/full-alpine-boot.py "$arch" "$work" "$phase"; then
-        if [ "$xfwm_compositor" != stock ]; then
+        if [ "$bootstrap_defaults" = 1 ]; then
+            echo "DIAGNOSTIC PASS: $arch $phase Alpine identical vendor defaults prefilled"
+        elif [ "$xfwm_compositor" != stock ]; then
             echo "DIAGNOSTIC PASS: $arch $phase Alpine $xfwm_compositor comparison"
         else
             echo "PASS: $arch $phase full original Alpine guest acceptance"
         fi
     else
-        if [ "$xfwm_compositor" != stock ]; then
+        if [ "$bootstrap_defaults" = 1 ]; then
+            echo "DIAGNOSTIC FAIL: $arch $phase Alpine identical vendor defaults prefilled" >&2
+        elif [ "$xfwm_compositor" != stock ]; then
             echo "DIAGNOSTIC FAIL: $arch $phase Alpine $xfwm_compositor comparison" >&2
         else
             echo "FAIL: $arch $phase full original Alpine guest acceptance" >&2
@@ -316,7 +332,9 @@ for phase in install reboot; do
     fi
 done
 test "$failed" -eq 0
-if [ "$xfwm_compositor" != stock ]; then
+if [ "$bootstrap_defaults" = 1 ]; then
+    echo "DIAGNOSTIC PASS: $arch Alpine Xfce identical vendor defaults prefilled, real pixels and clean shutdown"
+elif [ "$xfwm_compositor" != stock ]; then
     echo "DIAGNOSTIC PASS: $arch Alpine Xfce $xfwm_compositor, real pixels and clean shutdown"
 elif [ "${NAS_FAST_DESKTOP:-0}" = 1 ]; then
     echo "PASS: $arch FAST original Alpine Xfce, Thunar, real VirGL pixels, clean shutdown"

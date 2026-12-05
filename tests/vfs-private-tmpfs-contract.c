@@ -12,8 +12,6 @@
 
 static _Alignas(4096) uint8_t pages[16][4096];
 static unsigned refs[16];
-struct nas_open_file nas_open_files[NAS_OPEN_FILE_LIMIT];
-void nas_arch_halt(void) {abort();}
 uint64_t nas_hhdm_offset(void) {return (uintptr_t)pages-4096;}
 uint64_t nas_free_frames(void) {
     unsigned free_pages=0;
@@ -41,6 +39,87 @@ bool nas_frame_get(uint64_t p) {
 }
 bool nas_time_realtime_ns(uint64_t *now) {*now=1;return true;}
 uint64_t nas_arch_monotonic_ns(void) {return 1;}
+
+static bool cover_deleted;
+static int volatile_cover_lookup(const struct nas_fs_node *parent,const char *leaf,
+                                 struct nas_fs_node *out) {
+    if(cover_deleted && parent->ino==1 && !strcmp(leaf,"child"))return -ENOENT;
+    return child_lookup(parent,leaf,out);
+}
+static int volatile_cover_unlink(const struct nas_fs_node *parent,const char *leaf,
+                                 uint64_t flags) {
+    assert(parent->ino==1 && !strcmp(leaf,"child") && flags==0x200 && !cover_deleted);
+    cover_deleted=true;
+    return 0;
+}
+void nas_inotify_erase_node(const struct nas_fs_node *node) {assert(node);}
+static void detached_mapping_contract(void) {
+    struct nas_vfs_type immutable=type;
+    immutable.read_only=true;
+    immutable.lookup_child=volatile_cover_lookup;
+    immutable.unlink=volatile_cover_unlink;
+    immutable.unlink_open_dir_safe=true;
+    const struct nas_vfs_mount underlay={.type=&immutable,.mountpoint="/"};
+    assert(nas_vfs_register_mount(&underlay)==0);
+    struct nas_vfs_mount_view *view=NULL;
+    struct nas_vfs_path cover={0},held={0},found={0},global={0};
+    assert(nas_vfs_mount_view_capture(&view)==0);
+    assert(nas_fs_lookup_path_in_view(view,NULL,NULL,"/child",true,&cover)==0);
+    uint64_t id=0;
+    assert(nas_vfs_mount_private_tmpfs(view,&cover,0700,false,4,7,&id)==0);
+    assert(nas_fs_lookup_path_in_view(view,NULL,NULL,"/child",true,&held)==0);
+    struct nas_open_file *file=&nas_open_files[2];
+    const struct nas_vfs_open_options rw={
+        .follow_final=true,.create=true,.access=2,.create_mode=0644
+    };
+    assert(nas_vfs_open_path_in_view(view,&held,NULL,"data",&rw,
+                                     &file->vnode,&file->vpath)==0);
+    const uint8_t stamp=0x41;
+    assert(nas_vfs_write_at(&file->vnode,0,&stamp,1)==1);
+    struct nas_fd_table fds={0};
+    struct nas_task task={.fds=&fds};
+    fds.entries[3]=(struct nas_fd_entry){.kind=FD_ARCHIVE,.slot=2};
+    file->refcount=1;
+    file->vnode_pinned=true;
+    file->status_flags=2;
+    nas_current_task=&task;
+    struct nas_mapped_file *mapping=NULL;
+    assert(nas_fs_mmap_pin(3,true,&mapping)==0);
+    nas_current_task=NULL;
+    uint64_t page=0;
+    assert(nas_fs_mmap_page(mapping,0,&page)==0 && nas_frame_refs(page)==2);
+
+    /* Test-only change in provider mutability AFTER the real attach gate. */
+    immutable.read_only=false;
+    assert(nas_vfs_path_root(&global)==0);
+    assert(nas_vfs_unlink_child(&global,"child",0x200)==0);
+    assert(cover_deleted && !has_attachment(view,id));
+    assert(nas_vfs_path_parent(&held,NULL,&found)==0 && found.dentry==held.dentry);
+    assert(nas_vfs_path_put(&found)==0);
+    assert(nas_fs_lookup_path_in_view(view,NULL,NULL,"/child",true,&found)==-ENOENT);
+    assert(nas_vfs_open_path_in_view(view,&held,NULL,"new",&rw,
+                                     &nas_open_files[3].vnode,
+                                     &nas_open_files[3].vpath)==0);
+    nas_open_files[3].vnode_pinned=true;
+    assert(nas_vfs_path_put(&nas_open_files[3].vpath)==0 &&
+           nas_vfs_node_unpin(&nas_open_files[3].vnode)==0);
+    nas_open_files[3]=(struct nas_open_file){0};
+    assert(nas_fs_mmap_dirty(mapping)==0);
+    pages[page/4096U-1][0]=0x63;
+    uint8_t value=0;
+    assert(nas_vfs_read_at(&file->vnode,0,&value,1)==1 && value==0x63);
+    assert(nas_vfs_path_put(&file->vpath)==0 && nas_vfs_node_unpin(&file->vnode)==0);
+    *file=(struct nas_open_file){0};
+    assert(nas_vfs_path_put(&held)==0 && nas_vfs_path_put(&cover)==0);
+    assert(nas_vfs_path_put(&global)==0);
+    nas_vfs_mount_view_put(view); /* exact receipt owns remaining view lease */
+    assert(nas_vfs_umount_private_tmpfs(id)==-EBUSY); /* only actual mmap pin */
+    assert(nas_frame_put(page));
+    nas_fs_mmap_put(mapping);
+    assert(nas_vfs_umount_private_tmpfs(id)==0 && !nas_frame_refs(page));
+    assert(nas_vfs_unregister_mount(&underlay)==0);
+    assert(!dentry_live);
+}
 
 int main(void) {
     defaults_ready=true;
@@ -209,6 +288,7 @@ int main(void) {
     assert(!runtime_tmpfs[0].used && !runtime_tmpfs[1].used &&
            runtime_tmpfs[0].quota.used_inodes==0 &&
            runtime_tmpfs[1].quota.used_inodes==0);
+    detached_mapping_contract();
     puts("VFS_PRIVATE_TMPFS_CONTRACT_PASS");
     return 0;
 }
