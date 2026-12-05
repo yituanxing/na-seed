@@ -104,6 +104,7 @@ sudo install -D -m 0644 tests/full-alpine-x11-pixel-probe.py "$root/usr/local/sh
 sudo install -D -m 0644 tests/full-alpine-x11-wm-check.sh "$root/usr/local/share/naseed/x11-wm-check.sh"
 sudo install -m 0755 tests/full-alpine-xfce-bus-probe.py "$root/root/naseed-xfce-bus-probe.py"
 sudo install -m 0644 tests/full-alpine-lightdm-preexec-probe.c "$root/root/naseed-lightdm-preexec-probe.c"
+sudo install -m 0644 tests/full-alpine-sysfs-device-probe.c "$root/root/naseed-sysfs-device-probe.c"
 sudo install -m 0755 tests/full-alpine-devtmpfs-probe.py "$root/root/naseed-devtmpfs-probe.py"
 sudo install -m 0755 tests/full-alpine-kobject-probe.py "$root/root/naseed-kobject-probe.py"
 printf 'naseed-alpine\n' | sudo tee "$root/etc/hostname" >/dev/null

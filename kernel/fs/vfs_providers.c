@@ -2003,11 +2003,22 @@ static int64_t sys_write_inode(const struct nas_fs_node *node,uint64_t offset,
     int rc=nas_netlink_kobject_emit_input(index,kind==SI_UEVENT,action);
     return rc?rc:(int64_t)length;
 }
+/* Like Linux kernfs, sysfs exposes a kobject tree, not an allocator
+ * of disk blocks or inode capacity. This describes the resolved /sys
+ * provider, also when callers hold an O_PATH descriptor to a device. */
+static int sys_statfs(const struct nas_fs_node *node,struct nas_vfs_statfs *out) {
+    if(!node || !out)return -EINVAL;
+    *out=(struct nas_vfs_statfs){
+        .magic=0x62656572ULL, /* Linux SYSFS_MAGIC */
+        .block_size=4096,.fragment_size=4096,.name_max=255
+    };
+    return 0;
+}
 static const struct nas_vfs_type sys_type={
     .name="sysfs",.exec_source_label="sysfs",
     .root=sys_root,.lookup_child=sys_child,
     .readlink=sys_readlink,.read_at=sys_read_inode,
-    .write_at=sys_write_inode,.read_dir=sys_read_dir,
+    .write_at=sys_write_inode,.read_dir=sys_read_dir,.statfs=sys_statfs,
     .read_only=false
 };
 static const struct nas_vfs_mount defaults[]={

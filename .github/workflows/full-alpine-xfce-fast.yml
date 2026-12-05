@@ -64,6 +64,7 @@ jobs:
           /tmp/naseed-unix-bound-connect
           cc -O2 -Wall -Wextra -Werror -c tests/full-alpine-siginfo-probe.c -o /tmp/alpine-siginfo-probe.o
           cc -O2 -Wall -Wextra -Werror -c tests/full-alpine-lightdm-preexec-probe.c -o /tmp/alpine-lightdm-preexec.o
+          cc -O2 -Wall -Wextra -Werror -c tests/full-alpine-sysfs-device-probe.c -o /tmp/alpine-sysfs-device.o
       - name: Require a real KVM accelerator for the x86 timing comparison
         run: |
           test -c /dev/kvm

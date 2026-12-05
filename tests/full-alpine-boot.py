@@ -125,6 +125,11 @@ with log.open("w") as output:
                 "/root/naseed-lightdm-preexec-probe.c -o /root/naseed-lightdm-preexec-probe "
                 "&& /root/naseed-lightdm-preexec-probe",
                 "LIGHTDM_REAL_EUID_XAUTH_PREEXEC", 100, required=False)
+            # Match sd-device's resolved sysfs validation without disabling
+            # it in the vendor daemon or changing its device database.
+            run("cc -O2 -Wall -Wextra -Werror /root/naseed-sysfs-device-probe.c "
+                "-o /root/naseed-sysfs-device-probe && /root/naseed-sysfs-device-probe",
+                "SYSFS_PINNED_DRM_DEVICE_ABI", 70, required=False)
             udev_ok = run("rc-service udev status && "
                           "test -f /run/udev/data/c13:64 && "
                           "test -f /run/udev/data/c13:65",
