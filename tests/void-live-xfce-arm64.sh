@@ -626,13 +626,31 @@ echo VOID_ARM64_NATIVE_RESCUE_FROM_VERIFIED_ALPINE_PASS
     cpio -o -H newc --quiet --owner=0:0) > "$work/rescue.cpio"
 make ARCH=aarch64 kernel
 sh tests/native-boot.sh aarch64
+xfwm_wait_observer=${NAS_DIAG_VOID_XFWM_WAIT:-0}
+case "$xfwm_wait_observer" in
+    0|1) ;;
+    *) echo 'NAS_DIAG_VOID_XFWM_WAIT must be 0 or 1' >&2; exit 2 ;;
+esac
 NAS_ENABLE_LWEXT4=1 NAS_ENABLE_VIRTIO_BLK=1 NAS_ENABLE_VIRTIO_INPUT=1 \
 NAS_ENABLE_VIRTIO_GPU=1 NAS_ENABLE_M191_ALPINE_ROOT=1 NAS_M241_PLATFORM_POWERDOWN=1 \
 NAS_EXPERIMENT_TGOS_DRM_FFI=1 NAS_EXPERIMENT_TGOS_GPU_OWNER=1 \
 NAS_ENABLE_M253_NONROOT_DAC=1 NAS_M253_DAC_ENFORCEMENT_COMPLETE=1 \
-NAS_DIAG_VOID_XFWM_WAIT=1 make ARCH=aarch64 kernel
+NAS_DIAG_VOID_XFWM_WAIT="$xfwm_wait_observer" make ARCH=aarch64 kernel
+kernel_elf=build/port-aarch64/full/kernel.elf
+# Check the exact staged ELF, not only the requested setting. Keep this
+# separate from the original/unchanged desktop pixel and process gates.
+test -s "$kernel_elf"
+compiled_observer=0
+if LC_ALL=C grep -aFq '[VOID XFWM WAIT]' "$kernel_elf"; then
+    compiled_observer=1
+fi
+if [ "$compiled_observer" != "$xfwm_wait_observer" ]; then
+    echo "VOID_ARM64_KERNEL_XFWM_WAIT_OBSERVER_MISMATCH requested=$xfwm_wait_observer compiled=$compiled_observer" >&2
+    exit 1
+fi
+echo "VOID_ARM64_KERNEL_XFWM_WAIT_OBSERVER=$compiled_observer"
 cp "build/native-boot/aarch64/efi.img" "$work/boot-efi.img"
-mcopy -o -i "$work/boot-efi.img" "build/port-aarch64/full/kernel.elf" ::/boot/kernel
+mcopy -o -i "$work/boot-efi.img" "$kernel_elf" ::/boot/kernel
 mcopy -i "$work/boot-efi.img" "$work/rescue.cpio" ::/boot/rescue.cpio
 printf 'timeout: 0\n/NaSeed\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: naseed.realtime=%s naseed.argv=/sbin/init\n    module_path: boot():/boot/rescue.cpio\n    dtb_path: boot():/boot/qemu-virt.dtb\n' "$(date -u +%s)" > "$work/limine.conf"
 mcopy -o -i "$work/boot-efi.img" "$work/limine.conf" ::/boot/limine/limine.conf

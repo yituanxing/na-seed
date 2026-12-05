@@ -4,6 +4,12 @@ on:
     branches:
       - experiment/alpine-xfce-service-order-20261130
   workflow_dispatch:
+    inputs:
+      xfwm_wait_observer:
+        description: Compile the optional kernel Xfwm4 wait observer
+        type: choice
+        options: ["off", "on"]
+        default: "off"
 permissions:
   contents: read
   pull-requests: read
@@ -512,6 +518,9 @@ jobs:
           VOID_ARM64_XFWM_COMPOSITOR_AB: 'on'
           # Isolate optional ptrace-stop overhead in the existing single-vCPU TCG guest.
           VOID_ARM64_NO_PTRACE_AB: '1'
+          # Change only the kernel wait observer for the cold control.
+          # Keep native X11/SDL pixel checks and all guest settings intact.
+          NAS_DIAG_VOID_XFWM_WAIT: ${{ inputs.xfwm_wait_observer == 'on' && '1' || '0' }}
           # Controlled incremental A/B: drop only optional EGL and deep-X11 diagnostics.
           VOID_ARM64_LIGHT_OBSERVER_AB: '1'
           # Reproduce the proven single-vCPU ARM64 strict desktop PASS
