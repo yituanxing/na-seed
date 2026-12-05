@@ -44,7 +44,7 @@ struct nas_poll_snapshot {
     uint64_t readset,writeset,exceptset;
     struct nas_poll_watch watches[NAS_FD_LIMIT];
 };
-#ifdef NAS_DIAG_VOID_XFWM_WAIT
+#if defined(NAS_DIAG_VOID_XFWM_WAIT) || defined(NAS_DIAG_ALPINE_XFWM_WAIT)
 unsigned nas_fs_diag_poll_watches(const struct nas_poll_snapshot *snapshot,
                                 struct nas_wait_watch_diag *out,unsigned cap) {
     if(!snapshot)return 0;

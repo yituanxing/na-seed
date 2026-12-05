@@ -239,6 +239,12 @@ $(error M180 user filesystem IRQ broker requires NAS_ENABLE_M179_FS_IRQ=1)
 endif
 CFLAGS += -DNAS_ENABLE_M180_FS_USER_IRQ=1
 endif
+ifeq ($(NAS_DIAG_ALPINE_XFWM_WAIT),1)
+ifneq ($(ARCH)$(NAS_ENABLE_M191_ALPINE_ROOT),x86_641)
+$(error NAS_DIAG_ALPINE_XFWM_WAIT requires the x86 original Alpine kernel)
+endif
+CFLAGS += -DNAS_DIAG_ALPINE_XFWM_WAIT=1
+endif
 ifeq ($(NAS_ENABLE_M191_ALPINE_ROOT),1)
 ifneq ($(NAS_ENABLE_LWEXT4)$(NAS_ENABLE_VIRTIO_BLK),11)
 $(error M191 external Alpine root requires NAS_ENABLE_LWEXT4=1 NAS_ENABLE_VIRTIO_BLK=1)

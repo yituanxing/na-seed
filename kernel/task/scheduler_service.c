@@ -6,10 +6,15 @@
 #include "../errno.h"
 #include "../arch/arch.h"
 
-#ifdef NAS_DIAG_VOID_XFWM_WAIT
+#if defined(NAS_DIAG_ALPINE_XFWM_WAIT) && !defined(__x86_64__)
+#error "Alpine Xfwm wait observation is an x86_64 diagnostic"
+#endif
+#if defined(NAS_DIAG_VOID_XFWM_WAIT) || defined(NAS_DIAG_ALPINE_XFWM_WAIT)
 #include "../task.h"
-#include "futex_wait.h"
 #include "../syscall/ops.h"
+#ifdef NAS_DIAG_VOID_XFWM_WAIT
+#include "futex_wait.h"
+#endif
 #include "../fs/file_ops.h"
 #include "../fs/io.h"
 #include "../pipe.h"
@@ -44,8 +49,8 @@ static const char *xfwm_wait_peer(unsigned slot) {
     return "no-named-unix-peer";
 }
 
-/* Only a verified AF_UNIX SOCK_STREAM pair may be sampled. The caller
- * holds a kernel poll pin on the client, and this scheduler callback runs
+/* Only a verified AF_UNIX SOCK_STREAM pair may be sampled. The parked
+ * request holds a kernel File pin on the client; this scheduler callback runs
  * without another task interleaving between reciprocal validation and read.
  * No bytes, user pointers, queue mutation, or wakeup side effects. */
 static void trace_xfwm_x11_queue(const struct nas_task *task,unsigned slot,
@@ -85,6 +90,40 @@ static void trace_xfwm_x11_queue(const struct nas_task *task,unsigned slot,
     nas_hex(nas_fs_poll_description_task(slot,events,task));
 }
 
+#ifdef NAS_DIAG_ALPINE_XFWM_WAIT
+static const char *alpine_xfwm_op_name(uint64_t op) {
+    switch(op) {
+    case NAS_SC_futex: return "futex";
+    case NAS_SC_poll: return "poll";
+    case NAS_SC_ppoll: return "ppoll";
+    case NAS_SC_select: return "select";
+    case NAS_SC_pselect6: return "pselect6";
+    case NAS_SC_epoll_wait: return "epoll_wait";
+    case NAS_SC_epoll_pwait: return "epoll_pwait";
+    case NAS_SC_read: return "read";
+    case NAS_SC_readv: return "readv";
+    case NAS_SC_recvfrom: return "recvfrom";
+    case NAS_SC_recvmsg: return "recvmsg";
+    case NAS_SC_write: return "write";
+    case NAS_SC_writev: return "writev";
+    default: return "other";
+    }
+}
+
+static void trace_alpine_xfwm_io(const struct nas_task *task,unsigned slot) {
+    const char *peer=xfwm_wait_peer(slot);
+    nas_print("/peer=");nas_print(peer);
+    if(strcmp(peer,"x11"))return;
+    /* Direct I/O may not own a pollfd array. Use the actual parked
+     * interest bits instead of assuming all blocked syscalls await RX. */
+    uint16_t events=0;
+    if(nas_slot_mask_test(&task->wait.poll_interest_read,slot))events|=0x0001U;
+    if(nas_slot_mask_test(&task->wait.poll_interest_write,slot))events|=0x0004U;
+    nas_print("/events=");nas_hex(events);
+    trace_xfwm_x11_queue(task,slot,events);
+}
+#endif
+
 static void trace_xfwm_wait(uint64_t now) {
     static unsigned samples;
     static uint64_t next;
@@ -96,11 +135,23 @@ static void trace_xfwm_wait(uint64_t now) {
            task->state==NAS_TASK_FREE || task->state==NAS_TASK_ZOMBIE ||
            strcmp(task->comm,"xfwm4"))continue;
         samples++;
-        nas_print("[VOID XFWM WAIT] ms=");nas_dec(now/1000000U);
+#ifdef NAS_DIAG_ALPINE_XFWM_WAIT
+        nas_print("[ALPINE XFWM WAIT] ms=");
+#else
+        nas_print("[VOID XFWM WAIT] ms=");
+#endif
+        nas_dec(now/1000000U);
         nas_print(" pid=");nas_dec(task->pid);
         nas_print(" state=");nas_dec(task->state);
         if(task->state==NAS_TASK_BLOCKED && task->resume_valid &&
            task->wait.pending_valid) {
+#ifdef NAS_DIAG_ALPINE_XFWM_WAIT
+            /* x86 saves return RIP before publishing BLOCKED. RAX is not
+             * a stable original syscall number once a request is parked. */
+            nas_print(" op=");nas_dec(task->wait.blocked_op);
+            nas_print(" syscall=");nas_print(alpine_xfwm_op_name(task->wait.blocked_op));
+            nas_print(" resume_pc=");nas_hex(task->arch.resume_user_rip);
+#else
             /* AArch64 block saves the SVC x8 and post-SVC ELR in the
              * task's copied arch context before publishing BLOCKED. */
             nas_print(" linux_nr=");nas_dec(task->arch.user_regs[8]);
@@ -110,6 +161,10 @@ static void trace_xfwm_wait(uint64_t now) {
                 nas_print(" user_lr=");nas_hex(task->arch.user_regs[30]);
                 nas_futex_diag_status(task,now);
             }
+#endif
+#ifdef NAS_DIAG_ALPINE_XFWM_WAIT
+            nas_print(" deadline_active=");nas_dec(task->wait.deadline_active);
+#endif
             if(task->wait.deadline_active) {
                 const uint64_t then=task->wait.deadline_ns;
                 nas_print(" deadline_left_ms=");
@@ -134,7 +189,11 @@ static void trace_xfwm_wait(uint64_t now) {
                                 nas_fs_diag_io_slot(task->wait.pending_io);
             if(slot<NAS_OPEN_FILE_LIMIT) {
                 nas_print(" pinned_slot=");nas_dec(slot);
+#ifdef NAS_DIAG_ALPINE_XFWM_WAIT
+                trace_alpine_xfwm_io(task,slot);
+#else
                 nas_print("/peer=");nas_print(xfwm_wait_peer(slot));
+#endif
             }
         }
         nas_print("\n");
@@ -190,7 +249,7 @@ void nas_sched_service_kernel(void) {
     run_services(NAS_SCHED_BEFORE_WORKERS);
     const uint64_t now=nas_arch_monotonic_ns();
     (void)nas_kthread_timers_tick(now);
-#ifdef NAS_DIAG_VOID_XFWM_WAIT
+#if defined(NAS_DIAG_VOID_XFWM_WAIT) || defined(NAS_DIAG_ALPINE_XFWM_WAIT)
     trace_xfwm_wait(now);
 #endif
     if(nas_sched_allow_kernel_slice(nas_sched_has_ready_users(),

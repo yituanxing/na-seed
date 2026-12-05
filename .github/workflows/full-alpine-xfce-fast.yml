@@ -7,6 +7,10 @@ on:
       - experiment/alpine-lightdm-preexec-audit-20261130
   workflow_dispatch:
     inputs:
+      xfwm_wait_observer:
+        description: Observe existing xfwm4 blocking state (no behavior change)
+        type: boolean
+        default: false
       xfwm_compositor:
         description: "Stock default, or an explicit xfwm diagnostic"
         type: choice
@@ -20,6 +24,7 @@ permissions:
 env:
   NAS_FULL_XFCE: "1"
   NAS_FAST_DESKTOP: "1"
+  NAS_DIAG_ALPINE_XFWM_WAIT: ${{ (inputs.xfwm_wait_observer == true || (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-xfwm-wait]'))) && '1' || '0' }}
 concurrency:
   group: alpine-fast-xfce-${{ github.ref }}
   cancel-in-progress: true
@@ -31,7 +36,7 @@ jobs:
       matrix:
         # One explicit commit marker runs a same-SHA control alongside the
         # stock lane. Ordinary pushes still run only the unmodified desktop.
-        xfwm_compositor: ${{ fromJSON(inputs.xfwm_compositor == 'off' && '["off"]' || inputs.xfwm_compositor == 'vblank-off' && '["vblank-off"]' || (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-xfwm-native-off-ab]') && '["stock","off"]' || '["stock"]')) }}
+        xfwm_compositor: ${{ fromJSON(inputs.xfwm_compositor == 'off' && '["off"]' || inputs.xfwm_compositor == 'vblank-off' && '["vblank-off"]' || (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && (contains(github.event.head_commit.message, '[alpine-xfwm-native-off-ab]') || contains(github.event.head_commit.message, '[alpine-xfwm-wait]')) && '["stock","off"]' || '["stock"]')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -108,7 +113,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.xfwm_compositor == 'stock' && 'fast-original-alpine-xfce-x86' || format('fast-alpine-xfce-x86-{0}-diagnostic', matrix.xfwm_compositor == 'off' && 'compositor-off' || matrix.xfwm_compositor) }}
+          name: ${{ matrix.xfwm_compositor == 'stock' && 'fast-original-alpine-xfce-x86' || format('fast-alpine-xfce-x86-{0}-diagnostic', matrix.xfwm_compositor == 'off' && 'compositor-off' || matrix.xfwm_compositor) }}${{ env.NAS_DIAG_ALPINE_XFWM_WAIT == '1' && '-xfwm-wait' || '' }}
           path: |
             build/full-alpine-xfce/x86_64/packages.txt
             build/full-alpine-xfce/x86_64/apk-world.txt

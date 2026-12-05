@@ -489,7 +489,7 @@ struct nas_pending_io {
     uint64_t op,scalar_address,scalar_length;
     bool nonblocking;
 };
-#ifdef NAS_DIAG_VOID_XFWM_WAIT
+#if defined(NAS_DIAG_VOID_XFWM_WAIT) || defined(NAS_DIAG_ALPINE_XFWM_WAIT)
 unsigned nas_fs_diag_io_slot(const struct nas_pending_io *pending) {
     return pending ? pending->request.slot : NAS_OPEN_FILE_LIMIT;
 }

@@ -20,6 +20,14 @@ case "$xfwm_compositor" in
          { echo "xfwm comparison is only an explicit x86_64 KVM Xfce diagnostic" >&2; exit 2; } ;;
     *) echo "invalid NAS_ALPINE_XFWM_COMPOSITOR: $xfwm_compositor" >&2; exit 2 ;;
 esac
+xfwm_wait=${NAS_DIAG_ALPINE_XFWM_WAIT:-0}
+case "$xfwm_wait" in
+    0) ;;
+    1) test "$arch" = x86_64 && test "${NAS_FAST_DESKTOP:-0}" = 1 &&
+        test "${NAS_FULL_XFCE:-0}" = 1 && test "${NAS_ALPINE_X86_ACCEL:-tcg}" = kvm ||
+        { echo "xfwm wait sampling is only a fast x86_64 KVM diagnostic" >&2; exit 2; } ;;
+    *) exit 2 ;;
+esac
 root="$work/root"
 mkdir -p "$work"
 version=3.23.7
@@ -206,9 +214,14 @@ e2fsck -fn "$disk"
 if [ "$arch" = x86_64 ]; then
     out="$work/kernel"
     make ARCH=x86_64 OUT="$out" NAS_ENABLE_LWEXT4=1 NAS_ENABLE_VIRTIO_BLK=1 \
+        NAS_DIAG_ALPINE_XFWM_WAIT="$xfwm_wait" \
         NAS_ENABLE_M191_ALPINE_ROOT=1 NAS_ENABLE_VIRTIO_GPU=1 NAS_ENABLE_VIRTIO_INPUT=1 \
         NAS_EXPERIMENT_TGOS_DRM_FFI=1 NAS_EXPERIMENT_TGOS_GPU_OWNER=1 \
         NAS_ENABLE_M253_NONROOT_DAC=1 NAS_M253_DAC_ENFORCEMENT_COMPLETE=1 iso
+    if [ "$xfwm_wait" = 1 ]; then
+        strings "$out/kernel.elf" | grep -Fq '[ALPINE XFWM WAIT]' ||
+            { echo "xfwm wait diagnostic missing from the real boot kernel" >&2; exit 2; }
+    fi
     cp "$work/rescue.cpio" "$out/iso/boot/rootfs.cpio"
     printf 'timeout: 0\n/NaSeed\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: naseed.argv=/sbin/init\n    module_path: boot():/boot/rootfs.cpio\n' > "$out/iso/boot/limine/limine.conf"
     xorriso -as mkisofs -R -r -J --efi-boot boot/limine/limine-uefi-cd.bin \
