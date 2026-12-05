@@ -12,6 +12,7 @@
 #include "../../kernel/mm/frame.h"
 #include "../../kernel/mm/heap.h"
 #include <ext4.h>
+#include <ext4_dir.h>
 #include <ext4_fs.h>
 #include <ext4_inode.h>
 #include <ext4_types.h>
@@ -254,24 +255,42 @@ static int ext_lookup_child(const struct nas_fs_node *parent,const char *name,
     if(!parent || !parent->is_dir || !parent->mount || !name || !name[0] ||
        !out || !parent->ino || parent->ino>UINT32_MAX)return -ENOTDIR;
     struct nas_lwext4_mount *ctx=parent->mount->private_data;
-    if(!ctx || !ctx->mounted || !ctx->upstream_mount)return -ENODEV;
+    if(!ctx || !ctx->mounted || !ctx->upstream_mount ||
+       !ctx->device.ext.fs || !ctx->upstream_super)return -ENODEV;
     if(ext_reserved_root(ctx,parent->ino,name))return -ENOENT;
-    ext4_dir dir={0};
-    dir.f.mp=ctx->upstream_mount;
-    dir.f.inode=(uint32_t)parent->ino;
-    dir.f.flags=O_RDONLY;
-    uint32_t number=0;
     size_t len=strlen(name);
     if(len>255)return -ENAMETOOLONG;
-    const ext4_direntry *ent;
-    while((ent=ext4_dir_entry_next(&dir))) {
-        if(ent->inode && ent->name_length==len &&
-           !memcmp(ent->name,name,len)) {
-            number=ent->inode;
-            break;
+    /* The nullable ext4_dir_entry_next() API collapses I/O failures into
+     * end of directory. In namei this could authorize creating a name that
+     * already exists. Use the read-only iterator under the normal VFS
+     * operation serialization and preserve both iteration and cleanup errors. */
+    struct ext4_inode_ref ref={0};
+    int rc=ext4_fs_get_inode_ref(ctx->device.ext.fs,(uint32_t)parent->ino,&ref);
+    if(rc)return -rc;
+    uint32_t number=0;
+    if((ext4_inode_get_mode(ctx->upstream_super,ref.inode)&0170000U)!=0040000U)
+        rc=ENOTDIR;
+    else {
+        struct ext4_dir_iter it={0};
+        rc=ext4_dir_iterator_init(&it,&ref,0);
+        while(!rc && it.curr) {
+            if(!ext4_dir_en_get_entry_len(it.curr)) {
+                rc=EIO;
+                break;
+            }
+            uint32_t ino=ext4_dir_en_get_inode(it.curr);
+            if(ino && ext4_dir_en_get_name_len(ctx->upstream_super,it.curr)==len &&
+               !memcmp(it.curr->name,name,len)) {
+                number=ino;
+                break;
+            }
+            rc=ext4_dir_iterator_next(&it);
         }
+        int fini=ext4_dir_iterator_fini(&it);
+        if(!rc)rc=fini;
     }
-    int rc=ext4_dir_close(&dir);
+    int put=ext4_fs_put_inode_ref(&ref);
+    if(!rc)rc=put;
     if(rc)return -rc;
     if(!number)return -ENOENT;
     return ext_snapshot_inode(ctx,number,out);
@@ -707,6 +726,12 @@ static int ext_child_path(const struct nas_fs_node *parent,const char *name,
 static int ext_create_path(const struct nas_fs_node *parent,const char *name,uint64_t mode) {
     char path[256];int rc=ext_child_path(parent,name,path);
     if(rc)return rc;
+    /* Vendor fopen has no exclusive-create mode. Never use its truncating
+     * create unless the backing directory positively reports no such leaf. */
+    struct nas_fs_node existing={0};
+    rc=ext_lookup_child(parent,name,&existing);
+    if(!rc)return -EEXIST;
+    if(rc!=-ENOENT)return rc;
     ext_namespace_changed(parent->mount->private_data);
     ext4_file f={0};
     rc=ext4_fopen(&f,path,"w");
@@ -806,8 +831,17 @@ static int ext_remove_staged(const char *path,bool is_dir) {
 static int ext_move_staged(const char *from,const char *to,bool is_dir) {
     return is_dir ? -ext4_dir_mv(from,to) : -ext4_frename(from,to);
 }
+/* Read the live upstream namespace, not a VFS Dentry or a cached
+ * readdir cursor. Only exact identity (or a confirmed miss) is unchanged. */
+static bool ext_name_is(const char *path,uint32_t expected) {
+    struct ext4_inode raw;
+    uint32_t actual=0;
+    int rc=ext4_raw_inode_fill(path,&actual,&raw);
+    return expected ? !rc && actual==expected : rc==ENOENT;
+}
 static int ext_stage_orphan(struct nas_lwext4_mount *ctx,
-                            const char *from,uint32_t ino,bool is_dir) {
+                            const char *from,uint32_t ino,bool is_dir,
+                            bool reconcile_unlink) {
     if(!ctx || !ctx->mounted || !ctx->orphan_dir[0])return -EIO;
     unsigned slot=NAS_LWEXT4_ORPHAN_LIMIT;
     for(unsigned i=0;i<NAS_LWEXT4_ORPHAN_LIMIT;i++)
@@ -824,12 +858,17 @@ static int ext_stage_orphan(struct nas_lwext4_mount *ctx,
     if(!rc)return -EEXIST;
     if(rc!=ENOENT)return -rc;
     rc=ext_move_staged(from,dest,is_dir);
-    if(rc)return rc;
+    /* If failed unlink nevertheless moved this exact inode to the now
+     * verified hidden name, retain its normal final-unpin cleanup record.
+     * Do not mark the inode orphaned when its original link still exists
+     * or either path is unreadable. The syscall still reports the error. */
+    if(rc && !(reconcile_unlink && ext_name_is(from,0) &&
+               ext_name_is(dest,ino)))return rc;
     ctx->orphan_serial=serial;
     ctx->orphans[slot]=(struct nas_lwext4_orphan){
         .ino=ino,.serial=serial,.used=true,.is_dir=is_dir
     };
-    return 0;
+    return rc;
 }
 #ifdef NAS_ENABLE_M180_FS_USER_IRQ
 extern bool nas_lwext4_async_worker_current(void);
@@ -960,7 +999,14 @@ static int ext_live_getattr(const struct nas_fs_node *node,
         }
     return 0;
 }
-static int ext_unlink_path(const struct nas_fs_node *parent,const char *name,uint64_t flags) {
+static int ext_unlink_error(const char *path,uint32_t ino,int rc,
+                            bool *edge_invalidated) {
+    if(rc && !ext_name_is(path,ino))*edge_invalidated=true;
+    return *edge_invalidated ? -EIO : rc;
+}
+static int ext_unlink_path_checked(const struct nas_fs_node *parent,const char *name,
+                                   uint64_t flags,bool *edge_invalidated) {
+    *edge_invalidated=false;
     char path[256];
     int rc=ext_child_path(parent,name,path);
     if(rc)return rc;
@@ -980,7 +1026,7 @@ static int ext_unlink_path(const struct nas_fs_node *parent,const char *name,uin
             .filesystem=parent->filesystem,.mount_id=parent->mount_id,
             .inode=(const void *)(uintptr_t)ino,.ino=ino};
         if(ext4_inode_get_links_cnt(&raw)==1 && nas_vfs_node_has_lease(&target))
-            rc=ext_stage_orphan(ctx,path,ino,false);
+            rc=ext_stage_orphan(ctx,path,ino,false,true);
         else rc=-ext4_fremove(path);
         if(!rc) {
             ext_note_directory_change(parent);
@@ -989,7 +1035,7 @@ static int ext_unlink_path(const struct nas_fs_node *parent,const char *name,uin
             if(ext4_inode_get_links_cnt(&raw)>1 ||
                nas_vfs_node_has_lease(&target))ext_note_inode_change(ctx,ino);
         }
-        return rc;
+        return ext_unlink_error(path,ino,rc,edge_invalidated);
     }
     /* Rmdir of a nonempty directory is forbidden even if an owner pins
      * it. An EMPTY opened directory retains a hidden private link until
@@ -1009,23 +1055,21 @@ static int ext_unlink_path(const struct nas_fs_node *parent,const char *name,uin
         .filesystem=parent->filesystem,.mount_id=parent->mount_id,
         .inode=(const void *)(uintptr_t)number,.ino=number};
     rc=nas_vfs_node_has_lease(&target) ?
-       ext_stage_orphan(ctx,path,number,true) : -ext4_dir_rm(path);
+       ext_stage_orphan(ctx,path,number,true,true) : -ext4_dir_rm(path);
     if(!rc)ext_note_directory_change(parent);
-    return rc;
+    return ext_unlink_error(path,number,rc,edge_invalidated);
+}
+static int ext_unlink_path(const struct nas_fs_node *parent,const char *name,
+                           uint64_t flags) {
+    /* Backend-only creation rollback has no previously published Dentry. */
+    bool edge_invalidated;
+    return ext_unlink_path_checked(parent,name,flags,&edge_invalidated);
 }
 /* Upstream ext4_frename is NO-REPLACE: ext4_create_hardlink returns
  * EEXIST for an existing destination. Replacement is adapted here, not
  * worked around in user BusyBox or by changing the vendor. This VFS is
  * currently single-CPU; a staged victim can be rolled back if source
  * rename fails, and a pinned LAST-link victim remains a live orphan. */
-/* Read the live upstream namespace, not a VFS Dentry or a cached
- * readdir cursor. Only exact identity (or a confirmed miss) is unchanged. */
-static bool ext_name_is(const char *path,uint32_t expected) {
-    struct ext4_inode raw;
-    uint32_t actual=0;
-    int rc=ext4_raw_inode_fill(path,&actual,&raw);
-    return expected ? !rc && actual==expected : rc==ENOENT;
-}
 static int ext_rename_error(const char *from,uint32_t source,const char *to,
                             uint32_t victim,int error,unsigned *invalidated) {
     if(!ext_name_is(from,source))*invalidated|=NAS_VFS_RENAME_INVALIDATE_SOURCE;
@@ -1088,7 +1132,7 @@ static int ext_rename_path(const struct nas_fs_node *old_parent,const char *old_
             .ino=victim,.inode=(const void *)(uintptr_t)victim};
         defer=nas_vfs_node_has_lease(&node);
     }
-    rc=ext_stage_orphan(ctx,to,victim,is_dir);
+    rc=ext_stage_orphan(ctx,to,victim,is_dir,false);
     if(rc)return ext_rename_error(from,source,to,victim,rc,invalidated);
     uint32_t serial=ctx->orphan_serial;
     char hidden[256];
@@ -1361,7 +1405,8 @@ static const struct nas_vfs_type ext_type={
     .chmod=ext_chmod_inode,.chown=ext_chown_inode,.utimens=ext_utimens_inode,
     .create=ext_create_path,.mkdir=ext_mkdir_path,
     .mknod=ext_mknod_path,
-    .unlink=ext_unlink_path,.rename_checked=ext_rename_path,
+    .unlink=ext_unlink_path,.unlink_checked=ext_unlink_path_checked,
+    .rename_checked=ext_rename_path,
     .link=ext_link_path,.symlink=ext_symlink_path,
     .unlink_open_file_safe=true,
     .unlink_open_dir_safe=true,

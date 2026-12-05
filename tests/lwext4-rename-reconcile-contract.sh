@@ -13,5 +13,8 @@ truncate -s 32M "$tmp/disk.img"
     ports/lwext4/guest_vfs.c ports/lwext4/lwext4_block.c \
     kernel/block/device.c kernel/block/ramdisk.c third_party/lwext4/src/*.c \
     -Wl,--gc-sections,--wrap=ext4_dir_mv,--wrap=ext4_frename \
+    -Wl,--wrap=ext4_fremove,--wrap=ext4_dir_rm \
+    -Wl,--wrap=ext4_dir_iterator_init,--wrap=ext4_dir_iterator_next \
+    -Wl,--wrap=ext4_dir_iterator_fini \
     -o "$tmp/contract"
 "$tmp/contract" "$tmp/disk.img"

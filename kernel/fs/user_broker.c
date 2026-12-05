@@ -361,6 +361,10 @@ struct nas_fs_user_broker_answer nas_fs_user_broker_enter(
                  0x40ULL|0x200ULL|0x400ULL))return not_handled();
     } else if(nr==NAS_SC_stat || nr==NAS_SC_lstat ||
               nr==NAS_SC_newfstatat) {
+        /* The named stat decoder owns scoped anchors. The existing worker
+         * broker still resolves NULL-view names outside Task credentials;
+         * it must not intercept a retained-view stat. */
+        if(task->mount_view)return not_handled();
         path_op=true;op=UBO_STAT;
         dirfd=nr==NAS_SC_newfstatat?args[1]:(uint64_t)-100;
         pathaddr=nr==NAS_SC_newfstatat?args[2]:args[1];

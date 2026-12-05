@@ -128,12 +128,14 @@ void nas_inotify_erase_mount(const void *mnt,uint64_t id) {
 void nas_inotify_emit_node(const struct nas_fs_node *node,uint32_t mask) {
     assert(node && mask);
 }
+#ifndef NAS_VFS_FIXTURE_CUSTOM_CHILD_INOTIFY
 void nas_inotify_emit_child(const struct nas_fs_node *parent,const char *name,
                              uint32_t mask,uint32_t cookie,bool is_directory) {
     (void)cookie;
     (void)is_directory;
     assert(parent && name && mask);
 }
+#endif
 void nas_vm_invalidate_file(const struct nas_fs_node *node,uint64_t new_size) {
     (void)node;
     (void)new_size;

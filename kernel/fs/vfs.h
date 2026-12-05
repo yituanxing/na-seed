@@ -208,6 +208,10 @@ struct nas_vfs_type {
     int (*remount)(const struct nas_vfs_mount *,bool read_only);
     int (*mkdir)(const struct nas_fs_node *parent,const char *name,uint64_t mode);
     int (*unlink)(const struct nas_fs_node *parent,const char *name,uint64_t flags);
+    /* On a failed provider operation, report the old edge as invalidated
+     * only when its identity cannot be verified. Keep errno and inode pins. */
+    int (*unlink_checked)(const struct nas_fs_node *parent,const char *name,
+                          uint64_t flags,bool *edge_invalidated);
     int (*rename)(const struct nas_fs_node *old_parent,const char *old_name,
                   const struct nas_fs_node *new_parent,const char *new_name,
                   uint64_t flags);

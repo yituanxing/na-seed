@@ -84,6 +84,10 @@ jobs:
           cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -I kernel -I build/deps \
             tests/statx-mount-attachment-contract.c -o /tmp/naseed-statx-attachment
           /tmp/naseed-statx-attachment
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -I kernel -I build/deps \
+            -DNAS_ENABLE_M179_FS_IRQ -DNAS_ENABLE_M180_FS_USER_IRQ \
+            tests/statx-mount-attachment-contract.c -o /tmp/naseed-statx-worker-attachment
+          /tmp/naseed-statx-worker-attachment
       - name: Check captured mount-view traversal and Path lifetime
         run: |
           cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -I kernel tests/vfs-mount-view-namei-contract.c -o /tmp/naseed-vfs-mount-namei

@@ -41,37 +41,43 @@ void nas_fs_path_end(struct nas_fs_path_request *request) {
 /* One owner for the cwd/dirfd/root Path lifetime, shared by user and kernel
  * pathname entry points. The caller has already copied a complete pathname
  * into either inline or owned heap memory. */
-static int begin_anchored_path(uint64_t dirfd,
-                      struct nas_fs_path_request *request,int rc) {
+static int begin_anchored_path(const struct nas_task *task,
+                      struct nas_vfs_mount_view *view,uint64_t dirfd,
+                      struct nas_fs_path_request *request) {
+    int rc=nas_vfs_path_root_in_view(view,&request->root);
     /* Original direct-ELF boots can have mounted children but no root
      * archive. Path namei has a rootless fallback; keep a NULL clamp only
      * for this precise case, never for a failed mounted lookup. */
-    if(rc==-ENOENT)rc=0;
+    if(rc==-ENOENT && !view)rc=0;
     else if(rc) {nas_fs_path_end(request);return rc;}
     if(request->pathname[0]=='/')return 0;
     int64_t fd=nas_linux_signed_dirfd(dirfd);
     const struct nas_vfs_path *base=NULL;
     if(fd==-100) {
-        if(TASK.fs->cwd_path.dentry)base=&TASK.fs->cwd_path;
-        else if(TASK.fs->cwd_pinned)rc=-ESTALE;
+        if(!task || !task->fs)rc=-ESTALE;
+        else if(task->fs->cwd_path.dentry)base=&task->fs->cwd_path;
+        else if(task->fs->cwd_pinned)rc=-ESTALE;
         else if(request->root.dentry)base=&request->root;
         else rc=-ENOENT;
-    } else if(fd<0 || (uint64_t)fd>=NAS_FD_LIMIT ||
-              TASK.fds->entries[fd].kind==FD_CLOSED)rc=-EBADF;
+    } else if(!task || !task->fds || fd<0 || (uint64_t)fd>=NAS_FD_LIMIT ||
+              task->fds->entries[fd].kind==FD_CLOSED)rc=-EBADF;
     else {
         const struct nas_open_file *opened=
-            &nas_open_files[TASK.fds->entries[fd].slot];
+            &nas_open_files[task->fds->entries[fd].slot];
         if(!opened->vnode_pinned || !opened->vnode.is_dir)rc=-ENOTDIR;
         else if(!opened->vpath.dentry)rc=-ESTALE;
         else base=&opened->vpath;
     }
-    if(!rc && base)rc=nas_vfs_path_get(base,&request->start);
+    /* A retained cwd/FD is not silently translated by spelling when
+     * changing views; that could name a different inode under a cover. */
+    if(!rc && base)
+        rc=base->view!=view ? -EXDEV : nas_vfs_path_get(base,&request->start);
     if(rc)nas_fs_path_end(request);
     return rc;
 }
 
-int nas_fs_kernel_path_begin(uint64_t dirfd,const char *kernel_path,
-                             struct nas_fs_path_request *request) {
+static int copy_kernel_path(const char *kernel_path,
+                            struct nas_fs_path_request *request) {
     if(!kernel_path || !request)return -EINVAL;
     *request=(struct nas_fs_path_request){0};
     size_t length=strnlen(kernel_path,NAS_VFS_WALK_PATH_LIMIT);
@@ -83,7 +89,47 @@ int nas_fs_kernel_path_begin(uint64_t dirfd,const char *kernel_path,
         if(!request->pathname)return -ENOMEM;
     }
     memcpy(request->pathname,kernel_path,length+1);
-    return begin_anchored_path(dirfd,request,nas_vfs_path_root(&request->root));
+    return 0;
+}
+
+int nas_fs_kernel_path_begin(uint64_t dirfd,const char *kernel_path,
+                             struct nas_fs_path_request *request) {
+    int rc=copy_kernel_path(kernel_path,request);
+    return rc ? rc : begin_anchored_path(nas_current_task,NULL,dirfd,request);
+}
+
+static int task_lookup_check(const struct nas_task *task,
+                              struct nas_vfs_path *found) {
+    if(!task || !found || (task->fs && found==&task->fs->cwd_path))
+        return -EINVAL;
+    *found=(struct nas_vfs_path){0};
+    /* The namei DAC checks use the active credentials, never the Task
+     * borrowed by the caller. Do not let this become a proxy lookup. */
+    return task==nas_current_task ? 0 : -EXDEV;
+}
+
+static int task_lookup_owned_text(const struct nas_task *task,uint64_t dirfd,
+                                     struct nas_fs_path_request *request,
+                                     bool follow_final,struct nas_vfs_path *found) {
+    struct nas_vfs_mount_view *view=task->mount_view;
+    int rc=begin_anchored_path(task,view,dirfd,request);
+    if(rc)return rc;
+    rc=nas_fs_lookup_path_in_view(view,
+                                  request->start.dentry?&request->start:NULL,
+                                  request->root.dentry?&request->root:NULL,
+                                  request->pathname,follow_final,found);
+    nas_fs_path_end(request);
+    return rc;
+}
+
+int nas_fs_task_lookup_path(const struct nas_task *task,uint64_t dirfd,
+                             const char *kernel_path,bool follow_final,
+                             struct nas_vfs_path *found) {
+    int rc=task_lookup_check(task,found);
+    if(rc)return rc;
+    struct nas_fs_path_request request;
+    rc=copy_kernel_path(kernel_path,&request);
+    return rc ? rc : task_lookup_owned_text(task,dirfd,&request,follow_final,found);
 }
 
 static int copy_user_path(uint64_t user_pointer,bool allow_empty,
@@ -109,12 +155,22 @@ static int copy_user_path(uint64_t user_pointer,bool allow_empty,
     if(rc) {nas_fs_path_end(request);return rc;}
     return 0;
 }
+int nas_fs_user_task_lookup_path(const struct nas_task *task,uint64_t dirfd,
+                                  uint64_t user_pointer,bool follow_final,
+                                  struct nas_vfs_path *found) {
+    int rc=task_lookup_check(task,found);
+    if(rc)return rc;
+    struct nas_fs_path_request request;
+    rc=copy_user_path(user_pointer,false,&request);
+    return rc ? rc : task_lookup_owned_text(task,dirfd,&request,follow_final,found);
+}
+
 int nas_fs_user_path_begin_empty(uint64_t dirfd,uint64_t user_pointer,
                                  bool allow_empty,
                                  struct nas_fs_path_request *request) {
     int rc=copy_user_path(user_pointer,allow_empty,request);
     if(rc || !request->pathname[0])return rc; /* valid allow_empty */
-    return begin_anchored_path(dirfd,request,nas_vfs_path_root(&request->root));
+    return begin_anchored_path(nas_current_task,NULL,dirfd,request);
 }
 int nas_fs_user_path_begin(uint64_t dirfd,uint64_t user_pointer,
                            struct nas_fs_path_request *request) {
@@ -470,8 +526,7 @@ int nas_fs_mount_target_in_view(uint64_t pointer,
     struct nas_fs_path_request request;
     int rc=copy_user_path(pointer,false,&request);
     if(rc)return rc;
-    rc=begin_anchored_path((uint64_t)-100,&request,
-                            nas_vfs_path_root_in_view(view,&request.root));
+    rc=begin_anchored_path(nas_current_task,view,(uint64_t)-100,&request);
     if(rc)return rc;
     struct nas_vfs_path exact={0},visible={0};
     struct nas_fs_node node={0};

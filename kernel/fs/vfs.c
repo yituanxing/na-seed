@@ -1013,6 +1013,7 @@ int nas_vfs_mount_view_lookup_root(const struct nas_vfs_mount_view *view,
     while((slot=next_visible_attachment(view,&cursor))) {
         if(strcmp(slot->path,"/"))continue;
         const struct nas_vfs_mount *mnt=&slot->superblock;
+        if(worker_mount_denied(mnt))return -EBUSY;
         int rc=attachment_root(slot,out);
         if(!rc) {
             out->filesystem=mnt->type;
@@ -2103,8 +2104,8 @@ static bool ancestor_of_mounted_child(const struct nas_vfs_path *path) {
 }
 /* A provider with a partial-failure contract cannot leave a mounted
  * private tree attached to an edge that it may have to invalidate.
- * Successful rename still uses the existing cover transaction elsewhere. */
-static bool rename_checked_has_private_cover(const struct nas_vfs_dentry *edge) {
+ * Successful ordinary mutations still use their cover transactions. */
+static bool checked_mutation_has_private_cover(const struct nas_vfs_dentry *edge) {
     for(unsigned i=0;i<mount_slots;i++) {
         const struct mount_slot *s=mount_slot_at(i);
         if(s->used && s->private_attachment && !s->private_disconnected &&
@@ -2312,17 +2313,30 @@ int nas_vfs_unlink_child(const struct nas_vfs_path *parent,
             (((flags&0x200ULL) && !owner.filesystem->unlink_open_dir_safe) ||
              (!(flags&0x200ULL) && target.nlink<=1 &&
               !owner.filesystem->unlink_open_file_safe)))rc=-EBUSY;
-    else if(!owner.filesystem->unlink)rc=-EOPNOTSUPP;
+    else if(!owner.filesystem->unlink && !owner.filesystem->unlink_checked)
+        rc=-EOPNOTSUPP;
+    else if(owner.filesystem->unlink_checked &&
+            checked_mutation_has_private_cover(victim.dentry))rc=-EBUSY;
     else {
-        bool alias_mirrors;
+        bool alias_mirrors,edge_invalidated=false;
         rc=alias_mutation_prepare(parent,leaf,victim.dentry,&alias_mirrors);
-        if(!rc)rc=owner.filesystem->unlink(&owner,leaf,flags);
+        if(!rc) {
+            if(owner.filesystem->unlink_checked)
+                rc=owner.filesystem->unlink_checked(&owner,leaf,flags,&edge_invalidated);
+            else
+                rc=owner.filesystem->unlink(&owner,leaf,flags);
+        }
         if(!rc) {
             if(alias_mirrors)alias_mutation_publish(parent,leaf);
             private_cover_disconnect(victim.dentry);
             dentry_detach(victim.dentry);
             nas_inotify_emit_child(&owner,leaf,NAS_IN_DELETE,0,target.is_dir);
             if(target.is_dir || target.nlink<=1)nas_inotify_erase_node(&target);
+        } else if(edge_invalidated) {
+            /* No success notification or inode release. Retire this old
+             * namespace edge and exact mirrored edges, not their Files. */
+            if(alias_mirrors)alias_mutation_publish(parent,leaf);
+            dentry_invalidate_namespace(victim.dentry);
         }
     }
     int released=nas_vfs_path_put(&victim);
@@ -2374,7 +2388,7 @@ int nas_vfs_rename_child_with_intent(const struct nas_vfs_path *old_parent,
         goto finish;
     }
     if(before.filesystem->rename_checked &&
-       rename_checked_has_private_cover(source.dentry)) {rc=-EBUSY;goto finish;}
+       checked_mutation_has_private_cover(source.dentry)) {rc=-EBUSY;goto finish;}
     bool old_mirrors=false,new_mirrors=false;
     rc=alias_mutation_prepare(old_parent,old_name,source.dentry,&old_mirrors);
     if(rc)goto finish;
@@ -2397,7 +2411,7 @@ int nas_vfs_rename_child_with_intent(const struct nas_vfs_path *old_parent,
             goto finish;
         }
         if(!rc && before.filesystem->rename_checked &&
-           rename_checked_has_private_cover(target.dentry))rc=-EBUSY;
+           checked_mutation_has_private_cover(target.dentry))rc=-EBUSY;
         if(!rc && flags!=2ULL && !private_cover_detachable(target.dentry))
             rc=-EBUSY;
         if(!rc)rc=alias_mutation_prepare(new_parent,new_name,target.dentry,&new_mirrors);
@@ -3351,10 +3365,15 @@ static int register_private(struct nas_vfs_mount_view *view,
      * each pinned directory through rewrite/removal. An ordinary RO
      * remount is not proof that a mutable provider can never change. */
     const bool movable=!covered.filesystem->read_only;
-    if(movable && (!covered.filesystem->unlink || !covered.filesystem->rename ||
-                   !covered.filesystem->unlink_open_dir_safe ||
-                   !covered.filesystem->rename_replace_open_safe))
+    if(movable &&
+       ((!covered.filesystem->unlink && !covered.filesystem->unlink_checked) ||
+        (!covered.filesystem->rename && !covered.filesystem->rename_checked) ||
+        !covered.filesystem->unlink_open_dir_safe ||
+        !covered.filesystem->rename_replace_open_safe))
         return -EOPNOTSUPP;
+    /* Checked mutations may invalidate an edge even on error. Their normal
+     * mutation preflight rejects covers and their ancestors before any
+     * provider call; private registration doesn't relax that protection. */
     if(!private_underlay_worker_available(covered.mount))return -EBUSY;
     char path[256];
     rc=nas_vfs_path_string(target,path); /* checks all anchored ancestors */

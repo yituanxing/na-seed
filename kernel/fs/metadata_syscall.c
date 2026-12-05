@@ -611,9 +611,21 @@ static int stat_cwd_snapshot(struct nas_linux_stat *out,
 static int stat_path_snapshot(uint64_t dirfd,uint64_t pathname,
                               bool follow_final,struct nas_linux_stat *out,
                               struct nas_stat_attachment *attachment) {
-    struct nas_fs_path_request request;
     struct nas_vfs_path path={0};
     struct nas_fs_node node={0};
+    if(TASK.mount_view) {
+        /* A named stat in a retained view never searches the live default
+         * namespace or boot-only endpoints on an in-view miss. Empty-path
+         * stat (the independently held File/cwd) is dispatched separately. */
+        int rc=nas_fs_user_task_lookup_path(nas_current_task,dirfd,pathname,
+                                            follow_final,&path);
+        if(!rc)rc=nas_vfs_path_node(&path,&node);
+        if(!rc)rc=fill_mounted_stat(&node,out,attachment);
+        if(path.dentry && nas_vfs_path_put(&path))
+            nas_fail("scoped stat Path reference corrupted");
+        return rc;
+    }
+    struct nas_fs_path_request request;
     int rc=nas_fs_user_path_begin(dirfd,pathname,&request);
     if(rc)return rc;
     rc=nas_fs_lookup_path_at(request.start.dentry?&request.start:NULL,
