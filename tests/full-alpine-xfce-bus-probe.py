@@ -190,11 +190,11 @@ def query_clients(address, account="desktop"):
     return ("observed" if known else "no-pid-credentials"), known, unknown, pids
 
 
-def live_xfwm_vblank(address, account="desktop"):
+def live_xfwm_property(address, prop, allowed, account="desktop"):
     """Read only the existing Xfwm channel on the identified desktop bus."""
     try:
         result = subprocess.run(
-            ["xfconf-query", "-c", "xfwm4", "-p", "/general/vblank_mode"],
+            ["xfconf-query", "-c", "xfwm4", "-p", prop],
             capture_output=True, text=True, timeout=5, user=account,
             group=pwd.getpwnam(account).pw_gid, extra_groups=[],
             env={"PATH": "/usr/bin:/bin", "LC_ALL": "C",
@@ -203,7 +203,7 @@ def live_xfwm_vblank(address, account="desktop"):
     except (OSError, subprocess.TimeoutExpired):
         return "unavailable"
     mode = result.stdout.strip()
-    return mode if not result.returncode and mode in ("auto", "off", "glx", "xpresent") else "unknown"
+    return mode if not result.returncode and mode in allowed else "unknown"
 
 
 def main(argv):
@@ -252,11 +252,18 @@ def main(argv):
 
     if len(matched_buses) == 1:
         address, daemon_ids = matched_buses[0]
-        print(f"ALPINE_XFWM_LIVE_VBLANK daemon_pids={daemon_ids} "
-              f"mode={live_xfwm_vblank(address)}", flush=True)
+        vblank = live_xfwm_property(address, "/general/vblank_mode",
+                                    ("auto", "off", "glx", "xpresent"))
+        enabled = live_xfwm_property(address, "/general/use_compositing",
+                                     ("true", "false"))
+        print(f"ALPINE_XFWM_LIVE_VBLANK daemon_pids={daemon_ids} mode={vblank}",
+              flush=True)
+        print(f"ALPINE_XFWM_LIVE_COMPOSITING daemon_pids={daemon_ids} use_compositing={enabled}",
+              flush=True)
     else:
         print(f"ALPINE_XFWM_LIVE_VBLANK mode=unconfirmed candidate_buses={len(matched_buses)}",
               flush=True)
+        print("ALPINE_XFWM_LIVE_COMPOSITING use_compositing=unconfirmed", flush=True)
 
 
 if __name__ == "__main__":

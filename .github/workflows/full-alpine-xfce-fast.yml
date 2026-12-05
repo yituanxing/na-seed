@@ -31,7 +31,7 @@ jobs:
       matrix:
         # One explicit commit marker runs a same-SHA control alongside the
         # stock lane. Ordinary pushes still run only the unmodified desktop.
-        xfwm_compositor: ${{ fromJSON(inputs.xfwm_compositor == 'off' && '["off"]' || inputs.xfwm_compositor == 'vblank-off' && '["vblank-off"]' || (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-compositor-ab]') && '["stock","vblank-off"]' || '["stock"]')) }}
+        xfwm_compositor: ${{ fromJSON(inputs.xfwm_compositor == 'off' && '["off"]' || inputs.xfwm_compositor == 'vblank-off' && '["vblank-off"]' || (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-xfwm-native-off-ab]') && '["stock","off"]' || '["stock"]')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
