@@ -44,7 +44,17 @@ jobs:
           elif [[ "$RELATED_HEAD" == true ]]; then
             test "$(git rev-parse HEAD)" = "$PR_HEAD"
             subject="$(git log -1 --format=%s)"
-            if [[ "$subject" == *'[void-arm-xfwm-rpc]'* ]]; then
+            # The new paired experiment is a third, disjoint mode:
+            # kernel X11 wait tracing in both legs, no late /proc snapshot.
+            body="$(git log -1 --format=%b)"
+            if [[ "$subject" == *'[void-arm-xfwm-defaults-ab]'* ]] ||
+               grep -Fxq '[void-arm-xfwm-defaults-ab]' <<< "$body"; then
+              if [[ "$subject" == *'[void-arm-xfwm-rpc]'* ]]; then
+                echo "Choose only one Void ARM XFWM experiment" >&2
+                exit 2
+              fi
+              lanes='["defaults-control","defaults-seed"]'
+            elif [[ "$subject" == *'[void-arm-xfwm-rpc]'* ]]; then
               lanes='["off","on"]'
             fi
           fi
@@ -72,7 +82,9 @@ jobs:
         # or udevadm test CPU work. The original process and strict
         # native KMS/SDL full-desktop gates are unchanged.
         udev_diag_ab: [none]
-        # Enabled only by manual selection or the exact opt-in PR head.
+        # "off"/"on" keep the existing observer behavior. The separate
+        # defaults pair uses identical kernel traces and differs only in
+        # materialization of absent package defaults in one guest profile.
         xfwm_wait_ab: ${{ fromJSON(needs.select-xfwm-lanes.outputs.lanes) }}
     steps:
       - uses: actions/checkout@v4
@@ -531,7 +543,9 @@ jobs:
           set -euo pipefail
           bash -n tests/void-live-xfce-arm64.sh
           sh -n tests/void-desktop-observer.sh
-          python3 -m py_compile tests/void-live-xfce-arm64-boot.py
+          python3 -m py_compile tests/void-live-xfce-arm64-boot.py tests/full-alpine-xfwm-bootstrap-defaults.py
+          python3 tests/full-alpine-xfwm-bootstrap-defaults-contract.py
+          python3 tests/void-xfwm-bootstrap-defaults-contract.py
           cc -std=c11 -Wall -Wextra -Werror -DNAS_DIAG_VOID_XFWM_WAIT=1 \
             tests/void-xfwm-futex-diag-contract.c kernel/task/futex_wait.c kernel/task/wait_queue.c \
             -o /tmp/naseed-void-xfwm-futex-contract
@@ -556,8 +570,9 @@ jobs:
           VOID_ARM64_NO_PTRACE_AB: '1'
           # This lane observes the real failure; preserve original kernel
           # defaults, guest settings and X11/SDL gates in the off control.
-          NAS_DIAG_VOID_XFWM_WAIT: ${{ matrix.xfwm_wait_ab == 'on' && '1' || '0' }}
+          NAS_DIAG_VOID_XFWM_WAIT: ${{ (matrix.xfwm_wait_ab == 'on' || startsWith(matrix.xfwm_wait_ab, 'defaults-')) && '1' || '0' }}
           VOID_ARM64_WM_STALL_SNAPSHOT_AB: ${{ matrix.xfwm_wait_ab == 'on' && '1' || '0' }}
+          VOID_ARM64_XFWM_DEFAULTS_AB: ${{ matrix.xfwm_wait_ab == 'defaults-control' && 'control' || matrix.xfwm_wait_ab == 'defaults-seed' && 'seed' || 'off' }}
           # Controlled incremental A/B: drop only optional EGL and deep-X11 diagnostics.
           VOID_ARM64_LIGHT_OBSERVER_AB: '1'
           # Reproduce the proven single-vCPU ARM64 strict desktop PASS
@@ -644,7 +659,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: actual-void-xfce-arm64-${{ matrix.screen_idle_ab }}-${{ matrix.qemu_ab }}-${{ matrix.udev_diag_ab }}${{ matrix.xfwm_wait_ab == 'on' && '-wm-wait-diag' || '' }}
+          name: actual-void-xfce-arm64-${{ matrix.screen_idle_ab }}-${{ matrix.qemu_ab }}-${{ matrix.udev_diag_ab }}${{ matrix.xfwm_wait_ab == 'on' && '-wm-wait-diag' || startsWith(matrix.xfwm_wait_ab, 'defaults-') && format('-xfwm-{0}', matrix.xfwm_wait_ab) || '' }}
           path: |
             build/void-xfce/aarch64/void-serial.log
             build/void-xfce/aarch64/ci.log

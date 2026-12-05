@@ -8,6 +8,21 @@
 set -Eeuo pipefail
 arch="${1:-aarch64}"
 test "$arch" = aarch64 || { echo "ARM64 Void lane requires aarch64"; exit 2; }
+xfwm_defaults_mode=${VOID_ARM64_XFWM_DEFAULTS_AB:-off}
+case "$xfwm_defaults_mode" in
+    off) ;;
+    control|seed)
+        # This control is meaningful only with the common explicit
+        # compositor/vblank preferences and the same minimal observer.
+        if [ "${VOID_ARM64_XFWM_VBLANK_AB:-}" != off ] ||
+           [ "${VOID_ARM64_XFWM_COMPOSITOR_AB:-}" != on ] ||
+           [ "${NAS_DIAG_VOID_XFWM_WAIT:-0}" != 1 ] ||
+           [ "${VOID_ARM64_WM_STALL_SNAPSHOT_AB:-0}" != 0 ]; then
+            echo 'Void XFWM defaults A/B requires its identical compositor and observer controls' >&2
+            exit 2
+        fi ;;
+    *) echo 'invalid VOID_ARM64_XFWM_DEFAULTS_AB' >&2; exit 2 ;;
+esac
 work="$PWD/build/void-xfce/$arch"
 mkdir -p "$work"
 date=20250202
@@ -62,6 +77,12 @@ cleanup() {
 trap cleanup EXIT
 sudo mount -o loop,rw "$work/original-rootfs.img" "$root"
 mounted=1
+if [ "$xfwm_defaults_mode" != off ]; then
+    # Read only the actual verified ISO's installed-package database,
+    # executable, and shipped defaults before any user/package staging.
+    xfwm_provenance=$(sudo python3 tests/full-alpine-xfwm-bootstrap-defaults.py "$root" --void verify)
+    printf 'VOID_ARM64_XFWM_ISO_PACKAGE %s\n' "$xfwm_provenance"
+fi
 # Reject incomplete or base-only images. Original Void binaries stay intact.
 for binary in sbin/init usr/bin/startxfce4; do
     if ! test -e "$root/$binary" && ! test -L "$root/$binary"; then
@@ -487,6 +508,19 @@ PY_XFWM_VBLANK
     sudo touch "$root/etc/naseed-arm64-xfwm-vblank-ab"
     echo "VOID_ARM64_XFWM_VBLANK_AB_STAGED=${VOID_ARM64_XFWM_VBLANK_AB}"
     echo "VOID_ARM64_XFWM_COMPOSITOR_AB_STAGED=${VOID_ARM64_XFWM_COMPOSITOR_AB:-default}"
+fi
+if [ "$xfwm_defaults_mode" != off ]; then
+    # Only the seed leg writes absent settings in this throwaway home.
+    # The helper rechecks the exact installed-package provenance, keeping
+    # existing user and system choices (including the common settings above).
+    result=$(sudo python3 tests/full-alpine-xfwm-bootstrap-defaults.py "$root" \
+        --void "$xfwm_defaults_mode" --expected "$xfwm_provenance")
+    printf '%s\n' "$result"
+    if ! grep -Eq '^VOID_ARM64_XFWM_DEFAULTS_PROFILE action=(control|seed) missing=[1-9][0-9]* ' <<< "$result"; then
+        echo 'Void XFWM defaults comparison has no absent settings to exercise' >&2
+        exit 2
+    fi
+    echo "VOID_ARM64_XFWM_DEFAULTS_AB_DIAGNOSTIC=$xfwm_defaults_mode"
 fi
 # Single-variable, stock-vs-inhibited screensaver A/B against the same
 # original Void binaries, session services, VirGL device and strict pixels.

@@ -280,9 +280,9 @@ void nas_vfs_mount_view_put(struct nas_vfs_mount_view *view);
  * their inode leases. No provider, read-only flag, or propagation is changed. */
 int nas_vfs_mount_view_hide_leaf(struct nas_vfs_mount_view *view,
                                  const struct nas_vfs_path *root);
-/* Paired internal provider registration. A private attachment
- * is anchored to a currently visible directory over immutable underlay;
- * it retains the view until exact-id unregister. No Linux ABI is exposed. */
+/* Paired internal provider registration. A private attachment is anchored
+ * to a currently visible exact directory over an admitted underlay and
+ * retains the view until exact-id unregister. No Linux ABI is exposed. */
 int nas_vfs_mount_view_register_private(struct nas_vfs_mount_view *view,
                 const struct nas_vfs_path *target,
                 const struct nas_vfs_mount *registration,uint64_t *id);
@@ -300,11 +300,11 @@ int nas_vfs_mount_view_lookup_step(const struct nas_vfs_mount_view *view,
                                   const struct nas_fs_node *parent,
                                   const char *absolute,const char *name,
                                   struct nas_fs_node *out);
-/* Translate a real mounted inode's VFS device incarnation to Linux statx
+/* Translate a real mounted inode's VFS attachment incarnation to Linux statx
  * mount identity and STATX_ATTR_MOUNT_ROOT. No guessed path prefixes or
  * matching bare inode numbers across separate superblocks. -ENOENT means
  * unmounted bootstrap metadata has no mount relationship to advertise. */
-int nas_vfs_statx_mount_identity(uint64_t device,uint64_t ino,
+int nas_vfs_statx_mount_identity(uint64_t attachment,uint64_t ino,
                                  uint64_t *mount_id,bool *is_mount_root);
 /* Remount the existing root attachment through its real provider. This
  * changes the live superblock, not a second mount or an alias. */
@@ -322,7 +322,10 @@ int nas_vfs_mount_tmpfs(const char *target,const char *source,
                         uint32_t mode,bool read_only,uint64_t max_pages,
                         uint64_t max_inodes,bool strict_atime);
 /* The caller owns the returned nonzero receipt and must pair it with
- * detach. A busy detach preserves the receipt and all provider ownership. */
+ * detach. A busy detach preserves the receipt and all provider ownership.
+ * A worker_io mutable underlay requires its owning filesystem worker for
+ * both operations. The owned target (and its view) must survive revalidation
+ * on that worker; passing a path string or a raw Task pointer is not enough. */
 int nas_vfs_mount_private_tmpfs(struct nas_vfs_mount_view *view,
                  const struct nas_vfs_path *target,uint32_t mode,bool read_only,
                  uint64_t max_pages,uint64_t max_inodes,uint64_t *receipt);

@@ -46,10 +46,18 @@ static void fill_bootstrap_stat(const struct nas_fs_bootstrap_info *info,
     st->size=(int64_t)info->size;
     st->blocks=(int64_t)((info->size+511U)/512U);
 }
+/* Mount identity is internal evidence associated with the opened or
+ * resolved inode, not part of the legacy stat wire structure. Filesystem
+ * device identity can be shared by multiple namespace attachments. */
+struct nas_stat_attachment {
+    uint64_t id;
+    bool root;
+};
 /* Generic inode stat comes from the filesystem lookup result, never a
  * fixed ext4-only number or an exported kernel pointer. */
 static int fill_mounted_stat(const struct nas_fs_node *node,
-                             struct nas_linux_stat *st) {
+                             struct nas_linux_stat *st,
+                             struct nas_stat_attachment *attachment) {
     if(!node || !node->filesystem || !node->ino)return -EINVAL;
     struct nas_fs_node fresh;
     int rc=nas_vfs_getattr(node,&fresh);
@@ -57,6 +65,13 @@ static int fill_mounted_stat(const struct nas_fs_node *node,
     *st=(struct nas_linux_stat){0};
     st->dev=nas_vfs_node_device(&fresh);
     if(!st->dev)return -ENODEV;
+    if(attachment) {
+        /* Statx callers request this before releasing the File/cwd/Path.
+         * The mount incarnation comes from that inode, never st_dev. */
+        rc=nas_vfs_statx_mount_identity(fresh.mount_id,fresh.ino,
+                                         &attachment->id,&attachment->root);
+        if(rc)return rc;
+    }
     st->ino=fresh.ino;st->mode=fresh.mode;
     st->rdev=fresh.rdev;
     st->nlink=fresh.nlink; /* An unlinked but open inode has zero links. */
@@ -126,7 +141,8 @@ static uint64_t sys_statfs_boot(uint64_t pathname,uint64_t address) {
  */
 /* One File-owned metadata snapshot for fstat and statx(AT_EMPTY_PATH).
  * The Linux wire encoder is syscall-specific, the identity is not. */
-static int stat_fd_snapshot(uint64_t fd,struct nas_linux_stat *out) {
+static int stat_fd_snapshot(uint64_t fd,struct nas_linux_stat *out,
+                             struct nas_stat_attachment *attachment) {
     if (fd >= NAS_FD_LIMIT || !TASK.fds->entries[fd].kind)
         return -EBADF;
     /* Any opened VFS inode, regardless of bootfs/tmpfs/procfs/ext4
@@ -134,7 +150,7 @@ static int stat_fd_snapshot(uint64_t fd,struct nas_linux_stat *out) {
      * and fstatat(path) report the same mount identity and timestamps. */
     const struct nas_open_file *opened=&nas_open_files[TASK.fds->entries[fd].slot];
     if(opened->vnode_pinned)
-        return fill_mounted_stat(&opened->vnode,out);
+        return fill_mounted_stat(&opened->vnode,out,attachment);
     if(opened->boot_identity.valid) {
         const struct nas_fs_bootstrap_info identity={
             .dev=opened->boot_identity.dev,
@@ -201,7 +217,7 @@ static int stat_fd_snapshot(uint64_t fd,struct nas_linux_stat *out) {
 /* fstat and statx share the same File identity but not their ABI structs. */
 static uint64_t sys_fstat_boot(uint64_t fd,uint64_t address) {
     struct nas_linux_stat st;
-    int rc=stat_fd_snapshot(fd,&st);
+    int rc=stat_fd_snapshot(fd,&st,NULL);
     if(rc)return (uint64_t)(int64_t)rc;
     return nas_user_write_bytes(address,(const uint8_t *)&st,sizeof(st))
            ? 0:(uint64_t)-EFAULT;
@@ -585,15 +601,18 @@ static uint64_t sys_utimensat_file(uint64_t dirfd, uint64_t pathname,
 /* AT_EMPTY_PATH with AT_FDCWD reads the already-owned cwd inode. The
  * optional rootless-bootstrap spelling is consulted only if no inode is
  * pinned, identically for fstatat and statx. */
-static int stat_cwd_snapshot(struct nas_linux_stat *out) {
-    if(TASK.fs->cwd_pinned)return fill_mounted_stat(&TASK.fs->cwd_node,out);
+static int stat_cwd_snapshot(struct nas_linux_stat *out,
+                              struct nas_stat_attachment *attachment) {
+    if(TASK.fs->cwd_pinned)
+        return fill_mounted_stat(&TASK.fs->cwd_node,out,attachment);
     struct nas_fs_node cwd;
     char canonical[256];
     int rc=nas_fs_lookup_node(TASK.fs->cwd,true,&cwd,canonical);
-    return rc ? rc : fill_mounted_stat(&cwd,out);
+    return rc ? rc : fill_mounted_stat(&cwd,out,attachment);
 }
 static int stat_path_snapshot(uint64_t dirfd,uint64_t pathname,
-                              bool follow_final,struct nas_linux_stat *out) {
+                              bool follow_final,struct nas_linux_stat *out,
+                              struct nas_stat_attachment *attachment) {
     struct nas_fs_path_request request;
     struct nas_vfs_path path={0};
     struct nas_fs_node node={0};
@@ -604,7 +623,7 @@ static int stat_path_snapshot(uint64_t dirfd,uint64_t pathname,
                              request.pathname,follow_final,&path);
     if(!rc)rc=nas_vfs_path_node(&path,&node);
     if(!rc) {
-        rc=fill_mounted_stat(&node,out);
+        rc=fill_mounted_stat(&node,out,attachment);
         end_mounted_lookup(&request,&path);
         return rc;
     }
@@ -626,15 +645,17 @@ static int stat_path_snapshot(uint64_t dirfd,uint64_t pathname,
  * snapshot is the same for both stat wire formats: a pinned cwd, a held
  * File description or a normal anchored pathname. */
 static int stat_at_snapshot(uint64_t dirfd,uint64_t pathname,uint64_t flags,
-                            struct nas_linux_stat *out) {
+                            struct nas_linux_stat *out,
+                            struct nas_stat_attachment *attachment) {
+    if(attachment)*attachment=(struct nas_stat_attachment){0};
     uint8_t first;
     if(!nas_user_read_bytes(pathname,&first,1))return -EFAULT;
     if(!first && (flags&0x1000ULL)) {
         int64_t fd=nas_linux_signed_dirfd(dirfd);
-        if(fd==-100)return stat_cwd_snapshot(out);
-        return fd<0 ? -EBADF : stat_fd_snapshot((uint64_t)fd,out);
+        if(fd==-100)return stat_cwd_snapshot(out,attachment);
+        return fd<0 ? -EBADF : stat_fd_snapshot((uint64_t)fd,out,attachment);
     }
-    return stat_path_snapshot(dirfd,pathname,(flags&0x100ULL)==0,out);
+    return stat_path_snapshot(dirfd,pathname,(flags&0x100ULL)==0,out,attachment);
 }
 static uint64_t sys_fstatat_boot(uint64_t dirfd, uint64_t pathname,
                                  uint64_t statbuf, uint64_t flags) {
@@ -647,7 +668,7 @@ static uint64_t sys_fstatat_boot(uint64_t dirfd, uint64_t pathname,
     if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH))
         return (uint64_t)-EINVAL;
     struct nas_linux_stat st;
-    int rc=stat_at_snapshot(dirfd,pathname,flags,&st);
+    int rc=stat_at_snapshot(dirfd,pathname,flags,&st,NULL);
     if(rc)return (uint64_t)(int64_t)rc;
     return nas_user_write_bytes(statbuf,(const uint8_t *)&st,sizeof(st)) ?
            0:(uint64_t)-EFAULT;
@@ -664,6 +685,7 @@ static uint32_t linux_dev_minor(uint64_t dev) {
     return (uint32_t)((dev&0xffU)|((dev>>12)&~0xffULL));
 }
 static uint64_t write_linux_statx(const struct nas_linux_stat *st,
+                                  const struct nas_stat_attachment *attachment,
                                   uint64_t destination) {
     struct nas_linux_statx sx={0};
     sx.mask=0x7ffU; /* STATX_BASIC_STATS; no fictitious birth time. */
@@ -672,17 +694,11 @@ static uint64_t write_linux_statx(const struct nas_linux_stat *st,
      * equivalent to reporting 'not a mount root': xstatx_full() rejects
      * that as EUNATCH, freezing the original systemd PID1 even though
      * /proc, /sys and /dev are genuinely attached. */
-    uint64_t mount_id=0;
-    bool mount_root=false;
-    int mrc=(st->dev && st->ino) ?
-        nas_vfs_statx_mount_identity(st->dev,st->ino,
-                                     &mount_id,&mount_root) : -ENOENT;
-    if(mrc && mrc!=-ENOENT)return (uint64_t)(int64_t)mrc;
-    if(!mrc) {
+    if(attachment->id) {
         sx.mask|=0x1000U; /* STATX_MNT_ID, actual VFS attachment ID. */
-        sx.mnt_id=mount_id;
+        sx.mnt_id=attachment->id;
         sx.attributes_mask|=0x2000ULL; /* STATX_ATTR_MOUNT_ROOT */
-        if(mount_root)sx.attributes|=0x2000ULL;
+        if(attachment->root)sx.attributes|=0x2000ULL;
     }
     sx.blksize=(uint32_t)st->blksize;
     sx.nlink=(uint32_t)st->nlink;
@@ -716,8 +732,9 @@ static uint64_t sys_statx_boot(uint64_t dirfd, uint64_t pathname,
     if((flags&AT_STATX_SYNC_TYPE)==AT_STATX_SYNC_TYPE ||
        (mask&0x80000000ULL))return (uint64_t)-EINVAL;
     struct nas_linux_stat st;
-    int rc=stat_at_snapshot(dirfd,pathname,flags,&st);
-    return rc ? (uint64_t)(int64_t)rc : write_linux_statx(&st,statbuf);
+    struct nas_stat_attachment attachment;
+    int rc=stat_at_snapshot(dirfd,pathname,flags,&st,&attachment);
+    return rc ? (uint64_t)(int64_t)rc : write_linux_statx(&st,&attachment,statbuf);
 }
 
 /* Linux x86-64 linux_dirent64: ino64, off64, reclen16, dtype8, name[].

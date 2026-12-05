@@ -672,17 +672,18 @@ int nas_vfs_create_anonymous(const struct nas_vfs_type *type,uint64_t mode,
     }
     return found_mount ? -EROFS:-ENODEV;
 }
-int nas_vfs_statx_mount_identity(uint64_t device,uint64_t ino,
+int nas_vfs_statx_mount_identity(uint64_t attachment,uint64_t ino,
                                  uint64_t *mount_id,bool *is_mount_root) {
-    if(!device || !ino || !mount_id || !is_mount_root)return -EINVAL;
+    if(!attachment || !ino || !mount_id || !is_mount_root)return -EINVAL;
     *mount_id=0;
     *is_mount_root=false;
     ensure_defaults();
-    /* nas_vfs_node_device() reports this immutable attachment incarnation.
-     * Re-attaching a filesystem never reuses a previously published ID. */
+    /* The input is the owned mount incarnation, not a stat device number.
+     * Re-attaching a filesystem never reuses a published mount ID. */
     for(unsigned i=0;i<mount_slots;i++) {
         struct mount_slot *slot=mount_slot_at(i);
-        if(!slot->used || slot->device_id!=device)continue;
+        if(!slot->used || slot->device_id!=attachment)continue;
+        if(worker_mount_denied(&slot->superblock))return -EBUSY;
         if(!slot->statx_root_cached) {
             struct nas_fs_node root={0};
             int rc=slot->superblock.type->root(&slot->superblock,&root);
@@ -2958,6 +2959,42 @@ int nas_vfs_mount_view_hide_leaf(struct nas_vfs_mount_view *view,
     return 0;
 }
 
+/* Check the same projected edges as scoped namei. This is topology-only
+ * and may be replayed after the worker's potentially blocking lookup. */
+static int private_attach_check_view(const struct nas_vfs_mount_view *view,
+                                     const struct nas_vfs_dentry *target) {
+    const struct nas_vfs_dentry *parent=target->parent;
+    bool parent_visible=false;
+    unsigned cursor=0;
+    const struct mount_slot *visible;
+    while((visible=next_visible_attachment(view,&cursor))) {
+        if(&visible->superblock==parent->node.mount &&
+           visible->device_id==parent->node.mount_id)parent_visible=true;
+        const struct nas_vfs_dentry *edge_parent;
+        const char *edge_name;
+        if(!mount_project_edge(visible,&edge_parent,&edge_name))continue;
+        if(edge_parent==parent && !strcmp(edge_name,target->name))
+            return -EEXIST;
+        /* Do not strand ordinary or private child mounts behind the new
+         * overlay. Stacking/reparenting is not part of this contract. */
+        if(edge_parent && dentry_contains(target,edge_parent))return -EBUSY;
+    }
+    return parent_visible ? 0 : -ENOENT;
+}
+static bool private_underlay_needs_worker(const struct nas_vfs_mount *mount) {
+    /* Immutable providers keep their original behavior. Mutable providers
+     * using asynchronous I/O must serialize both attach and receipt detach
+     * on the same exact provider worker, not an arbitrary kernel thread. */
+    return mount && !mount->type->read_only && mount->worker_io;
+}
+static bool private_underlay_worker_available(const struct nas_vfs_mount *mount) {
+    if(!private_underlay_needs_worker(mount))return true;
+#ifdef NAS_ENABLE_M180_FS_USER_IRQ
+    return !worker_mount_denied(mount);
+#else
+    return false;
+#endif
+}
 /* Internal provider registration only. A private attachment keeps backend
  * identity in the same stable registry, but participates exclusively in
  * its receipt's view membership. Its Dentry anchors do NOT own that view. */
@@ -2984,35 +3021,29 @@ int nas_vfs_mount_view_register_private(struct nas_vfs_mount_view *view,
     if(!covered.is_dir)return -ENOTDIR;
     struct nas_vfs_dentry *parent=target->dentry->parent;
     if(!parent)return -EBUSY;
-    if(!parent->node.filesystem->read_only || covered.mount!=parent->node.mount ||
+    if(covered.mount!=parent->node.mount ||
        covered.mount_id!=parent->node.mount_id)return -EOPNOTSUPP;
-    /* No mutable shared-underlay target until rename/unlink across
-     * namespaces get explicit semantics. RO here means provider intrinsic. */
-    for(struct nas_vfs_dentry *d=target->dentry;d;d=d->parent)
-        if(d->detached)return -ENOENT;
-    bool parent_visible=false;
-    unsigned cursor=0;
-    const struct mount_slot *visible;
-    while((visible=next_visible_attachment(view,&cursor))) {
-        if(&visible->superblock==parent->node.mount &&
-           visible->device_id==parent->node.mount_id)parent_visible=true;
-        if(visible->parent_path.dentry==parent &&
-           !strcmp(visible->covered_name,target->dentry->name))return -EEXIST;
-        /* The narrow attach case cannot strand inherited ordinary
-         * child mounts behind this overlay. Preserve their namei and
-         * mountinfo connectivity until real stacking/reparenting exists. */
-        if(visible->parent_path.dentry &&
-           dentry_contains(target->dentry,visible->parent_path.dentry))
-            return -EBUSY;
-    }
-    if(!parent_visible)return -ENOENT;
+    /* For mutable providers, an exact cover may be moved or disconnected
+     * by another view. Admit only real provider operations that preserve
+     * each pinned directory through rewrite/removal. An ordinary RO
+     * remount is not proof that a mutable provider can never change. */
+    const bool movable=!covered.filesystem->read_only;
+    if(movable && (!covered.filesystem->unlink || !covered.filesystem->rename ||
+                   !covered.filesystem->unlink_open_dir_safe ||
+                   !covered.filesystem->rename_replace_open_safe))
+        return -EOPNOTSUPP;
+    if(!private_underlay_worker_available(covered.mount))return -EBUSY;
     char path[256];
-    rc=nas_vfs_path_string(target,path);
+    rc=nas_vfs_path_string(target,path); /* checks all anchored ancestors */
     if(rc)return rc;
     if(!canonical_mountpoint(registration->mountpoint) ||
        strcmp(path,registration->mountpoint))return -EINVAL;
+    rc=private_attach_check_view(view,target->dentry);
+    if(rc)return rc;
     /* A held directory in a covered ancestor is a valid File anchor,
-     * but not a currently reachable namespace mount target. */
+     * but not a currently reachable namespace mount target. The lookup
+     * confirms the exact owned Path; it never chooses the attachment
+     * target by spelling. Worker providers may park during this step. */
     struct nas_vfs_path present={0};
     rc=nas_fs_lookup_path_in_view(view,NULL,NULL,path,true,&present);
     if(rc)return rc;
@@ -3020,6 +3051,18 @@ int nas_vfs_mount_view_register_private(struct nas_vfs_mount_view *view,
     rc=nas_vfs_path_put(&present);
     if(rc)return rc;
     if(!same)return -ESTALE;
+    /* Everything from this recheck to publication is memory-only. Check
+     * ancestry, spelling and view membership again after the last provider
+     * lookup and use the current owned parent for refcount publication. */
+    char now[256];
+    rc=nas_vfs_path_string(target,now);
+    if(rc)return rc;
+    if(strcmp(path,now))return -ESTALE;
+    parent=target->dentry->parent;
+    if(!parent || covered.mount!=parent->node.mount ||
+       covered.mount_id!=parent->node.mount_id)return -ESTALE;
+    rc=private_attach_check_view(view,target->dentry);
+    if(rc)return rc;
     const char *source=registration->source_label ?
                        registration->source_label : registration->type->name;
     if(strlen(source)>=sizeof(((struct mount_slot *)0)->source_label))
@@ -3036,6 +3079,7 @@ int nas_vfs_mount_view_register_private(struct nas_vfs_mount_view *view,
            s->device_id==parent->node.mount_id)parent_slot=s;
     }
     if(!parent_slot)return -ESTALE;
+    if(movable && parent_slot->private_attachment)return -EOPNOTSUPP;
     if(parent_slot->child_refs==UINT32_MAX)return -EMFILE;
     if(at==mount_slots) {
         rc=grow_mount_slots();
@@ -3150,6 +3194,11 @@ int nas_vfs_mount_view_unregister_private(struct nas_vfs_mount_view *view,
         if(!slot->private_attachment || slot->registration!=registration ||
            m->incarnation!=id || slot->device_id!=id)continue;
         if(slot->open_refs || slot->child_refs || slot->private_writers)return -EBUSY;
+        /* Even a disconnected receipt still owns real underlay anchors;
+         * dropping the last pin may perform durable provider orphan I/O. */
+        const struct nas_fs_node *cover=mount_covered_inode(slot);
+        if(!cover)return -ESTALE;
+        if(!private_underlay_worker_available(cover->mount))return -EBUSY;
         if(slot->view_refs!=1)return -ESTALE;
         unsigned at=0;
         for(;at<mount_slots && mount_slot_at(at)!=slot;at++) {}

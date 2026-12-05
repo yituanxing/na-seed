@@ -29,13 +29,24 @@ case "$xfwm_wait" in
     *) exit 2 ;;
 esac
 stream_latency=${NAS_EXPERIMENT_READY_STREAM_LATENCY:-0}
-case "$stream_latency" in
+bootstrap_defaults=${NAS_ALPINE_XFWM_BOOTSTRAP_DEFAULTS:-0}
+stream_burst=${NAS_EXPERIMENT_READY_STREAM_BURST:-0}
+burst_compositor_ab=${NAS_ALPINE_BURST_COMPOSITOR_AB:-0}
+case "$burst_compositor_ab" in
     0) ;;
-    1) test "$xfwm_wait" = 1 && test "$xfwm_compositor" = stock ||
-         { echo "stream-latency comparison requires the unchanged stock KVM Xfce lane and timing observer" >&2; exit 2; } ;;
+    1) test "$xfwm_wait" = 1 && test "$stream_latency" = 1 &&
+         test "$stream_burst" = 1 && test "$bootstrap_defaults" = 0 &&
+         { test "$xfwm_compositor" = stock || test "$xfwm_compositor" = off; } ||
+         { echo "burst/compositor A/B needs unseeded stock or compositor-off KVM with identical burst and observer" >&2; exit 2; } ;;
     *) exit 2 ;;
 esac
-bootstrap_defaults=${NAS_ALPINE_XFWM_BOOTSTRAP_DEFAULTS:-0}
+case "$stream_latency" in
+    0) ;;
+    1) test "$xfwm_wait" = 1 &&
+         { test "$xfwm_compositor" = stock || test "$burst_compositor_ab" = 1; } ||
+         { echo "stream latency requires stock KVM Xfce or its explicit burst/compositor comparison" >&2; exit 2; } ;;
+    *) exit 2 ;;
+esac
 case "$bootstrap_defaults" in
     0) ;;
     1) test "$stream_latency" = 1 && test "$xfwm_wait" = 1 &&
@@ -43,14 +54,24 @@ case "$bootstrap_defaults" in
          { echo "vendor-default bootstrap is only an explicit Alpine diagnostic" >&2; exit 2; } ;;
     *) exit 2 ;;
 esac
-stream_burst=${NAS_EXPERIMENT_READY_STREAM_BURST:-0}
 case "$stream_burst" in
     0) ;;
     1) test "$stream_latency" = 1 && test "$bootstrap_defaults" = 0 &&
-         { test "$xfwm_wait" = 1 && test "$xfwm_compositor" = stock; } ||
-         { echo "stream burst requires opt-in original unseeded Alpine with stream sampling" >&2; exit 2; } ;;
+         test "$xfwm_wait" = 1 &&
+         { test "$xfwm_compositor" = stock || test "$burst_compositor_ab" = 1; } ||
+         { echo "stream burst requires opt-in unseeded Alpine with stream sampling" >&2; exit 2; } ;;
     *) exit 2 ;;
 esac
+# Host-only preflight of the exact conditional path before extraction or boot.
+# CI never sets this variable in the boot step.
+if [ "${NAS_ALPINE_XFWM_CONTROLS_ONLY:-0}" = 1 ]; then
+    printf 'ALPINE_XFWM_CONTROLS_OK comparator=%s compositor=%s stream=%s burst=%s defaults=%s\n' \
+        "$burst_compositor_ab" "$xfwm_compositor" "$stream_latency" "$stream_burst" "$bootstrap_defaults"
+    exit 0
+fi
+if [ "$burst_compositor_ab" = 1 ]; then
+    echo "ALPINE_BURST_COMPOSITOR_AB=$xfwm_compositor"
+fi
 root="$work/root"
 mkdir -p "$work"
 version=3.23.7

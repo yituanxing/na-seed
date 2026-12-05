@@ -275,6 +275,213 @@ static void attachment_writer_contract(void) {
     assert(nas_vfs_unregister_mount(&underlay)==0);
 }
 
+#ifdef NAS_ENABLE_M180_FS_USER_IRQ
+#include "../kernel/fs/broker.h"
+static bool any_worker,mount_worker;
+static bool provider_is_worker,provider_cover_missing,provider_cover_replaced;
+static bool inspect_pending,interleaved,provider_rename_fails;
+static const char *provider_cover_name="tmp";
+static unsigned provider_lookups,provider_final_releases;
+static struct nas_vfs_path *mount_request_owned;
+bool nas_kthread_in_worker(void) {return any_worker;}
+bool nas_kthread_park(struct nas_wait_queue *queue) {(void)queue;assert(0);return false;}
+bool nas_lwext4_async_worker_current(void) {return mount_worker;}
+static int mutable_root(const struct nas_vfs_mount *mnt,struct nas_fs_node *out) {
+    assert(!provider_is_worker || mount_worker);
+    return root(mnt,out);
+}
+static int mutable_lookup(const struct nas_fs_node *parent,const char *leaf,
+                          struct nas_fs_node *out) {
+    assert(!provider_is_worker || mount_worker);
+    ++provider_lookups;
+    if(parent->ino!=1 || (strcmp(leaf,"tmp") && strcmp(leaf,"moved")))return -ENOENT;
+    if(inspect_pending && !interleaved) {
+        /* An external Task may run while this provider's exact namei waits
+         * for an IRQ. A competing attach must not reuse the reserved
+         * registration even if it will later be denied by worker policy. */
+        assert(any_worker && mount_worker && mount_request_owned);
+        struct runtime_tmpfs *pending=&runtime_tmpfs[0];
+        assert(pending->pending && !pending->used && pending->root &&
+               pending->mount.private_data==pending->root &&
+               pending->quota.max_inodes==8 && pending->quota.used_inodes==1);
+        struct nas_tmp_file *orig_root=pending->root;
+        interleaved=true;
+        any_worker=mount_worker=false;
+        uint64_t bad=70;
+        assert(nas_vfs_mount_private_tmpfs(mount_request_owned->view,
+            mount_request_owned,0700,false,2,3,&bad)==-EBUSY && !bad);
+        assert(pending->pending && !pending->used && pending->root==orig_root &&
+               pending->quota.max_inodes==8 && pending->quota.used_inodes==1);
+        assert(!runtime_tmpfs[1].pending && !runtime_tmpfs[1].used &&
+               !runtime_tmpfs[1].root && !runtime_tmpfs[1].quota.used_inodes);
+        any_worker=mount_worker=true;
+    }
+    if(strcmp(leaf,provider_cover_name))return -ENOENT;
+    if(provider_cover_missing && !provider_cover_replaced)return -ENOENT;
+    *out=(struct nas_fs_node){.ino=provider_cover_replaced ? 43 : 42,
+                              .is_dir=true,.mode=0040755};
+    return 0;
+}
+static int mutable_rmdir(const struct nas_fs_node *parent,const char *leaf,
+                         uint64_t flags) {
+    assert((!provider_is_worker || mount_worker) && parent->ino==1 &&
+           !strcmp(leaf,provider_cover_name) && flags==0x200 && !provider_cover_missing);
+    provider_cover_missing=true;
+    return 0;
+}
+static int mutable_rename(const struct nas_fs_node *a,const char *old_name,
+                          const struct nas_fs_node *b,const char *new_name,
+                          uint64_t flags) {
+    assert((!provider_is_worker || mount_worker) && a->ino==1 && b->ino==1 &&
+           !strcmp(old_name,provider_cover_name) && !flags && !provider_cover_missing);
+    if(provider_rename_fails)return -EIO;
+    assert(!strcmp(new_name,"tmp") || !strcmp(new_name,"moved"));
+    provider_cover_name=!strcmp(new_name,"tmp")?"tmp":"moved";
+    return 0;
+}
+uint32_t nas_inotify_rename_cookie(void) {return 1;}
+static void mutable_last_pin(const struct nas_fs_node *node) {
+    assert(!provider_is_worker || mount_worker);
+    if(node->ino==42)++provider_final_releases;
+}
+struct private_mount_work {
+    struct nas_vfs_path target;
+    uint64_t receipt;
+};
+static int64_t mutable_attachment_work(void *opaque) {
+    struct private_mount_work *work=opaque;
+    assert(any_worker && mount_worker && work->target.view && work->target.dentry);
+    assert(!nas_current_task);
+    mount_request_owned=&work->target;
+    inspect_pending=true;
+    int rc=nas_vfs_mount_private_tmpfs_with_flags(work->target.view,&work->target,
+        01777,false,4,8,NAS_VFS_MOUNT_NOSUID|NAS_VFS_MOUNT_NODEV,&work->receipt);
+    inspect_pending=false;
+    mount_request_owned=NULL;
+    assert(nas_vfs_path_put(&work->target)==0);
+    return rc;
+}
+static void mutable_worker_underlay_contract(bool use_worker) {
+    struct nas_vfs_type mutable={
+        .name="mutable-dirs",.root=mutable_root,.lookup_child=mutable_lookup,
+        .unlink=mutable_rmdir,.rename=mutable_rename,
+        .last_inode_unpin=mutable_last_pin,
+        .unlink_open_dir_safe=true,.rename_replace_open_safe=true};
+    struct nas_vfs_mount base={.type=&mutable,.mountpoint="/",.worker_io=use_worker};
+    provider_is_worker=use_worker;
+    provider_cover_missing=provider_cover_replaced=false;
+    provider_cover_name="tmp";
+    unsigned releases_before=provider_final_releases;
+    struct nas_vfs_mount_view *view=NULL,*peer=NULL;
+    struct nas_vfs_path cover={0},peer_cover={0},found={0},root_path={0},held={0};
+    any_worker=mount_worker=use_worker;
+    assert(nas_vfs_register_mount(&base)==0);
+    assert(nas_vfs_mount_view_capture(&view)==0);
+    assert(nas_vfs_mount_view_capture(&peer)==0);
+    assert(nas_fs_lookup_path_in_view(view,NULL,NULL,"/tmp",false,&cover)==0);
+    assert(nas_fs_lookup_path_in_view(peer,NULL,NULL,"/tmp",false,&peer_cover)==0);
+    assert(cover.dentry==peer_cover.dentry && cover.view!=peer_cover.view);
+    uint64_t id=0,bad=1;
+    assert(nas_vfs_mount_private_tmpfs(view,&peer_cover,0700,false,2,3,&bad)==-EXDEV &&
+           !bad);
+    mutable.rename_replace_open_safe=false;
+    assert(nas_vfs_mount_private_tmpfs(view,&cover,0700,false,2,3,&bad)==-EOPNOTSUPP &&
+           !bad);
+    mutable.rename_replace_open_safe=true;
+    if(use_worker) {
+        unsigned before=provider_lookups;
+        mount_worker=false; /* an unrelated kernel worker is not the owner */
+        assert(nas_vfs_mount_private_tmpfs(view,&cover,0700,false,2,3,&bad)==-EBUSY &&
+               !bad && provider_lookups==before);
+        any_worker=false;
+        struct nas_fs_broker_request *req=nas_fs_broker_request_new(
+            sizeof(struct private_mount_work),mutable_attachment_work,NULL);
+        assert(req);
+        struct private_mount_work *work=nas_fs_broker_request_payload(req);
+        assert(nas_vfs_path_get(&cover,&work->target)==0);
+        assert(nas_vfs_path_put(&cover)==0);
+        assert(nas_fs_broker_request_submit(req)==0 && !nas_fs_broker_request_ready(req));
+        nas_fs_broker_request_shutdown(); /* drain the real queue, then exit */
+        any_worker=mount_worker=true;
+        nas_fs_broker_serve();
+        assert(nas_fs_broker_request_ready(req) && nas_fs_broker_request_result(req)==0 &&
+               interleaved && !work->target.dentry);
+        assert(nas_fs_broker_request_claim(req));
+        id=work->receipt;
+        nas_fs_broker_request_detach(req);
+        struct nas_fs_broker_stats stats={0};
+        nas_fs_broker_get_stats(&stats);
+        assert(stats.submitted==1 && stats.started==1 && stats.completed==1 &&
+               nas_fs_broker_shutdown_complete());
+    } else {
+        assert(nas_vfs_mount_private_tmpfs_with_flags(view,&cover,01777,false,4,8,
+              NAS_VFS_MOUNT_NOSUID|NAS_VFS_MOUNT_NODEV,&id)==0);
+        assert(nas_vfs_path_put(&cover)==0);
+    }
+    assert(id && has_attachment(view,id) && !has_attachment(peer,id));
+    assert(nas_fs_lookup_path_in_view(view,NULL,NULL,"/tmp",true,&held)==0 &&
+           held.mount_id==id);
+    struct nas_fs_node node;
+    assert(nas_vfs_path_node(&held,&node)==0 && node.mode==0041777 &&
+           node.mount->private_restrictions==(NAS_VFS_MOUNT_NOSUID|NAS_VFS_MOUNT_NODEV));
+    assert(nas_fs_lookup_path_in_view(peer,NULL,NULL,"/tmp",true,&found)==0 &&
+           found.dentry==peer_cover.dentry);
+    assert(nas_vfs_path_put(&found)==0);
+    assert(nas_vfs_path_root_in_view(view,&root_path)==0);
+    assert(nas_vfs_unlink_child(&root_path,"tmp",0x200)==-EBUSY);
+    assert(nas_vfs_rename_child_with_intent(&root_path,"tmp",&root_path,"moved",0,false)
+           ==-EBUSY);
+    assert(nas_vfs_path_put(&root_path)==0 && !provider_cover_missing);
+    assert(nas_vfs_path_root(&root_path)==0);
+    provider_rename_fails=true;
+    assert(nas_vfs_rename_child_with_intent(&root_path,"tmp",&root_path,"moved",0,false)
+           ==-EIO);
+    provider_rename_fails=false;
+    assert(nas_fs_lookup_path_in_view(view,NULL,NULL,"/tmp",true,&found)==0 &&
+           found.dentry==held.dentry);
+    assert(nas_vfs_path_put(&found)==0);
+    assert(nas_vfs_rename_child_with_intent(&root_path,"tmp",&root_path,"moved",0,false)
+           ==0);
+    assert(nas_fs_lookup_path_in_view(view,NULL,NULL,"/tmp",true,&found)==-ENOENT);
+    assert(nas_fs_lookup_path_in_view(view,NULL,NULL,"/moved",true,&found)==0 &&
+           found.dentry==held.dentry);
+    assert(nas_vfs_path_put(&found)==0);
+    assert(nas_fs_lookup_path_in_view(peer,NULL,NULL,"/moved",true,&found)==0 &&
+           found.dentry==peer_cover.dentry);
+    assert(nas_vfs_path_put(&found)==0);
+    assert(nas_vfs_rename_child_with_intent(&root_path,"moved",&root_path,"tmp",0,false)
+           ==0);
+    assert(nas_vfs_unlink_child(&root_path,"tmp",0x200)==0);
+    assert(nas_vfs_path_put(&root_path)==0 && provider_cover_missing &&
+           !has_attachment(view,id));
+    assert(nas_fs_lookup_path_in_view(view,NULL,NULL,"/tmp",true,&found)==-ENOENT);
+    assert(nas_vfs_mount_private_tmpfs(peer,&peer_cover,0700,false,2,3,&bad)==-ENOENT &&
+           !bad);
+    provider_cover_replaced=true;
+    assert(nas_fs_lookup_path_in_view(view,NULL,NULL,"/tmp",true,&found)==0 &&
+           nas_vfs_path_node(&found,&node)==0 && node.ino==43 &&
+           found.dentry!=peer_cover.dentry && found.mount_id!=id);
+    assert(nas_vfs_path_put(&found)==0);
+    assert(nas_vfs_path_parent(&held,NULL,&found)==0 && found.dentry==held.dentry);
+    assert(nas_vfs_path_put(&found)==0);
+    assert(nas_vfs_umount_private_tmpfs(id)==-EBUSY); /* anchored private root */
+    assert(nas_vfs_path_put(&held)==0 && nas_vfs_path_put(&peer_cover)==0);
+    assert(provider_final_releases==releases_before); /* receipt still owns cover */
+    if(use_worker) {
+        mount_worker=false;
+        assert(nas_vfs_umount_private_tmpfs(id)==-EBUSY &&
+               provider_final_releases==releases_before); /* wrong worker */
+        mount_worker=true;
+    }
+    assert(nas_vfs_umount_private_tmpfs(id)==0 &&
+           provider_final_releases==releases_before+1);
+    nas_vfs_mount_view_put(view);
+    nas_vfs_mount_view_put(peer);
+    assert(nas_vfs_unregister_mount(&base)==0 && !dentry_live);
+    any_worker=mount_worker=false;
+}
+#endif
+
 int main(void) {
     defaults_ready=true;
     attachment_writer_contract();
@@ -468,6 +675,11 @@ int main(void) {
            runtime_tmpfs[0].quota.used_inodes==0 &&
            runtime_tmpfs[1].quota.used_inodes==0);
     detached_mapping_contract();
+#ifdef NAS_ENABLE_M180_FS_USER_IRQ
+    mutable_worker_underlay_contract(false);
+    mutable_worker_underlay_contract(true);
+    puts("VFS_PRIVATE_MUTABLE_WORKER_UNDERLAY_CONTRACT_PASS");
+#endif
     puts("VFS_PRIVATE_TMPFS_CONTRACT_PASS");
     return 0;
 }

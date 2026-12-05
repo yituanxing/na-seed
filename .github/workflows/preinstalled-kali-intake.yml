@@ -79,6 +79,11 @@ jobs:
         run: |
           cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -I build/deps -I kernel tests/task-mount-view-contract.c kernel/task/wait_queue.c -o /tmp/naseed-task-view
           /tmp/naseed-task-view
+      - name: Check statx exact attachment independently of backing device
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -I kernel -I build/deps \
+            tests/statx-mount-attachment-contract.c -o /tmp/naseed-statx-attachment
+          /tmp/naseed-statx-attachment
       - name: Check captured mount-view traversal and Path lifetime
         run: |
           cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -I kernel tests/vfs-mount-view-namei-contract.c -o /tmp/naseed-vfs-mount-namei
@@ -100,6 +105,12 @@ jobs:
             -DNAS_ENABLE_M253_NONROOT_DAC -DNAS_M253_DAC_ENFORCEMENT_COMPLETE \
             tests/vfs-private-tmpfs-contract.c kernel/tmpfs.c kernel/fs/tmp_namespace.c kernel/bootfs.c -o /tmp/naseed-private-tmpfs-dac
           /tmp/naseed-private-tmpfs-dac
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -I build/deps -I kernel \
+            -DNAS_ENABLE_M179_FS_IRQ -DNAS_ENABLE_M180_FS_USER_IRQ -DNAS_ENABLE_VIRTIO_BLK_ASYNC \
+            -DNAS_ENABLE_M253_NONROOT_DAC -DNAS_M253_DAC_ENFORCEMENT_COMPLETE \
+            tests/vfs-private-tmpfs-contract.c kernel/tmpfs.c kernel/fs/tmp_namespace.c kernel/bootfs.c \
+            kernel/fs/broker.c kernel/task/wait_queue.c -o /tmp/naseed-private-tmpfs-worker \
+            && /tmp/naseed-private-tmpfs-worker
       - name: Audit official installed Kali 2026.3 Xfce QCOW2
         run: |
           bash -n tests/preinstalled-kali-image-intake.sh

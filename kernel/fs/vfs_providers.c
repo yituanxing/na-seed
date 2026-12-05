@@ -496,7 +496,7 @@ static struct runtime_tmpfs {
     struct nas_tmp_file *root;
     struct nas_vfs_mount_view *view; /* leased until exact VFS unregister */
     uint64_t private_receipt;
-    bool used;
+    bool used,pending;
 } runtime_tmpfs[NAS_RUNTIME_TMPFS_MAX];
 
 static int mount_tmpfs(const char *target,const char *source,
@@ -513,14 +513,23 @@ static int mount_tmpfs(const char *target,const char *source,
        (restrictions && !view))return -EINVAL;
     struct runtime_tmpfs *entry=NULL;
     for(unsigned i=0;i<NAS_RUNTIME_TMPFS_MAX;i++)
-        if(!runtime_tmpfs[i].used) {entry=&runtime_tmpfs[i];break;}
+        if(!runtime_tmpfs[i].used && !runtime_tmpfs[i].pending) {
+            entry=&runtime_tmpfs[i];break;
+        }
     if(!entry)return -ENOSPC;
+    /* Exact worker namei can park on IRQ after this allocation. Do not
+     * expose a half-attached mount, or let a native attach reuse its root,
+     * quota, and registration token while the worker is suspended. */
+    entry->pending=true;
     entry->quota=(struct nas_tmp_quota){
         .max_pages=max_pages,.max_inodes=max_inodes,
         .strict_atime=strict_atime
     };
     struct nas_tmp_file *root=tmp_inode_alloc_quota(true,mode,&entry->quota);
-    if(!root)return -ENOMEM;
+    if(!root) {
+        *entry=(struct runtime_tmpfs){0};
+        return -ENOMEM;
+    }
     root->is_mount_root=true;
     tmp_inode_link(root); /* superblock's reference until detach */
     memcpy(entry->target,target,strlen(target)+1);
@@ -539,10 +548,11 @@ static int mount_tmpfs(const char *target,const char *source,
     if(rc) {
         root->is_mount_root=false;
         tmp_inode_unlink(root);
-        entry->root=NULL;
+        *entry=(struct runtime_tmpfs){0};
         return rc;
     }
     entry->used=true;
+    entry->pending=false;
     entry->view=view;
     entry->private_receipt=id;
     if(receipt)*receipt=id;

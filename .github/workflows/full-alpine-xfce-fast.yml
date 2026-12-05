@@ -79,6 +79,9 @@ jobs:
           cc -O2 -Wall -Wextra -Werror -c tests/full-alpine-siginfo-probe.c -o /tmp/alpine-siginfo-probe.o
           cc -O2 -Wall -Wextra -Werror -c tests/full-alpine-lightdm-preexec-probe.c -o /tmp/alpine-lightdm-preexec.o
           cc -O2 -Wall -Wextra -Werror -c tests/full-alpine-sysfs-device-probe.c -o /tmp/alpine-sysfs-device.o
+      - name: Exercise exact burst and compositor option guard
+        run: |
+          sh tests/alpine-xfwm-boot-controls-contract.sh
       - name: Verify genuine cgroup child is detached before sysfs
         run: |
           cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -I kernel \
@@ -119,6 +122,7 @@ jobs:
       - name: Boot genuine Alpine LightDM/Xorg/Xfce with VirGL and open Thunar
         env:
           NAS_ALPINE_X86_ACCEL: kvm
+          NAS_ALPINE_BURST_COMPOSITOR_AB: ${{ (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-burst-compositor-ab]')) && '1' || '0' }}
           NAS_ALPINE_XFWM_COMPOSITOR: ${{ matrix.xfwm_compositor }}
           NAS_EXPERIMENT_READY_STREAM_LATENCY: ${{ matrix.stream_latency }}
           NAS_EXPERIMENT_READY_STREAM_BURST: ${{ matrix.stream_burst }}
