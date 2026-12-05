@@ -75,6 +75,7 @@ struct nas_vfs_dirent {
 struct nas_vfs_statfs {
     uint64_t magic, block_size, blocks, free_blocks, available_blocks;
     uint64_t files, free_files, fragment_size, name_max;
+    bool effective_read_only; /* populated by VFS, never a provider hint */
 };
 struct nas_vfs_type {
     const char *name;

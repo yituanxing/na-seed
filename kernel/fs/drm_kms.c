@@ -257,6 +257,18 @@ static int scanout_copy(struct kms_framebuffer *fb) {
     bool direct_gpu=false;
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
     if(fb->gpu_bo_handle) {
+#if defined(NAS_EXPERIMENT_ALPINE_VIRGL_COPY_SCANOUT)
+        /* Isolation control only: render normally via VirGL, but do not
+         * bind its front image directly as a host plane. Acquire the exact
+         * File-owned image through the existing full-image fenced transfer.
+         * Its GEM and render File stay pinned by fb until after real present.
+         * The normal live refresh pacing still applies; this path is more
+         * expensive than direct scanout and is not a general driver fallback. */
+        int rc=nas_tgos_original_gpu_render_readback_fb(
+            fb->gpu_source_slot,fb->gpu_source_handle,
+            KMS_WIDTH,KMS_HEIGHT,KMS_PITCH);
+        if(rc)return rc;
+#else
         /* Direct host scanout of the actual original VirGL resource.
          * The KMS framebuffer independently pins its GEM and source File;
          * no CPU-built stand-in image is allowed to overwrite the 3D plane.
@@ -310,6 +322,7 @@ static int scanout_copy(struct kms_framebuffer *fb) {
             }
             return 0;
         }
+#endif
     } else {
         /* A CPU dumb BO must see the original stable 2D scanout, not a
          * previous GPU image whose host resource may subsequently retire. */
@@ -350,7 +363,25 @@ static int scanout_copy(struct kms_framebuffer *fb) {
     }
     /* The direct plane was already FLUSHed by original TGOSKits; a
      * subsequent 2D present would incorrectly replace its live pixels. */
+#if defined(NAS_EXPERIMENT_ALPINE_VIRGL_COPY_SCANOUT)
+    if(fb->gpu_bo_handle) {
+        /* Stage every byte before changing the host plane, and wait for the
+         * old binding to retire before using the original 2D present path.
+         * In this opt-in build no 3D plane is normally bound in the first place. */
+        int rc=nas_tgos_original_gpu_render_restore_scanout();
+        if(rc)return rc;
+    }
+#endif
     int present_rc=direct_gpu?0:nas_display_present();
+#if defined(NAS_EXPERIMENT_ALPINE_VIRGL_COPY_SCANOUT)
+    if(fb->gpu_bo_handle && !present_rc && audit) {
+        nas_print("[KMS VIRGL COPY SCANOUT] real framebuffer presented fb=");
+        nas_dec(fb->id);
+        nas_print(" source_slot=");nas_dec(fb->gpu_source_slot);
+        nas_print(" source_bo=");nas_dec(fb->gpu_source_handle);
+        nas_print("\n");
+    }
+#endif
     if(audit) {
         nas_print("[KMS ACTUAL FRAME] fb=");nas_dec(fb->id);
         nas_print(" samples=");nas_dec(samples);

@@ -1,15 +1,10 @@
-/* Real VFS attachments and metadata encode path. Deliberately give them
- * one reported backing stat device, as future bind aliases must have. */
+/* Real VFS attachments and metadata encode path. Associate two already
+ * registered fixture slots with one backing; no bind API is enabled. */
 #define main inherited_namei_contract
 #include "vfs-mount-view-namei-contract.c"
 #undef main
 static uint64_t shared_backing_device;
-static uint64_t fixture_node_device(const struct nas_fs_node *node) {
-    return nas_vfs_node_device(node) ? shared_backing_device : 0;
-}
-#define nas_vfs_node_device fixture_node_device
 #include "../kernel/fs/metadata_syscall.c"
-#undef nas_vfs_node_device
 bool nas_user_write_bytes(uint64_t addr,const uint8_t *src,uint64_t size) {
     memcpy((void *)(uintptr_t)addr,src,(size_t)size);
     return true;
@@ -32,8 +27,21 @@ uint64_t nas_fs_bootstrap_module_ino(const struct limine_file *f) {
 unsigned nas_pty_number(unsigned slot) {(void)slot;assert(0);return 0;}
 static int split_root(const struct nas_vfs_mount *mnt,struct nas_fs_node *out) {
     int rc=root(mnt,out);
-    if(!rc && mnt->private_data)out->ino=12;
+    if(!rc && strcmp(mnt->mountpoint,"/"))out->ino=12;
     return rc;
+}
+static int backing_statfs(const struct nas_fs_node *node,struct nas_vfs_statfs *info) {
+    assert(node->mount_id==shared_backing_device && !strcmp(node->mount->mountpoint,"/"));
+    info->magic=0x01021994;
+    info->blocks=73;
+    return 0;
+}
+static void expect_fstatfs(unsigned fd,bool ro) {
+    struct nas_linux_statfs fs={0};
+    assert(sys_fstatfs_boot(fd,(uintptr_t)&fs)==0);
+    assert(fs.type==0x01021994 && fs.blocks==73 &&
+           fs.fsid[0]==(int32_t)shared_backing_device && !fs.fsid[1]);
+    assert(!!(fs.flags&1)==ro);
 }
 static void expect_statx(const struct nas_fs_node *node,uint64_t expected_id,
                          bool expected_root) {
@@ -62,16 +70,22 @@ int main(void) {
     defaults_ready=true;
     struct nas_vfs_type provider=type;
     provider.root=split_root;
+    provider.statfs=backing_statfs;
     const struct nas_vfs_mount base={.type=&provider,.mountpoint="/"};
     const struct nas_vfs_mount alias_fixture={
-        .type=&provider,.mountpoint="/child",.private_data=(void *)1};
+        .type=&provider,.mountpoint="/child"};
     struct nas_vfs_path source={0},alias={0};
     struct nas_fs_node source_inode,alias_inode;
     assert(nas_vfs_register_mount(&base)==0);
     assert(nas_fs_lookup_path_at(NULL,NULL,"/child",true,&source)==0);
     assert(nas_vfs_path_node(&source,&source_inode)==0 && source_inode.ino==12);
-    shared_backing_device=source.mount_id; /* same Linux device on both */
+    shared_backing_device=source.mount_id;
     assert(nas_vfs_register_mount(&alias_fixture)==0);
+    struct mount_slot *owner=node_attachment_slot(&source_inode),*attachment=NULL;
+    for(unsigned i=0;i<mount_slots;i++)
+        if(mount_slot_at(i)->registration==&alias_fixture)attachment=mount_slot_at(i);
+    assert(owner && attachment && attachment!=owner && !attachment->open_refs);
+    attachment->backing=(struct inode_backing_identity){owner,owner->device_id};
     assert(nas_fs_lookup_path_at(NULL,NULL,"/child",true,&alias)==0);
     assert(nas_vfs_path_node(&alias,&alias_inode)==0 && alias_inode.ino==12);
     assert(source.mount_id!=alias.mount_id);
@@ -91,6 +105,27 @@ int main(void) {
     nas_open_files[0].vnode=source_inode;nas_open_files[0].vnode_pinned=true;
     nas_open_files[1].vnode=alias_inode;nas_open_files[1].vnode_pinned=true;
     nas_current_task=&task;
+    expect_fstatfs(3,false);
+    expect_fstatfs(4,false);
+    attachment->superblock.attachment_read_only=true;
+    expect_fstatfs(3,false);
+    expect_fstatfs(4,true);
+    struct nas_vfs_mount_snapshot snapshot={0};
+    bool found=false;
+    for(unsigned i=0;nas_vfs_mount_snapshot(i,&snapshot)==0;i++)
+        if(snapshot.mount_id==alias.mount_id) {
+            assert(snapshot.device==source.mount_id &&
+                   snapshot.read_only && !snapshot.super_read_only);
+            found=true;
+        }
+    assert(found);
+    owner->superblock.read_only=true;
+    expect_fstatfs(3,true);
+    expect_fstatfs(4,true);
+    attachment->superblock.attachment_read_only=false;
+    expect_fstatfs(4,true);
+    owner->superblock.read_only=false;
+    expect_fstatfs(4,false);
     expect_syscall(3,"",0x1000U,source.mount_id,false);
     expect_syscall(4,"",0x1000U,alias.mount_id,true);
     expect_syscall((uint64_t)-100,"",0x1000U,source.mount_id,false);

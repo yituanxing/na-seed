@@ -89,6 +89,8 @@ static struct inode_size_lease *free_inode_lease_slot(void) {
 /* Shared validation is defined after mount registry/default initialization,
  * but already used by stat/inode operations above that definition. */
 static int vfs_node_status(const struct nas_fs_node *node);
+static int vfs_node_checked(const struct nas_fs_node *node,struct nas_fs_node *provider);
+static bool slot_super_read_only(const struct mount_slot *slot);
 /* flock is keyed by two distinct owners: (backing,inode incarnation)
  * for conflict detection, and the shared File object pointer for lifetime.
  * No FD number, task and backend-specific inode struct appears here. */
@@ -228,21 +230,26 @@ uint64_t nas_vfs_node_size(const struct nas_fs_node *node) {
 }
 int nas_vfs_getattr(const struct nas_fs_node *node,struct nas_fs_node *out) {
     if(!out)return -EINVAL;
-    int status=vfs_node_status(node);
+    struct nas_fs_node provider;
+    int status=vfs_node_checked(node,&provider);
     if(status)return status;
     struct inode_size_lease *lease=inode_lease(node);
     if(lease_conflicts(lease,node))return -ESTALE;
-    *out=*node;
+    struct nas_fs_node attributes=provider;
     if(node->filesystem->getattr) {
-        int rc=node->filesystem->getattr(node,out);
+        int rc=node->filesystem->getattr(&provider,&attributes);
         if(rc)return rc;
-        if(out->filesystem!=node->filesystem || out->mount!=node->mount ||
-           out->inode!=node->inode || out->ino!=node->ino ||
-           out->rdev!=node->rdev ||
-           out->mount_id!=node->mount_id ||
-           out->is_dir!=node->is_dir)return -ESTALE;
+        if(attributes.filesystem!=provider.filesystem || attributes.mount!=provider.mount ||
+           attributes.inode!=provider.inode || attributes.ino!=provider.ino ||
+           attributes.rdev!=provider.rdev ||
+           attributes.mount_id!=provider.mount_id ||
+           attributes.is_dir!=provider.is_dir)return -ESTALE;
     }
-    if(lease)out->size=lease->size;
+    /* Provider metadata does not change the caller's visible attachment. */
+    attributes.mount=node->mount;
+    attributes.mount_id=node->mount_id;
+    if(lease)attributes.size=lease->size;
+    *out=attributes;
     return 0;
 }
 static void publish_inode_size(const struct nas_fs_node *node,uint64_t size) {
@@ -358,9 +365,8 @@ static bool private_write_target(const struct nas_vfs_mount_view *view,
         const struct mount_view_member *m=&view->members[i];
         const struct mount_slot *slot=m->slot;
         if(!slot->used || slot->device_id!=m->incarnation ||
-           !slot->private_attachment || slot->superblock.read_only ||
-           slot->superblock.attachment_read_only ||
-           slot->superblock.type->read_only)continue;
+           !slot->private_attachment || slot_super_read_only(slot) ||
+           slot->superblock.attachment_read_only)continue;
         if(!node || (&slot->superblock==node->mount &&
                      slot->device_id==node->mount_id))return true;
     }
@@ -427,6 +433,14 @@ static struct inode_backing_identity slot_backing(const struct mount_slot *slot)
         return (struct inode_backing_identity){0};
     return slot->backing;
 }
+/* Backing policy is live; attachment policy is an independent overlay.
+ * Do not copy the old provider RO bit into an alias and then trust it. */
+static bool slot_super_read_only(const struct mount_slot *slot) {
+    if(!slot)return true;
+    const struct inode_backing_identity key=slot_backing(slot);
+    return !key.slot || key.slot->superblock.read_only ||
+           key.slot->superblock.type->read_only;
+}
 static struct inode_backing_identity node_backing(const struct nas_fs_node *node) {
     const struct mount_slot *slot=node_attachment_slot(node);
     return slot && node->filesystem==slot->superblock.type ?
@@ -488,8 +502,7 @@ int nas_vfs_private_writer_get(const struct nas_fs_node *node,bool *held) {
     if(!lease || lease_conflicts(lease,node))return -ESTALE;
     struct inode_attachment_hold *hold=attachment_hold(lease,slot);
     if(!hold || hold->writers>=hold->pins)return -ESTALE;
-    if(slot->superblock.attachment_read_only ||
-       slot->superblock.read_only || slot->superblock.type->read_only)return -EROFS;
+    if(slot->superblock.attachment_read_only || slot_super_read_only(slot))return -EROFS;
     if(slot->private_writers==UINT32_MAX)return -EMFILE;
     ++slot->private_writers;
     ++hold->writers;
@@ -508,7 +521,7 @@ int nas_vfs_private_writer_put(const struct nas_fs_node *node) {
     --slot->private_writers;
     return 0;
 }
-static int vfs_node_status(const struct nas_fs_node *node) {
+static int vfs_node_checked(const struct nas_fs_node *node,struct nas_fs_node *provider) {
     if(!node || !node->filesystem || !node->mount)return -EINVAL;
     ensure_defaults();
     /* Never dereference node->mount before finding its registered, live
@@ -520,12 +533,18 @@ static int vfs_node_status(const struct nas_fs_node *node) {
             if(node->mount_id!=mount_slot_at(i)->device_id)return -ESTALE;
             if(worker_mount_denied(node->mount))return -EBUSY;
             if(node->filesystem!=node->mount->type)return -EINVAL;
-            if(!slot_backing(mount_slot_at(i)).slot)return -ESTALE;
-            if(lease_conflicts(inode_lease(node),node))return -ESTALE;
-            return node->filesystem->validate_inode ?
-                   node->filesystem->validate_inode(node) : 0;
+            const struct inode_backing_identity key=slot_backing(mount_slot_at(i));
+            if(!key.slot || lease_conflicts(inode_lease(node),node))return -ESTALE;
+            struct nas_fs_node backing=node_on_backing(node,key);
+            int rc=node->filesystem->validate_inode ?
+                   node->filesystem->validate_inode(&backing) : 0;
+            if(!rc && provider)*provider=backing;
+            return rc;
         }
     return -ENODEV;
+}
+static int vfs_node_status(const struct nas_fs_node *node) {
+    return vfs_node_checked(node,NULL);
 }
 /* Mountpoint lexical validation applies only to registration. Path routing
  * belongs to component namei and the owned Dentry/Mount graph. */
@@ -888,9 +907,12 @@ int nas_vfs_mount_view_snapshot(const struct nas_vfs_mount_view *view,
             if(rc)return rc;
         } else memcpy(out->target,slot->path,strlen(slot->path)+1);
         const struct nas_fs_node *parent=dentry_node(edge_parent);
-        out->mount_id=out->device=slot->device_id;
+        const struct inode_backing_identity key=slot_backing(slot);
+        if(!key.slot)return -ESTALE;
+        out->mount_id=slot->device_id;
+        out->device=key.generation;
         out->parent_id=parent ? parent->mount_id : slot->device_id;
-        out->super_read_only=mnt->read_only || mnt->type->read_only;
+        out->super_read_only=slot_super_read_only(slot);
         out->read_only=out->super_read_only || mnt->attachment_read_only;
         out->private_restrictions=mnt->private_restrictions;
         out->permanent=mnt->permanent;
@@ -1114,18 +1136,20 @@ int nas_vfs_readlink(const struct nas_fs_node *node,char target[256]) {
         (node->mode&0170000U)!=0120000U ||
         !node->filesystem->readlink)return -EINVAL;
     if(!target)return -EINVAL;
-    int status=vfs_node_status(node);
+    struct nas_fs_node provider;
+    int status=vfs_node_checked(node,&provider);
     if(status)return status;
-    return node->filesystem->readlink(node,target);
+    return node->filesystem->readlink(&provider,target);
 }
 int64_t nas_vfs_read_at(const struct nas_fs_node *node,uint64_t offset,
                         uint8_t *dst,uint64_t length) {
-    int status=vfs_node_status(node);
+    struct nas_fs_node provider;
+    int status=vfs_node_checked(node,&provider);
     if(status)return status;
     if(node->is_dir)return -EISDIR;
     if(!dst && length)return -EINVAL;
     if(!node->filesystem->read_at)return -EOPNOTSUPP;
-    int64_t got=node->filesystem->read_at(node,offset,dst,length);
+    int64_t got=node->filesystem->read_at(&provider,offset,dst,length);
     if(got>0)inotify_emit_inode_and_parents(node,NAS_IN_ACCESS);
     return got>=0 && (uint64_t)got>length ? -EIO : got;
 }
@@ -1708,8 +1732,7 @@ int nas_vfs_private_mount_remount_ro(struct nas_vfs_mount_view *view,
     if(!member)return -EXDEV;
     if(private_cover_root(slot,slot->covered_path.dentry)!=root->dentry)
         return -EINVAL;
-    if(!read_only && (slot->superblock.read_only ||
-                      slot->superblock.type->read_only))return -EROFS;
+    if(!read_only && slot_super_read_only(slot))return -EROFS;
     if(read_only && slot->private_writers)return -EBUSY;
     /* Private mounts exclude worker providers. Like private registration,
      * this is one native nonpreemptible VFS publication without callbacks. */
@@ -2522,8 +2545,8 @@ int nas_vfs_path_read_dir(const struct nas_vfs_path *path,
 /* Authorization for an already validated inode. Keep attachment and
  * provider policy at one gate so metadata and data writes cannot diverge. */
 static bool vfs_node_read_only(const struct nas_fs_node *node) {
-    return node->filesystem->read_only || node->mount->read_only ||
-           node->mount->attachment_read_only;
+    const struct mount_slot *slot=node_attachment_slot(node);
+    return slot_super_read_only(slot) || slot->superblock.attachment_read_only;
 }
 bool nas_vfs_can_write(const struct nas_fs_node *node) {
     return !vfs_node_status(node) && !vfs_node_read_only(node);
@@ -2703,14 +2726,15 @@ int nas_vfs_create(const char *path,uint64_t mode) {
 }
 int64_t nas_vfs_write_at(const struct nas_fs_node *node,uint64_t offset,
                          const uint8_t *src,uint64_t length) {
-    int status=vfs_node_status(node);
+    struct nas_fs_node provider;
+    int status=vfs_node_checked(node,&provider);
     if(status)return status;
     if(vfs_node_read_only(node))return -EROFS;
     if(node->is_dir)return -EISDIR;
     if(!src && length)return -EFAULT;
     if(offset>INT64_MAX || length>INT64_MAX-offset)return -EFBIG;
     if(!node->filesystem->write_at)return -EOPNOTSUPP;
-    int64_t written=node->filesystem->write_at(node,offset,src,length);
+    int64_t written=node->filesystem->write_at(&provider,offset,src,length);
     if(written>0 && (uint64_t)written>length)return -EIO;
     if(written>0 && offset+(uint64_t)written>nas_vfs_node_size(node))
         publish_inode_size(node,offset+(uint64_t)written);
@@ -2721,35 +2745,39 @@ int nas_vfs_acquire_shared_page(const struct nas_fs_node *node,
                                 uint64_t offset,uint64_t *pa_owned) {
     if(!pa_owned)return -EINVAL;
     *pa_owned=0;
-    int status=vfs_node_status(node);
+    struct nas_fs_node provider;
+    int status=vfs_node_checked(node,&provider);
     if(status)return status;
     if(node->is_dir)return -EISDIR;
     if(offset&4095ULL)return -EINVAL;
     if(offset>=nas_vfs_node_size(node))return -EFAULT;
     if(!node->filesystem->acquire_shared_page)return -ENOSYS;
-    return node->filesystem->acquire_shared_page(node,offset,pa_owned);
+    return node->filesystem->acquire_shared_page(&provider,offset,pa_owned);
 }
 int nas_vfs_shared_page_resident(const struct nas_fs_node *node,uint64_t offset) {
-    int status=vfs_node_status(node);
+    struct nas_fs_node provider;
+    int status=vfs_node_checked(node,&provider);
     if(status)return status;
     if(node->is_dir)return -EISDIR;
     if(offset&4095ULL)return -EINVAL;
     if(offset>=nas_vfs_node_size(node))return 0;
     if(!node->filesystem->shared_page_resident)return -ENOSYS;
-    return node->filesystem->shared_page_resident(node,offset);
+    return node->filesystem->shared_page_resident(&provider,offset);
 }
 int nas_vfs_touch_shared(const struct nas_fs_node *node) {
-    int status=vfs_node_status(node);
+    struct nas_fs_node provider;
+    int status=vfs_node_checked(node,&provider);
     if(status)return status;
     if(vfs_node_read_only(node))return -EROFS;
     if(node->is_dir)return -EISDIR;
     if(!node->filesystem->touch_shared)return -EOPNOTSUPP;
-    int rc=node->filesystem->touch_shared(node);
+    int rc=node->filesystem->touch_shared(&provider);
     if(!rc)inotify_emit_inode_and_parents(node,NAS_IN_MODIFY);
     return rc;
 }
 int nas_vfs_resize(const struct nas_fs_node *node,uint64_t length) {
-    int status=vfs_node_status(node);
+    struct nas_fs_node provider;
+    int status=vfs_node_checked(node,&provider);
     if(status)return status;
     if(node->is_dir)return -EISDIR;
     if(length>INT64_MAX)return -EFBIG;
@@ -2759,7 +2787,7 @@ int nas_vfs_resize(const struct nas_fs_node *node,uint64_t length) {
      * the existing size must not discard a resident private COW copy;
      * the filesystem provider zeroes any newly visible backing bytes. */
     uint64_t original_size=nas_vfs_node_size(node);
-    int rc=node->filesystem->resize(node,length);
+    int rc=node->filesystem->resize(&provider,length);
     if(!rc) {
         publish_inode_size(node,length);
         if(length<original_size)nas_vm_invalidate_file(node,length);
@@ -2772,7 +2800,8 @@ int nas_vfs_resize(const struct nas_fs_node *node,uint64_t length) {
  * VFS owns permission and shared inode-size publication. */
 int nas_vfs_preallocate(const struct nas_fs_node *node,uint64_t offset,
                         uint64_t length,unsigned mode) {
-    int status=vfs_node_status(node);
+    struct nas_fs_node provider;
+    int status=vfs_node_checked(node,&provider);
     if(status)return status;
     if(node->is_dir)return -EISDIR;
     if(vfs_node_read_only(node))return -EROFS;
@@ -2783,7 +2812,7 @@ int nas_vfs_preallocate(const struct nas_fs_node *node,uint64_t offset,
      * the VFS lease first, otherwise a later getattr may expose the new
      * backend size while other open descriptors retain stale leased EOF. */
     uint64_t old_size=nas_vfs_node_size(node);
-    int rc=node->filesystem->preallocate(node,offset,length,mode);
+    int rc=node->filesystem->preallocate(&provider,offset,length,mode);
     if(!rc && !(mode&1U)) {
         uint64_t end=offset+length;
         if(end>old_size) {
@@ -2796,10 +2825,11 @@ int nas_vfs_preallocate(const struct nas_fs_node *node,uint64_t offset,
     return rc;
 }
 int nas_vfs_sync(const struct nas_fs_node *node) {
-    int status=vfs_node_status(node);
+    struct nas_fs_node provider;
+    int status=vfs_node_checked(node,&provider);
     if(status)return status;
     if(!node->filesystem->sync)return node->filesystem->read_only ? 0 : -EOPNOTSUPP;
-    return node->filesystem->sync(node);
+    return node->filesystem->sync(&provider);
 }
 int nas_vfs_sync_user(const struct nas_fs_node *node) {
     int rc=nas_vfs_sync(node);
@@ -2811,11 +2841,14 @@ int nas_vfs_sync_user(const struct nas_fs_node *node) {
 }
 int nas_vfs_statfs(const struct nas_fs_node *node,struct nas_vfs_statfs *out) {
     if(!out)return -EINVAL;
-    int status=vfs_node_status(node);
+    struct nas_fs_node provider;
+    int status=vfs_node_checked(node,&provider);
     if(status)return status;
     if(!node->filesystem->statfs)return -EOPNOTSUPP;
     *out=(struct nas_vfs_statfs){0};
-    return node->filesystem->statfs(node,out);
+    int rc=node->filesystem->statfs(&provider,out);
+    if(!rc)out->effective_read_only=vfs_node_read_only(node);
+    return rc;
 }
 int nas_vfs_sync_all(void) {
     ensure_defaults();
@@ -2888,7 +2921,8 @@ int nas_vfs_rename(const char *oldpath,const char *newpath,uint64_t flags) {
     return dropped_to ? dropped_to : dropped_from ? dropped_from : rc;
 }
 int nas_vfs_chmod(const struct nas_fs_node *node,uint64_t mode) {
-    int status=vfs_node_status(node);
+    struct nas_fs_node provider;
+    int status=vfs_node_checked(node,&provider);
     if(status)return status;
     status=nas_dac_owner(node);
     if(status)return status;
@@ -2911,24 +2945,26 @@ int nas_vfs_chmod(const struct nas_fs_node *node,uint64_t mode) {
         return -EROFS;
     }
     if(!node->filesystem->chmod)return -EOPNOTSUPP;
-    int rc=node->filesystem->chmod(node,mode);
+    int rc=node->filesystem->chmod(&provider,mode);
     if(!rc)inotify_emit_inode_and_parents(node,NAS_IN_ATTRIB);
     return rc;
 }
 int nas_vfs_setxattr(const struct nas_fs_node *node,const char *name,
                      const uint8_t *value,uint64_t size,unsigned flags) {
-    int rc=vfs_node_status(node);
+    struct nas_fs_node provider;
+    int rc=vfs_node_checked(node,&provider);
     if(rc)return rc;
     if(vfs_node_read_only(node))return -EROFS;
     if(nas_dac_nonroot())return -EPERM; /* xattr namespace rules pending */
     if(!node->filesystem->setxattr)return -EOPNOTSUPP;
-    rc=node->filesystem->setxattr(node,name,value,size,flags);
+    rc=node->filesystem->setxattr(&provider,name,value,size,flags);
     if(!rc)inotify_emit_inode_and_parents(node,NAS_IN_ATTRIB);
     return rc;
 }
 int64_t nas_vfs_getxattr(const struct nas_fs_node *node,const char *name,
                          uint8_t *value,uint64_t capacity) {
-    int rc=vfs_node_status(node);
+    struct nas_fs_node provider;
+    int rc=vfs_node_checked(node,&provider);
     if(rc)return rc;
     /* Lack of a filesystem xattr provider is ENOTSUP for every identity.
      * In particular, report capability absence before the conservative
@@ -2936,54 +2972,59 @@ int64_t nas_vfs_getxattr(const struct nas_fs_node *node,const char *name,
      * a genuine permission denial on a user-owned directory. */
     if(!node->filesystem->getxattr)return -EOPNOTSUPP;
     if(nas_dac_nonroot())return -EACCES; /* xattr read policy pending */
-    return node->filesystem->getxattr(node,name,value,capacity);
+    return node->filesystem->getxattr(&provider,name,value,capacity);
 }
 int64_t nas_vfs_listxattr(const struct nas_fs_node *node,
                           uint8_t *names,uint64_t capacity) {
-    int rc=vfs_node_status(node);
+    struct nas_fs_node provider;
+    int rc=vfs_node_checked(node,&provider);
     if(rc)return rc;
     if(!node->filesystem->listxattr)return -EOPNOTSUPP;
     if(nas_dac_nonroot())return -EACCES;
-    return node->filesystem->listxattr(node,names,capacity);
+    return node->filesystem->listxattr(&provider,names,capacity);
 }
 int nas_vfs_removexattr(const struct nas_fs_node *node,const char *name) {
-    int rc=vfs_node_status(node);
+    struct nas_fs_node provider;
+    int rc=vfs_node_checked(node,&provider);
     if(rc)return rc;
     if(vfs_node_read_only(node))return -EROFS;
     if(nas_dac_nonroot())return -EPERM;
     if(!node->filesystem->removexattr)return -EOPNOTSUPP;
-    rc=node->filesystem->removexattr(node,name);
+    rc=node->filesystem->removexattr(&provider,name);
     if(!rc)inotify_emit_inode_and_parents(node,NAS_IN_ATTRIB);
     return rc;
 }
 int nas_vfs_fiemap_next(const struct nas_fs_node *node,uint64_t start,
                         uint64_t end,uint64_t *logical,uint64_t *length,
                         bool *last) {
-    int rc=vfs_node_status(node);
+    struct nas_fs_node provider;
+    int rc=vfs_node_checked(node,&provider);
     if(rc)return rc;
     if(!node->filesystem->fiemap_next)return -EOPNOTSUPP;
-    return node->filesystem->fiemap_next(node,start,end,logical,length,last);
+    return node->filesystem->fiemap_next(&provider,start,end,logical,length,last);
 }
 int nas_vfs_chown(const struct nas_fs_node *node,uint32_t uid,uint32_t gid) {
-    int status=vfs_node_status(node);
+    struct nas_fs_node provider;
+    int status=vfs_node_checked(node,&provider);
     if(status)return status;
     if(nas_dac_nonroot())return -EPERM; /* chgrp rules pending */
     if(vfs_node_read_only(node))
         return -EROFS;
     if(!node->filesystem->chown)return -EOPNOTSUPP;
-    int rc=node->filesystem->chown(node,uid,gid);
+    int rc=node->filesystem->chown(&provider,uid,gid);
     if(!rc)inotify_emit_inode_and_parents(node,NAS_IN_ATTRIB);
     return rc;
 }
 int nas_vfs_utimens(const struct nas_fs_node *node,uint64_t atime,
                     uint64_t mtime,bool set_atime,bool set_mtime) {
-    int status=vfs_node_status(node);
+    struct nas_fs_node provider;
+    int status=vfs_node_checked(node,&provider);
     if(status)return status;
     status=nas_dac_owner(node);
     if(status)return status;
     if(vfs_node_read_only(node))return -EROFS;
     if(!node->filesystem->utimens)return -EOPNOTSUPP;
-    int rc=node->filesystem->utimens(node,atime,mtime,set_atime,set_mtime);
+    int rc=node->filesystem->utimens(&provider,atime,mtime,set_atime,set_mtime);
     if(!rc)inotify_emit_inode_and_parents(node,NAS_IN_ATTRIB);
     return rc;
 }
@@ -3389,14 +3430,10 @@ int nas_vfs_node_unpin(const struct nas_fs_node *node) {
     return 0;
 }
 
-/* Stable during a mount's lifetime even if preceding mount table entries
- * are removed. Device ID 0 is always invalid; no kernel-address leak. */
+/* Stable storage device number. Aliases report the backing generation;
+ * callers needing a namespace attachment must use their Path mount ID. */
 uint64_t nas_vfs_node_device(const struct nas_fs_node *node) {
     if(!node || !node->mount)return 0;
     ensure_defaults();
-    for(unsigned i=0;i<mount_slots;i++)
-        if(mount_slot_at(i)->used && &mount_slot_at(i)->superblock==node->mount)
-            return node->mount_id==mount_slot_at(i)->device_id ?
-                mount_slot_at(i)->device_id : 0;
-    return 0;
+    return node_backing(node).generation;
 }

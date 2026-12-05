@@ -615,13 +615,19 @@ with log.open("w") as output:
 serial = log.read_text(errors="replace")
 assert "[M191 ROOT] original Alpine PID1 from mounted ext4: /sbin/init" in serial
 assert "[FAIL]" not in serial
+virgl_copy = os.environ.get("NAS_EXPERIMENT_ALPINE_VIRGL_COPY_SCANOUT") == "1"
+copy_present = "[KMS VIRGL COPY SCANOUT] real framebuffer presented" in serial
+if virgl_copy != copy_present:
+    raise RuntimeError("expected VirGL copy presentation does not match the actual boot log")
 if gui_failures:
     raise RuntimeError(f"{arch}/{phase}: real VirGL desktop acceptance failed: "
                        + "; ".join(gui_failures))
 if not (udev_ok and seatd_ok and system_dbus_ok):
     raise RuntimeError(f"{arch}/{phase}: original system services failed "
                        f"udev={udev_ok} seatd={seatd_ok} dbus={system_dbus_ok} (see guest diagnostics)")
-if host_display_ab:
+if virgl_copy:
+    print(f"DIAGNOSTIC PASS: {arch}/{phase} Alpine genuine VirGL through copy scanout, clean shutdown", flush=True)
+elif host_display_ab:
     print(f"DIAGNOSTIC PASS: {arch}/{phase} Alpine host frontend={host_display}, clean shutdown", flush=True)
 elif bootstrap_defaults:
     print(f"DIAGNOSTIC PASS: {arch}/{phase} Alpine vendor defaults prefilled, clean shutdown", flush=True)

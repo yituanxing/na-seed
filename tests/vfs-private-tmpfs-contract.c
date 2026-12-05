@@ -209,10 +209,37 @@ static void backing_last(const struct nas_fs_node *node) {
     ++shared_last;
     last_provider_id=node->mount_id;
 }
+struct backing_data_fixture {uint64_t id;uint8_t data;unsigned writes;};
+static struct backing_data_fixture *checked_provider(const struct nas_fs_node *node) {
+    struct backing_data_fixture *ctx=node->mount->private_data;
+    assert(ctx && node->mount_id==ctx->id);
+    return ctx;
+}
+static int backing_validate(const struct nas_fs_node *node) {
+    (void)checked_provider(node);return 0;
+}
+static int backing_getattr(const struct nas_fs_node *node,struct nas_fs_node *out) {
+    (void)checked_provider(node);
+    *out=*node;out->uid=34;return 0;
+}
+static int64_t backing_read(const struct nas_fs_node *node,uint64_t off,
+                            uint8_t *dst,uint64_t len) {
+    struct backing_data_fixture *ctx=checked_provider(node);
+    if(off || !len)return 0;
+    *dst=ctx->data;return 1;
+}
+static int64_t backing_write(const struct nas_fs_node *node,uint64_t off,
+                             const uint8_t *src,uint64_t len) {
+    struct backing_data_fixture *ctx=checked_provider(node);
+    if(off || !len)return 0;
+    ctx->data=*src;++ctx->writes;return 1;
+}
 static void backing_identity_contract(void) {
     struct nas_vfs_type local=type;
     local.first_inode_pin=backing_first;
     local.last_inode_unpin=backing_last;
+    local.validate_inode=backing_validate;local.getattr=backing_getattr;
+    local.read_at=backing_read;local.write_at=backing_write;
     unsigned at=mount_slots;
     for(unsigned i=0;i+2<mount_slots;i++) {
         if(!mount_slot_at(i)->used && !mount_slot_at(i+1)->used &&
@@ -221,8 +248,8 @@ static void backing_identity_contract(void) {
     assert(at<mount_slots);
     struct mount_slot *first=mount_slot_at(at),*peer=mount_slot_at(at+1),
                       *separate=mount_slot_at(at+2);
-    const int shared_context=0,foreign_context=0,token=0,other_token=0,
-              owner_a=0,owner_b=0,owner_c=0;
+    struct backing_data_fixture shared_context={41,0x31,0},foreign_context={43,0x43,0};
+    const int token=0,other_token=0,owner_a=0,owner_b=0,owner_c=0;
     *first=(struct mount_slot){.used=true,.private_attachment=true,.device_id=41,
         .superblock={.type=&local,.private_data=(void *)&shared_context}};
     *peer=*first;peer->device_id=42;
@@ -252,6 +279,26 @@ static void backing_identity_contract(void) {
     assert(nas_vfs_node_pin(&b)==-ENOMEM && peer->open_refs==1);
     fail_alloc=false;
     assert(nas_vfs_node_pin(&b)==0 && shared_first==3);
+    struct nas_fs_node attrs={0};
+    assert(nas_vfs_getattr(&b,&attrs)==0 && attrs.mount==b.mount &&
+           attrs.mount_id==b.mount_id && attrs.uid==34);
+    uint8_t got=0,byte=0x7e;
+    assert(nas_vfs_read_at(&b,0,&got,1)==1 && got==0x31);
+    assert(nas_vfs_write_at(&b,0,&byte,1)==1 && shared_context.writes==1);
+    assert(nas_vfs_read_at(&a,0,&got,1)==1 && got==byte);
+    assert(nas_vfs_read_at(&c,0,&got,1)==1 && got==0x43);
+    peer->superblock.attachment_read_only=true;
+    assert(nas_vfs_write_at(&b,0,&byte,1)==-EROFS && shared_context.writes==1);
+    assert(nas_vfs_private_writer_get(&b,&held)==-EROFS && !held);
+    assert(nas_vfs_read_at(&b,0,&got,1)==1 && got==byte);
+    assert(nas_vfs_write_at(&a,0,&byte,1)==1 && shared_context.writes==2);
+    peer->superblock.attachment_read_only=false;
+    first->superblock.read_only=true;
+    assert(!nas_vfs_can_write(&b) && nas_vfs_can_write(&c));
+    assert(nas_vfs_write_at(&b,0,&byte,1)==-EROFS && shared_context.writes==2);
+    assert(nas_vfs_private_writer_get(&b,&held)==-EROFS && !held);
+    first->superblock.read_only=false;
+    assert(nas_vfs_can_write(&b));
     struct nas_mapped_file *aliased_mapping=NULL;
     assert(mmap_pin_node(&b,false,&aliased_mapping)==0);
     assert(nas_fs_mmap_matches(aliased_mapping,&a));

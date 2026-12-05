@@ -109,9 +109,7 @@ static uint64_t write_mounted_statfs(const struct nas_fs_node *node,
     result.fsid[1]=(int32_t)(uint32_t)(device>>32);
     result.namelen=(int64_t)fs.name_max;
     result.frsize=(int64_t)fs.fragment_size;
-    result.flags=(node->mount->attachment_read_only || node->mount->read_only ||
-                  node->filesystem->read_only)
-        ? 1 : 0; /* Linux ST_RDONLY */
+    result.flags=fs.effective_read_only ? 1 : 0; /* Linux ST_RDONLY */
     if(node->mount->private_restrictions&NAS_VFS_MOUNT_NOSUID)result.flags|=2; /* ST_NOSUID */
     if(node->mount->private_restrictions&NAS_VFS_MOUNT_NODEV)result.flags|=4; /* ST_NODEV */
     return nas_user_write_bytes(destination,(const uint8_t *)&result,

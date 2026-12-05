@@ -70,6 +70,14 @@ case "$host_display:$host_display_ab" in
          { echo "host display A/B needs unseeded stock KVM Xfce and the same burst" >&2; exit 2; } ;;
     *) echo "invalid or unmarked Alpine host frontend" >&2; exit 2 ;;
 esac
+virgl_copy=${NAS_EXPERIMENT_ALPINE_VIRGL_COPY_SCANOUT:-0}
+virgl_copy_ab=${NAS_ALPINE_VIRGL_COPY_AB:-0}
+case "$virgl_copy:$virgl_copy_ab" in
+    0:0) ;;
+    0:1|1:1) test "$xfwm_wait:$stream_latency:$stream_burst:$bootstrap_defaults:$xfwm_compositor:$host_display:$host_display_ab:$burst_compositor_ab" = 1:1:1:0:stock:sdl:0:0 ||
+         { echo "VirGL copy A/B needs identical stock unseeded Alpine and SDL host" >&2; exit 2; } ;;
+    *) echo "invalid or unmarked Alpine VirGL scanout route" >&2; exit 2 ;;
+esac
 # Host-only preflight of the exact conditional path before extraction or boot.
 # CI never sets this variable in the boot step.
 if [ "${NAS_ALPINE_XFWM_CONTROLS_ONLY:-0}" = 1 ]; then
@@ -278,6 +286,7 @@ if [ "$arch" = x86_64 ]; then
     out="$work/kernel"
     make ARCH=x86_64 OUT="$out" NAS_ENABLE_LWEXT4=1 NAS_ENABLE_VIRTIO_BLK=1 \
         NAS_EXPERIMENT_READY_STREAM_BURST="$stream_burst" \
+        NAS_EXPERIMENT_ALPINE_VIRGL_COPY_SCANOUT="$virgl_copy" \
         NAS_EXPERIMENT_READY_STREAM_LATENCY="$stream_latency" \
         NAS_DIAG_ALPINE_XFWM_WAIT="$xfwm_wait" \
         NAS_ENABLE_M191_ALPINE_ROOT=1 NAS_ENABLE_VIRTIO_GPU=1 NAS_ENABLE_VIRTIO_INPUT=1 \
@@ -302,6 +311,14 @@ if [ "$arch" = x86_64 ]; then
             { echo "requested bounded stream burst missing from the real boot kernel" >&2; exit 2; }
     elif grep -Fq "$burst_marker" "$out/stream-burst-strings.txt"; then
         echo "unexpected stream burst marker in nonburst boot kernel" >&2
+        exit 2
+    fi
+    virgl_copy_marker='[KMS VIRGL COPY SCANOUT] real framebuffer presented'
+    if [ "$virgl_copy" = 1 ]; then
+        grep -Fq "$virgl_copy_marker" "$out/stream-burst-strings.txt" ||
+            { echo "requested VirGL copy unavailable in boot kernel" >&2; exit 2; }
+    elif grep -Fq "$virgl_copy_marker" "$out/stream-burst-strings.txt"; then
+        echo "unexpected VirGL copy in the direct scanout control" >&2
         exit 2
     fi
     cp "$work/rescue.cpio" "$out/iso/boot/rootfs.cpio"
@@ -340,7 +357,9 @@ for phase in install reboot; do
     if LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
       xvfb-run -a -s "-screen 0 1280x800x24 +extension GLX" \
       env NAS_ENABLE_M253_PROBE=1 python3 tests/full-alpine-boot.py "$arch" "$work" "$phase"; then
-        if [ "$bootstrap_defaults" = 1 ]; then
+        if [ "$virgl_copy" = 1 ]; then
+            echo "DIAGNOSTIC PASS: $arch $phase Alpine actual VirGL copy scanout"
+        elif [ "$bootstrap_defaults" = 1 ]; then
             echo "DIAGNOSTIC PASS: $arch $phase Alpine identical vendor defaults prefilled"
         elif [ "$xfwm_compositor" != stock ]; then
             echo "DIAGNOSTIC PASS: $arch $phase Alpine $xfwm_compositor comparison"
@@ -383,7 +402,9 @@ for phase in install reboot; do
     fi
 done
 test "$failed" -eq 0
-if [ "$host_display_ab" = 1 ]; then
+if [ "$virgl_copy" = 1 ]; then
+    echo "DIAGNOSTIC PASS: $arch Alpine actual VirGL copy scanout, real pixels and clean shutdown"
+elif [ "$host_display_ab" = 1 ]; then
     echo "DIAGNOSTIC PASS: $arch Alpine host frontend=$host_display, real pixels and clean shutdown"
 elif [ "$bootstrap_defaults" = 1 ]; then
     echo "DIAGNOSTIC PASS: $arch Alpine Xfce identical vendor defaults prefilled, real pixels and clean shutdown"

@@ -36,6 +36,7 @@ static int mutation_rename(const struct nas_fs_node *from,const char *old,
     if(leaves[j].ino) {
         struct nas_fs_node target;
         assert(!mutation_lookup(to,new_name,&target));
+        target.filesystem=to->filesystem;
         target.mount=to->mount;
         target.mount_id=to->mount_id;
         assert((inode_lease(&target)!=NULL)==(leaves[j].ino==permit_target_pin));
