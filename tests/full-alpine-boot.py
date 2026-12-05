@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Boot a normally installed distro root; no application-specific guest shim."""
 import os
+import re
 from importlib import import_module
 from tempfile import TemporaryDirectory
 from pathlib import Path
@@ -33,7 +34,6 @@ if components_audit and not (fast_desktop and host_display == "sdl" and
 
 xfwm_staged_sha = os.environ.get("NAS_ALPINE_XFWM_STAGED_SHA")
 if xfwm_staged_sha:
-    import re
     if not (fast_desktop and accel == "kvm" and re.fullmatch("[a-f0-9]{64}", xfwm_staged_sha)):
         raise SystemExit("invalid installed XFWM candidate hash")
 xfwm_compositor = os.environ.get("NAS_ALPINE_XFWM_COMPOSITOR", "stock")
@@ -41,7 +41,18 @@ if xfwm_compositor not in ("stock", "off", "vblank-off") or (
         xfwm_compositor != "stock" and not (fast_desktop and accel == "kvm")):
     raise SystemExit("Alpine xfwm comparison is only a fast x86_64 KVM diagnostic")
 bootstrap_defaults = os.environ.get("NAS_ALPINE_XFWM_BOOTSTRAP_DEFAULTS") == "1"
-if bootstrap_defaults and (not fast_desktop or xfwm_compositor != "stock" or
+riscv_defaults_ab = os.environ.get("NAS_ALPINE_RISCV_DEFAULTS_AB", "off")
+riscv_vendor_sha = os.environ.get("NAS_ALPINE_RISCV_XFWM_VENDOR_SHA", "")
+if riscv_defaults_ab not in ("off", "control", "seed"):
+    raise SystemExit("invalid RISC-V Alpine XFWM profile")
+if riscv_defaults_ab != "off" and not (
+        riscv_stock_xfce and xfwm_compositor == "stock" and host_display == "sdl" and
+        not host_display_ab and not xfwm_staged_sha and not components_audit and
+        bootstrap_defaults == (riscv_defaults_ab == "seed") and
+        re.fullmatch("[a-f0-9]{64}", riscv_vendor_sha)):
+    raise SystemExit("invalid RISC-V installed original XFWM profile or vendor hash")
+
+if bootstrap_defaults and riscv_defaults_ab == "off" and (not fast_desktop or xfwm_compositor != "stock" or
                            os.environ.get("NAS_EXPERIMENT_READY_STREAM_LATENCY") != "1"):
     raise SystemExit("vendor-default bootstrap is only the explicitly opted-in Alpine diagnostic")
 work = Path(work).resolve()
@@ -156,6 +167,11 @@ with log.open("w") as output:
                 return False
             print(f"PASS: {arch}/{phase} {name}", flush=True)
             return True
+
+        if riscv_defaults_ab != "off":
+            run(f"test \"$(sha256sum /usr/bin/xfwm4 | cut -d ' ' -f 1)\" = {riscv_vendor_sha} "
+                f"&& echo ALPINE_RISCV_XFWM_GUEST_VENDOR_SHA={riscv_vendor_sha}",
+                "RISCV_ORIGINAL_XFWM_PACKAGE", 90)
 
         # Fast developer acceptance: do NOT redo apk/git/sqlite or full ABI
         # regression on every kernel edit. These stay in the untouched final
@@ -554,7 +570,14 @@ with log.open("w") as output:
                     if (w, h) != (800, 600) or colors_window <= 80 or colored_pixels <= 300:
                         raise RuntimeError("QEMU client itself lacks real 800x600 desktop pixels")
                     print(f"ALPINE_HOST_DISPLAY_CLIENT_PASS backend={host_display}", flush=True)
-                run(wm_check, "STOCK_XFCE_WINDOW_MANAGER", 45)
+                # c73 reboot passed the primary real-pixel gate but the
+                # authenticated EWMH command hit the 18s shell timeout (143).
+                # Allow the same bounded actual three-Xprop check in both A/B arms.
+                if riscv_defaults_ab != "off":
+                    run(x11_env + "timeout 60 sh /usr/local/share/naseed/x11-wm-check.sh'",
+                        "STOCK_XFCE_WINDOW_MANAGER", 110)
+                else:
+                    run(wm_check, "STOCK_XFCE_WINDOW_MANAGER", 45)
                 if stream_rtt:
                     run(stream_rtt_probe, "ALPINE_STREAM_RTT_AFTER_PIXELS", 22, required=False)
                     # Run the same independent control after a real pixel

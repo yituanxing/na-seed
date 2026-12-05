@@ -83,4 +83,30 @@ with tempfile.TemporaryDirectory() as tmp:
             pass
         else:
             raise AssertionError("accepted ambiguous vendor data")
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    vendor, raw, user, owner, values = case_directory(root)
+    (root / "etc/xdg/xfce4/xfconf/xfce-perchannel-xml").mkdir(parents=True)
+    system = root / "etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml"
+    system.write_text('<channel name="xfwm4"><property type="empty" name="general">'
+                      '<property name="theme" type="string" value="System theme"/>'
+                      '</property></channel>')
+    profile = module["alpine_profile"]
+    with contextlib.redirect_stdout(io.StringIO()) as control:
+        profile(root, "control")
+    assert "action=control missing=13 added=0" in control.getvalue()
+    assert not (root / "home/desktop/.config").exists()
+    with contextlib.redirect_stdout(io.StringIO()) as seed:
+        profile(root, "seed")
+    assert "action=seed missing=13 added=13" in seed.getvalue()
+    assert control.getvalue().split("vendor_sha256=")[1] == seed.getvalue().split("vendor_sha256=")[1]
+    restored = ET.parse(user).find("./property[@name='general']")
+    assert set(el.get("name") for el in restored) == set(values) - {"theme"}
+    assert user.stat().st_uid == owner and vendor.read_bytes() == raw
+    try:
+        profile(root, "control")
+    except ValueError as exc:
+        assert "missing vendor keys" in str(exc)
+    else:
+        raise AssertionError("accepted a profile which did not differ by any key")
 print("ALPINE_XFWM_BOOTSTRAP_DEFAULTS_CONTRACT_PASS")

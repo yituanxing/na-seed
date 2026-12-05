@@ -238,6 +238,26 @@ def stage(root):
               f"present={len(TYPES)-added} sha256={checksum}", flush=True)
 
 
+def alpine_profile(root, action):
+    """Observe/seed exactly the same packaged keys, in a disposable profile."""
+    with ExitStack() as stack:
+        base = open_directory(stack, root)
+        values, vendor_sha, checksum = package_defaults(stack, base)
+        keys = system_xfwm_keys(stack, base)
+        missing = scoped_profile(stack, base, "desktop", values, keys,
+                                 write=False)
+        if not missing:
+            raise ValueError("Alpine A/B requires a first load with missing vendor keys")
+        if action == "seed":
+            staged = scoped_profile(stack, base, "desktop", values, keys)
+            if staged != missing or scoped_profile(
+                    stack, base, "desktop", values, keys, write=False) != 0:
+                raise ValueError("Alpine A/B seed differs from the observed packaged keys")
+        added = missing if action == "seed" else 0
+        print(f"ALPINE_RISCV_XFWM_PROFILE action={action} missing={missing} added={added} "
+              f"vendor_sha256={vendor_sha} typed_sha256={checksum} system_keys={len(keys)}", flush=True)
+
+
 def void_package(stack, base):
     db = descend(stack, base, "var", "db", "xbps")
     _, raw = read_file(db, "pkgdb-0.38.plist", limit=16 * MAX_BYTES)
@@ -257,7 +277,7 @@ def void_package(stack, base):
     return revision or "not-recorded", hashlib.sha256(binary).hexdigest()
 
 
-def void_system_keys(stack, base):
+def system_xfwm_keys(stack, base):
     # Xfce's normal /etc/xdg and the common local system XDG prefix.
     # Never copy a fallback over a value already supplied at system scope;
     # do not attempt to implement Xfconf's lock/inheritance semantics here.
@@ -289,6 +309,10 @@ def void_system_keys(stack, base):
                 check_value(name, prop.get("value"))
                 keys.add(name)
     return keys
+
+
+# Older host fixtures also call the parser directly.
+void_system_keys = system_xfwm_keys
 
 
 def audit_void_environment(stack, base):
@@ -336,7 +360,7 @@ def void_stage(root, action, expected=None):
             print(provenance, flush=True)
             return
         audit_void_environment(stack, base)
-        keys = void_system_keys(stack, base)
+        keys = system_xfwm_keys(stack, base)
         missing = scoped_profile(stack, base, "anon", values, keys,
                                  write=action == "seed", require_profile=True)
         added = missing if action == "seed" else 0
@@ -348,7 +372,9 @@ def void_stage(root, action, expected=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root")
-    parser.add_argument("--void", choices=("verify", "control", "seed"))
+    profile = parser.add_mutually_exclusive_group()
+    profile.add_argument("--void", choices=("verify", "control", "seed"))
+    profile.add_argument("--alpine-profile", choices=("control", "seed"))
     parser.add_argument("--expected")
     args = parser.parse_args()
     if (args.void in ("control", "seed")) != bool(args.expected):
@@ -356,6 +382,8 @@ if __name__ == "__main__":
     try:
         if args.void:
             void_stage(args.root, args.void, args.expected)
+        elif args.alpine_profile:
+            alpine_profile(args.root, args.alpine_profile)
         else:
             stage(args.root)
     except (OSError, ValueError, ET.ParseError, plistlib.InvalidFileException) as exc:

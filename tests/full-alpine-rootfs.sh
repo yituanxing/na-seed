@@ -85,11 +85,26 @@ case "$xfwm_source_ab" in
          { echo "XFWM source A/B needs identical unseeded x86 KVM Alpine and original SDL/VirGL" >&2; exit 2; } ;;
     *) echo "invalid Alpine XFWM source comparison" >&2; exit 2 ;;
 esac
+riscv_defaults_ab=${NAS_ALPINE_RISCV_DEFAULTS_AB:-off}
+case "$riscv_defaults_ab" in
+    off) ;;
+    control|seed)
+        test "$arch:${NAS_FULL_XFCE:-0}:${NAS_FAST_DESKTOP:-0}:${NAS_KMS_DIAG_FIRST_BOOT:-0}" = riscv64:1:0:0 &&
+        test "$xfwm_compositor:$host_display:$host_display_ab:$xfwm_source_ab" = stock:sdl:0:off &&
+        test "$xfwm_wait:$stream_latency:$stream_burst:$bootstrap_defaults:$burst_compositor_ab:$virgl_copy:$virgl_copy_ab" = 0:0:0:0:0:0:0 &&
+        test "${NAS_ALPINE_XFWM_STAGED_SHA:-}:${NAS_ALPINE_XFCE_COMPONENTS_AUDIT:-0}:${NAS_ALPINE_X86_ACCEL:-tcg}" = :0:tcg ||
+        { echo "RISC-V defaults A/B requires the stock installed two-boot Xfce lane" >&2; exit 2; }
+        if [ "$riscv_defaults_ab" = seed ]; then
+            bootstrap_defaults=1
+        fi
+        ;;
+    *) echo "invalid NAS_ALPINE_RISCV_DEFAULTS_AB" >&2; exit 2 ;;
+esac
 # Host-only preflight of the exact conditional path before extraction or boot.
 # CI never sets this variable in the boot step.
 if [ "${NAS_ALPINE_XFWM_CONTROLS_ONLY:-0}" = 1 ]; then
-    printf 'ALPINE_XFWM_CONTROLS_OK comparator=%s compositor=%s stream=%s burst=%s defaults=%s\n' \
-        "$burst_compositor_ab" "$xfwm_compositor" "$stream_latency" "$stream_burst" "$bootstrap_defaults"
+    printf 'ALPINE_XFWM_CONTROLS_OK comparator=%s compositor=%s stream=%s burst=%s defaults=%s riscv_defaults=%s\n' \
+        "$burst_compositor_ab" "$xfwm_compositor" "$stream_latency" "$stream_burst" "$bootstrap_defaults" "$riscv_defaults_ab"
     exit 0
 fi
 if [ "$burst_compositor_ab" = 1 ]; then
@@ -162,7 +177,28 @@ if [ "$xfwm_source_ab" != off ]; then
     test "$(sudo sha256sum "$exe" | cut -d ' ' -f 1)" = "$candidate_sha"
     export NAS_ALPINE_XFWM_STAGED_SHA="$candidate_sha"
 fi
-if [ "$bootstrap_defaults" = 1 ]; then
+if [ "$riscv_defaults_ab" != off ]; then
+    # Both jobs verify the same official ELF and the values read from the
+    # installed package. Never change the binary or cached APK tar.
+    riscv_vendor_package=$(sudo chroot "$root" /sbin/apk --no-network info -v |
+        grep -E '^xfwm4-[0-9]')
+    test "$(sudo chroot "$root" /sbin/apk --print-arch)" = riscv64
+    for member in /usr/bin/xfwm4 /usr/share/xfwm4/defaults; do
+        test "$(sudo chroot "$root" /sbin/apk --no-network info --who-owns "$member")" = \
+            "$member is owned by $riscv_vendor_package"
+    done
+    exe="$root/usr/bin/xfwm4"
+    test -f "$exe" && test ! -L "$exe" && test -x "$exe"
+    LC_ALL=C readelf -hW "$exe" | grep -Eq 'Machine:.*RISC-V'
+    vendor_sha=$(sudo sha256sum "$exe" | cut -d ' ' -f 1)
+    printf 'ALPINE_RISCV_XFWM_VENDOR package=%s arch=riscv64 binary_sha256=%s\n' \
+        "$riscv_vendor_package" "$vendor_sha" > "$work/xfwm-riscv-provenance.txt"
+    sudo python3 tests/full-alpine-xfwm-bootstrap-defaults.py "$root" \
+        --alpine-profile "$riscv_defaults_ab" >> "$work/xfwm-riscv-provenance.txt"
+    test "$(sudo sha256sum "$exe" | cut -d ' ' -f 1)" = "$vendor_sha"
+    export NAS_ALPINE_RISCV_XFWM_VENDOR_SHA="$vendor_sha"
+    cat "$work/xfwm-riscv-provenance.txt"
+elif [ "$bootstrap_defaults" = 1 ]; then
     # Touch only the extracted profile, not the vendor image or shortcuts.
     sudo python3 tests/full-alpine-xfwm-bootstrap-defaults.py "$root"
 fi
@@ -380,6 +416,12 @@ else
     NAS_ENABLE_M253_NONROOT_DAC=1 NAS_M253_DAC_ENFORCEMENT_COMPLETE=1 make ARCH="$arch" kernel
     cp "build/native-boot/$arch/efi.img" "$work/boot-efi.img"
     mcopy -o -i "$work/boot-efi.img" "build/port-$arch/full/kernel.elf" ::/boot/kernel
+    if [ "$riscv_defaults_ab" != off ]; then
+        for sample in "build/port-$arch/full/kernel.elf" "$work/packages.txt" "$work/apk-world.txt"; do
+            printf 'ALPINE_RISCV_BUILD sample=%s sha256=%s\n' "$(basename "$sample")" \
+                "$(sha256sum "$sample" | cut -d ' ' -f 1)"
+        done >> "$work/xfwm-riscv-provenance.txt"
+    fi
     mcopy -i "$work/boot-efi.img" "$work/rescue.cpio" ::/boot/rescue.cpio
     printf 'timeout: 0\n/NaSeed\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: naseed.realtime=%s naseed.argv=/sbin/init\n    module_path: boot():/boot/rescue.cpio\n    dtb_path: boot():/boot/qemu-virt.dtb\n' "$(date -u +%s)" > "$work/limine.conf"
     mcopy -o -i "$work/boot-efi.img" "$work/limine.conf" ::/boot/limine/limine.conf
@@ -395,7 +437,7 @@ failed=0
 for phase in install reboot; do
     if LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
       xvfb-run -a -s "-screen 0 1280x800x24 +extension GLX" \
-      env NAS_ENABLE_M253_PROBE=1 python3 tests/full-alpine-boot.py "$arch" "$work" "$phase"; then
+      env NAS_ENABLE_M253_PROBE=1 NAS_ALPINE_XFWM_BOOTSTRAP_DEFAULTS="$bootstrap_defaults" python3 tests/full-alpine-boot.py "$arch" "$work" "$phase"; then
         if [ "$xfwm_source_ab" != off ]; then
             echo "DIAGNOSTIC PASS: $arch $phase Alpine rebuilt XFWM $xfwm_source_ab"
         elif [ "$virgl_copy" = 1 ]; then
