@@ -16,9 +16,9 @@ accel = os.environ.get("NAS_ALPINE_X86_ACCEL", "tcg")
 if accel not in ("tcg", "kvm") or (accel == "kvm" and arch != "x86_64"):
     raise SystemExit("NAS_ALPINE_X86_ACCEL requires tcg, or kvm on x86_64")
 xfwm_compositor = os.environ.get("NAS_ALPINE_XFWM_COMPOSITOR", "stock")
-if xfwm_compositor not in ("stock", "off") or (
-        xfwm_compositor == "off" and not (fast_desktop and accel == "kvm")):
-    raise SystemExit("Alpine compositor-off is only a fast x86_64 KVM diagnostic")
+if xfwm_compositor not in ("stock", "off", "vblank-off") or (
+        xfwm_compositor != "stock" and not (fast_desktop and accel == "kvm")):
+    raise SystemExit("Alpine xfwm comparison is only a fast x86_64 KVM diagnostic")
 work = Path(work).resolve()
 assert phase in ("install", "reboot")
 def fw(*paths):
@@ -386,6 +386,20 @@ with log.open("w") as output:
                     # Observe the shared session path before the many separate
                     # X11 probes; this does not launch a new bus/activate a service.
                     if fast_desktop:
+                        # Read actual thread state after the image gate has
+                        # already failed. A running process or X selection
+                        # is not proof that the compositor completed startup.
+                        run(
+                            "for name in xfwm4 Xorg; do "
+                            "for pid in $(pidof $name); do "
+                            "echo ALPINE_BLACK_THREADS process=$name pid=$pid; "
+                            "head -48 /proc/$pid/maps; "
+                            "n=0; for st in /proc/$pid/task/*/stat; do "
+                            "[ -r \"$st\" ] || continue; "
+                            "n=$((n+1)); [ $n -le 12 ] || break; "
+                            "printf 'ALPINE_BLACK_THREAD %s ' \"$st\"; head -1 \"$st\"; "
+                            "done; break; done; done; true",
+                            "ALPINE_BLACK_THREAD_STATE", 40, required=False)
                         roles = ("xfwm4", "xfce4-session", "xfconfd", "Xorg",
                                  "dbus-daemon", "elogind")
                         run("python3 /root/naseed-xfce-bus-probe.py " +
@@ -426,6 +440,12 @@ with log.open("w") as output:
                     run(x11_probe + " --require-uncomposited'",
                         "ALPINE_COMPOSITOR_OFF_CONTROL", 70)
                     print(f"DIAGNOSTIC PASS: {arch}/{phase} Alpine Xfce compositor-off pixels "
+                          f"colors={colors} changed={changed} serial_chars={serial_chars}",
+                          flush=True)
+                elif xfwm_compositor == "vblank-off":
+                    run(x11_probe + " --require-composited'",
+                        "ALPINE_VBLANK_OFF_CONTROL", 70)
+                    print(f"DIAGNOSTIC PASS: {arch}/{phase} Alpine Xfce vblank-off pixels "
                           f"colors={colors} changed={changed} serial_chars={serial_chars}",
                           flush=True)
                 else:
@@ -510,7 +530,7 @@ if gui_failures:
 if not (udev_ok and seatd_ok and system_dbus_ok):
     raise RuntimeError(f"{arch}/{phase}: original system services failed "
                        f"udev={udev_ok} seatd={seatd_ok} dbus={system_dbus_ok} (see guest diagnostics)")
-if xfwm_compositor == "off":
-    print(f"DIAGNOSTIC PASS: {arch}/{phase} Alpine compositor-off, clean shutdown", flush=True)
+if xfwm_compositor != "stock":
+    print(f"DIAGNOSTIC PASS: {arch}/{phase} Alpine {xfwm_compositor}, clean shutdown", flush=True)
 else:
     print(f"PASS: {arch}/{phase} full installed Alpine rootfs and clean shutdown", flush=True)

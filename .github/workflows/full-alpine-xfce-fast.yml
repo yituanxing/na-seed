@@ -8,11 +8,12 @@ on:
   workflow_dispatch:
     inputs:
       xfwm_compositor:
-        description: "Stock default, or an explicit compositor-off diagnostic"
+        description: "Stock default, or an explicit xfwm diagnostic"
         type: choice
         options:
           - stock
           - "off"
+          - vblank-off
         default: stock
 permissions:
   contents: read
@@ -28,8 +29,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Normal pushes exercise only original stock settings.
-        xfwm_compositor: ${{ fromJSON(inputs.xfwm_compositor == 'off' && '["off"]' || '["stock"]') }}
+        # One explicit commit marker runs a same-SHA control alongside the
+        # stock lane. Ordinary pushes still run only the unmodified desktop.
+        xfwm_compositor: ${{ fromJSON(inputs.xfwm_compositor == 'off' && '["off"]' || inputs.xfwm_compositor == 'vblank-off' && '["vblank-off"]' || (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-compositor-ab]') && '["stock","vblank-off"]' || '["stock"]')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -93,7 +95,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.xfwm_compositor == 'off' && 'fast-alpine-xfce-x86-compositor-off-diagnostic' || 'fast-original-alpine-xfce-x86' }}
+          name: ${{ matrix.xfwm_compositor == 'stock' && 'fast-original-alpine-xfce-x86' || format('fast-alpine-xfce-x86-{0}-diagnostic', matrix.xfwm_compositor == 'off' && 'compositor-off' || matrix.xfwm_compositor) }}
           path: |
             build/full-alpine-xfce/x86_64/packages.txt
             build/full-alpine-xfce/x86_64/apk-world.txt

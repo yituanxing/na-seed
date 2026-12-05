@@ -71,7 +71,8 @@ def query_client_resources(lib, res, display, owner):
             release(c.cast(types, ptr))
 
 
-def probe(lib, wm_stage=False, wm_resources=False, require_uncomposited=False):
+def probe(lib, wm_stage=False, wm_resources=False, require_uncomposited=False,
+          require_composited=False):
     def api(name, result, *args):
         fn = getattr(lib, name)
         fn.restype = result
@@ -111,6 +112,11 @@ def probe(lib, wm_stage=False, wm_resources=False, require_uncomposited=False):
             if not wm or compositor or xfwm_compositor:
                 raise SystemExit("ALPINE_COMPOSITOR_OFF_CONTROL_INVALID: expected WM and no compositor")
             print("ALPINE_COMPOSITOR_OFF_SELECTIONS_VERIFIED", flush=True)
+            return None
+        if require_composited:
+            if not wm or compositor != wm:
+                raise SystemExit("ALPINE_VBLANK_OFF_CONTROL_INVALID: xfwm is not compositor owner")
+            print("ALPINE_VBLANK_OFF_COMPOSITOR_VERIFIED", flush=True)
             return None
         if wm_resources:
             if not wm:
@@ -169,10 +175,13 @@ if __name__ == "__main__":
                         help="sample X-Resource counts from the existing WM")
     modes.add_argument("--require-uncomposited", action="store_true",
                        help="verify the diagnostic lane has a WM but no compositor owner")
+    modes.add_argument("--require-composited", action="store_true",
+                       help="verify the vblank comparison still has xfwm as compositor")
     args = parser.parse_args()
     result = probe(c.CDLL("libX11.so.6"), wm_stage=args.wm_stage,
                    wm_resources=args.wm_resources,
-                   require_uncomposited=args.require_uncomposited)
+                   require_uncomposited=args.require_uncomposited,
+                   require_composited=args.require_composited)
     if result is not None:
         w, h, samples, colors, nonblack = result
         print(f"X11_ROOT_DRAWABLE size={w}x{h} samples={samples} "

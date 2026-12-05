@@ -12,7 +12,7 @@ def one_property(parent, name, attrib):
     return matches[0] if matches else ET.SubElement(parent, "property", {"name": name, **attrib})
 
 
-def compositor_off(config):
+def set_preference(config, lane="off"):
     if config.is_symlink():
         raise ValueError("refuse symlink for xfwm4 preference")
     if config.exists():
@@ -24,14 +24,16 @@ def compositor_off(config):
         channel = ET.Element("channel", {"name": "xfwm4", "version": "1.0"})
         tree = ET.ElementTree(channel)
     general = one_property(channel, "general", {"type": "empty"})
-    use_compositing = one_property(general, "use_compositing", {})
-    if ((use_compositing.get("type") not in (None, "bool"))
-            or list(use_compositing)):
-        raise ValueError("invalid xfwm4 use_compositing preference")
-    use_compositing.set("type", "bool")
-    use_compositing.set("value", "false")
+    settings = {"off": ("use_compositing", "bool", "false"),
+                "vblank-off": ("vblank_mode", "string", "off")}
+    name, kind, value = settings[lane]
+    child = one_property(general, name, {})
+    if child.get("type") not in (None, kind) or list(child):
+        raise ValueError(f"invalid xfwm4 {name} preference")
+    child.set("type", kind)
+    child.set("value", value)
     tree.write(config, encoding="utf-8", xml_declaration=True)
 
 
 if __name__ == "__main__":
-    compositor_off(Path(sys.argv[1]))
+    set_preference(Path(sys.argv[1]), sys.argv[2] if len(sys.argv) == 3 else "off")

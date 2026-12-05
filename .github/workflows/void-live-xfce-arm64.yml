@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       xfwm_wait_observer:
-        description: Compile the optional kernel Xfwm4 wait observer
+        description: Observe kernel Xfwm4 waits and conditionally sample late guest procfs
         type: choice
         options: ["off", "on"]
         default: "off"
@@ -39,6 +39,10 @@ jobs:
         # or udevadm test CPU work. The original process and strict
         # native KMS/SDL full-desktop gates are unchanged.
         udev_diag_ab: [none]
+        # One same-SHA cold reproduction on the active NaSeed desktop PR.
+        # Drop the temporary branch override after collecting both lanes.
+        # Neither telemetry visibility nor a pass correlation proves cause.
+        xfwm_wait_ab: ${{ fromJSON(github.event_name == 'pull_request' && github.event.pull_request.head.ref == 'experiment/alpine-lightdm-preexec-audit-20261130' && '["off","on"]' || inputs.xfwm_wait_observer == 'on' && '["on"]' || '["off"]') }}
     steps:
       - uses: actions/checkout@v4
       - name: Install native AArch64 QEMU, cross-rootfs and GPU tools
@@ -495,6 +499,7 @@ jobs:
         run: |
           set -euo pipefail
           bash -n tests/void-live-xfce-arm64.sh
+          sh -n tests/void-desktop-observer.sh
           python3 -m py_compile tests/void-live-xfce-arm64-boot.py
           cc -std=c11 -Wall -Wextra -Werror -DNAS_DIAG_VOID_XFWM_WAIT=1 \
             tests/void-xfwm-futex-diag-contract.c kernel/task/futex_wait.c kernel/task/wait_queue.c \
@@ -518,9 +523,10 @@ jobs:
           VOID_ARM64_XFWM_COMPOSITOR_AB: 'on'
           # Isolate optional ptrace-stop overhead in the existing single-vCPU TCG guest.
           VOID_ARM64_NO_PTRACE_AB: '1'
-          # Change only the kernel wait observer for the cold control.
-          # Keep native X11/SDL pixel checks and all guest settings intact.
-          NAS_DIAG_VOID_XFWM_WAIT: ${{ inputs.xfwm_wait_observer == 'on' && '1' || '0' }}
+          # This lane observes the real failure; preserve original kernel
+          # defaults, guest settings and X11/SDL gates in the off control.
+          NAS_DIAG_VOID_XFWM_WAIT: ${{ matrix.xfwm_wait_ab == 'on' && '1' || '0' }}
+          VOID_ARM64_WM_STALL_SNAPSHOT_AB: ${{ matrix.xfwm_wait_ab == 'on' && '1' || '0' }}
           # Controlled incremental A/B: drop only optional EGL and deep-X11 diagnostics.
           VOID_ARM64_LIGHT_OBSERVER_AB: '1'
           # Reproduce the proven single-vCPU ARM64 strict desktop PASS
@@ -573,7 +579,7 @@ jobs:
           qemu-system-aarch64 --version
           bash tests/void-live-xfce-arm64.sh aarch64 2>&1 | tee build/void-xfce/aarch64/ci.log
       - name: Preserve compiled TGOS dependencies
-        if: always() && steps.rust-cache.outputs.cache-hit != 'true'
+        if: always() && matrix.xfwm_wait_ab == 'off' && steps.rust-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -598,7 +604,7 @@ jobs:
             fi
           fi
       - name: Cache only verified original Void ISO
-        if: always() && steps.void-cache.outputs.cache-hit != 'true' && steps.verified-iso.outputs.valid == 'yes'
+        if: always() && matrix.xfwm_wait_ab == 'off' && steps.void-cache.outputs.cache-hit != 'true' && steps.verified-iso.outputs.valid == 'yes'
         uses: actions/cache/save@v4
         with:
           path: build/void-xfce/aarch64/void-live-aarch64-musl-20250202-xfce.iso
@@ -607,7 +613,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: actual-void-xfce-arm64-${{ matrix.screen_idle_ab }}-${{ matrix.qemu_ab }}-${{ matrix.udev_diag_ab }}
+          name: actual-void-xfce-arm64-${{ matrix.screen_idle_ab }}-${{ matrix.qemu_ab }}-${{ matrix.udev_diag_ab }}${{ matrix.xfwm_wait_ab == 'on' && '-wm-wait-diag' || '' }}
           path: |
             build/void-xfce/aarch64/void-serial.log
             build/void-xfce/aarch64/ci.log

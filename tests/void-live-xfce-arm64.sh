@@ -596,6 +596,14 @@ if [ "${VOID_ARM64_X11_EVENT_TRACE_AB:-0}" = 1 ]; then
     sudo touch "$root/etc/naseed-arm64-x11-event-trace"
     echo VOID_ARM64_X11_EVENT_TRACE_AB_STAGED=1
 fi
+if [ "${VOID_ARM64_WM_STALL_SNAPSHOT_AB:-0}" = 1 ]; then
+    test "${VOID_ARM64_X11_EVENT_TRACE_AB:-0}" = 1 || {
+        echo "ARM64 WM stall snapshot needs the existing authenticated X11 trace" >&2
+        exit 2
+    }
+    sudo touch "$root/etc/naseed-arm64-wm-stall-snapshot"
+    echo VOID_ARM64_WM_STALL_SNAPSHOT_AB_STAGED=1
+fi
 echo "VOID_VENDOR_XFCE_ROOTFS_PASS: publisher-provided Xfce, runit and LightDM intact"
 # Keep a native ARM64 rescue BusyBox, not the host amd64 executable.
 sudo rm -f "$root/usr/bin/qemu-aarch64-static"

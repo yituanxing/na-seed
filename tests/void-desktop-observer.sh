@@ -2,6 +2,46 @@
 # Real guest-side observer. The publisher's runsvdir/LightDM/Xorg/Xfce
 # continue unmodified; this script ONLY observes their real process state
 # and prints diagnostic logs on the physical serial console.
+# Invoked only by the opt-in ARM64 t235 stall observation, under timeout.
+# Procfs reports genuine VMA ranges but does not necessarily expose mapped
+# file paths or their offsets. Preserve its raw evidence, never infer names.
+if [ "${1:-}" = --snapshot-wm-stall ]; then
+    printf 'VOID_ARM64_WM_STALL_PROC_BEGIN guest_epoch=%s\n' "$(date +%s)"
+    seen=0
+    for pid in $(pidof xfwm4 2>/dev/null); do
+        case $pid in ''|*[!0-9]*) continue ;; esac
+        comm=
+        IFS= read -r comm < "/proc/$pid/comm" 2>/dev/null || continue
+        [ "$comm" = xfwm4 ] || continue
+        printf 'VOID_ARM64_WM_STALL_PROC_PID pid=%s\n' "$pid"
+        if [ -r "/proc/$pid/maps" ]; then
+            head -c 32768 "/proc/$pid/maps" | awk -v pid="$pid" '
+                $2 ~ /^..x[ps]$/ {
+                    print "VOID_ARM64_WM_STALL_EXEC_MAP pid=" pid " " $0
+                    if (++n == 96) exit
+                }
+                END {print "VOID_ARM64_WM_STALL_EXEC_MAP_COUNT pid=" pid " count=" n+0}
+            '
+        else
+            printf 'VOID_ARM64_WM_STALL_MAPS_UNAVAILABLE pid=%s\n' "$pid"
+        fi
+        threads=0
+        for taskdir in "/proc/$pid/task/"*; do
+            tid=${taskdir##*/}
+            case $tid in ''|*[!0-9]*) continue ;; esac
+            if IFS= read -r statline < "$taskdir/stat" 2>/dev/null; then
+                printf 'VOID_ARM64_WM_STALL_TASK pid=%s tid=%s stat=%s\n' "$pid" "$tid" "$statline"
+            fi
+            threads=$((threads + 1))
+            [ "$threads" -lt 16 ] || break
+        done
+        seen=$((seen + 1))
+        [ "$seen" -lt 2 ] || break
+    done
+    printf 'VOID_ARM64_WM_STALL_PROC_END xfwm4_count=%s\n' "$seen"
+    exit 0
+fi
+
 exec >/dev/console 2>&1
 echo VOID_DESKTOP_OBSERVER_BEGIN
 # Opt-in passive X11 event tracing. Attach once, early, before the Xfce
@@ -585,8 +625,27 @@ while [ "$n" -lt 160 ]; do
                     delay=$((start + target - $(date +%s)))
                     if [ "$delay" -gt 0 ]; then sleep "$delay"; fi
                     echo "VOID_X11_WM_STAGE_SAMPLE target_elapsed=$target"
-                    su -s /bin/sh anon -c 'DISPLAY=:0 XAUTHORITY=/home/anon/.Xauthority timeout 5 /usr/local/bin/naseed-x11-window-probe --wm-stage'
-                    echo "VOID_X11_WM_STAGE_SAMPLE_EXIT rc=$?"
+                    if [ "$target" = 235 ] &&
+                       [ -f /etc/naseed-arm64-wm-stall-snapshot ]; then
+                        # Reuse the existing authenticated X11 query. On
+                        # absent CM/check only, read /proc without ptrace or
+                        # touching vendor processes. This may add late guest
+                        # overhead, so it is never part of the stock control.
+                        rc=0
+                        result=$(su -s /bin/sh anon -c 'DISPLAY=:0 XAUTHORITY=/home/anon/.Xauthority timeout 5 /usr/local/bin/naseed-x11-window-probe --wm-stage' 2>&1) || rc=$?
+                        printf '%s\n' "$result"
+                        echo "VOID_X11_WM_STAGE_SAMPLE_EXIT rc=$rc"
+                        if [ "$rc" -eq 0 ] && printf '%s\n' "$result" |
+                           grep -Eq '^VOID_X11_WM_STAGE root=0x[0-9a-f]+ wm_owner=0x[1-9a-f][0-9a-f]* cm_owner=0x0 wm_check=0x0 wm_check_self=0x0$'; then
+                            timeout 8 /bin/sh "$0" --snapshot-wm-stall
+                            echo "VOID_ARM64_WM_STALL_PROC_EXIT rc=$?"
+                        else
+                            echo VOID_ARM64_WM_STALL_PROC_SKIPPED
+                        fi
+                    else
+                        su -s /bin/sh anon -c 'DISPLAY=:0 XAUTHORITY=/home/anon/.Xauthority timeout 5 /usr/local/bin/naseed-x11-window-probe --wm-stage'
+                        echo "VOID_X11_WM_STAGE_SAMPLE_EXIT rc=$?"
+                    fi
                 done
             ) </dev/null >/dev/console 2>&1 &
         fi
