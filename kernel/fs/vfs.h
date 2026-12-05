@@ -263,6 +263,13 @@ int nas_vfs_mount_snapshot(unsigned ordinal,
 int nas_vfs_mount_view_capture(struct nas_vfs_mount_view **out);
 int nas_vfs_mount_view_get(struct nas_vfs_mount_view *view);
 void nas_vfs_mount_view_put(struct nas_vfs_mount_view *view);
+/* Internal namespace mutation prerequisite, not umount(2) or a user ABI.
+ * Hide one nonpermanent structural leaf selected by an owned mount-root
+ * Path in this exact view. All owners of this view see the edit; independent
+ * views and the default registry do not. Existing Path/File owners retain
+ * their inode leases. No provider, read-only flag, or propagation is changed. */
+int nas_vfs_mount_view_hide_leaf(struct nas_vfs_mount_view *view,
+                                 const struct nas_vfs_path *root);
 int nas_vfs_mount_view_snapshot(const struct nas_vfs_mount_view *view,
                               unsigned ordinal,
                               struct nas_vfs_mount_snapshot *out);

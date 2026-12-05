@@ -190,6 +190,22 @@ def query_clients(address, account="desktop"):
     return ("observed" if known else "no-pid-credentials"), known, unknown, pids
 
 
+def live_xfwm_vblank(address, account="desktop"):
+    """Read only the existing Xfwm channel on the identified desktop bus."""
+    try:
+        result = subprocess.run(
+            ["xfconf-query", "-c", "xfwm4", "-p", "/general/vblank_mode"],
+            capture_output=True, text=True, timeout=5, user=account,
+            group=pwd.getpwnam(account).pw_gid, extra_groups=[],
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C",
+                 "HOME": pwd.getpwnam(account).pw_dir,
+                 "DBUS_SESSION_BUS_ADDRESS": address})
+    except (OSError, subprocess.TimeoutExpired):
+        return "unavailable"
+    mode = result.stdout.strip()
+    return mode if not result.returncode and mode in ("auto", "off", "glx", "xpresent") else "unknown"
+
+
 def main(argv):
     roles = ("xfwm4", "xfce4-session", "xfconfd", "Xorg", "dbus-daemon", "elogind")
     if not argv or len(argv) != 2 * len(roles):
@@ -204,17 +220,24 @@ def main(argv):
     found = snapshot(Path("/proc"), pwd.getpwnam("desktop").pw_uid, pids)
     print(f"ALPINE_XFCE_BUS_DISCOVERY system={sum(k[0] == 'system' for k in found)} "
           f"desktop={sum(k[0] == 'desktop' for k in found)}", flush=True)
+    matched_buses = []
     for (kind, address), daemon_pids in sorted(found.items(), reverse=True)[:LISTENER_LIMIT]:
         names = (("org.freedesktop.login1", "org.freedesktop.PolicyKit1") if kind == "system"
                  else ("org.xfce.Xfconf", "org.xfce.SessionManager"))
         daemon_ids = ",".join(str(p) for p in sorted(daemon_pids))
+        owners = {}
         for name in names:
             status, pid = query_owner(address, name)
+            owners[name] = pid if status == "owner" else None
             print(f"ALPINE_XFCE_BUS kind={kind} daemon_pids={daemon_ids} "
                   f"name={name} status={status} owner_pid={pid or 0}", flush=True)
         status, known, unknown, connected = query_clients(address)
         print(f"ALPINE_XFCE_BUS_CLIENTS kind={kind} daemon_pids={daemon_ids} "
               f"status={status} known={known} unknown={unknown}", flush=True)
+        wm_pids = set(pid for role, pid in pids if role == "xfwm4")
+        if (kind == "desktop" and status == "observed" and wm_pids & connected and
+                owners.get("org.xfce.Xfconf")):
+            matched_buses.append((address, daemon_ids))
         for role, pid in pids:
             if role not in ("xfwm4", "xfce4-session", "xfconfd", "elogind"):
                 continue
@@ -226,6 +249,14 @@ def main(argv):
                 state = "unknown"
             print(f"ALPINE_XFCE_BUS_CLIENT kind={kind} daemon_pids={daemon_ids} "
                   f"role={role} pid={pid} state={state}", flush=True)
+
+    if len(matched_buses) == 1:
+        address, daemon_ids = matched_buses[0]
+        print(f"ALPINE_XFWM_LIVE_VBLANK daemon_pids={daemon_ids} "
+              f"mode={live_xfwm_vblank(address)}", flush=True)
+    else:
+        print(f"ALPINE_XFWM_LIVE_VBLANK mode=unconfirmed candidate_buses={len(matched_buses)}",
+              flush=True)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Sample the original Xorg root drawable without creating or drawing a window."""
+"""Sample Xorg and optionally test rendering in an independent offscreen pixmap."""
 import argparse
 import ctypes as c
 import subprocess
@@ -71,8 +71,101 @@ def query_client_resources(lib, res, display, owner):
             release(c.cast(types, ptr))
 
 
+def compare_offscreen(lib, display, screen, root, get_image, get_pixel, destroy_image):
+    """Exercise actual core/XRender paths, never a window or the KMS scanout."""
+    ptr, number, integer, uint = c.c_void_p, c.c_ulong, c.c_int, c.c_uint
+
+    def api(source, name, result, *args):
+        fn = getattr(source, name)
+        fn.restype, fn.argtypes = result, args
+        return fn
+
+    class Color(c.Structure):
+        _fields_ = [(name, c.c_ushort) for name in ("red", "green", "blue", "alpha")]
+
+    render = c.CDLL("libXrender.so.1")
+    depth_of = api(lib, "XDefaultDepth", integer, ptr, integer)
+    visual_of = api(lib, "XDefaultVisual", ptr, ptr, integer)
+    depth = depth_of(display, screen)
+    if depth != 24:
+        raise SystemExit(f"X11_OFFSCREEN_STAGE_UNAVAILABLE depth={depth}")
+    new_pm = api(lib, "XCreatePixmap", number, ptr, number, uint, uint, uint)
+    free_pm = api(lib, "XFreePixmap", integer, ptr, number)
+    make_gc = api(lib, "XCreateGC", ptr, ptr, number, number, ptr)
+    free_gc = api(lib, "XFreeGC", integer, ptr, ptr)
+    foreground = api(lib, "XSetForeground", integer, ptr, ptr, number)
+    fill = api(lib, "XFillRectangle", integer, ptr, number, ptr, integer, integer, uint, uint)
+    sync = api(lib, "XSync", integer, ptr, integer)
+    format_of = api(render, "XRenderFindVisualFormat", ptr, ptr, ptr)
+    create_picture = api(render, "XRenderCreatePicture", number, ptr, number, ptr, number, ptr)
+    release_picture = api(render, "XRenderFreePicture", None, ptr, number)
+    render_fill = api(render, "XRenderFillRectangle", None, ptr, integer, number,
+                      c.POINTER(Color), integer, integer, uint, uint)
+    ext = api(render, "XRenderQueryExtension", integer, ptr,
+              c.POINTER(integer), c.POINTER(integer))
+    a, b = integer(), integer()
+
+    def readback(kind, pm):
+        print(f"X11_OFFSCREEN_STAGE kind={kind} step=synchronize", flush=True)
+        sync(display, 0)
+        print(f"X11_OFFSCREEN_STAGE kind={kind} step=readback", flush=True)
+        img = get_image(display, pm, 0, 0, 16, 8, number(-1).value, 2)
+        if not img:
+            print(f"X11_OFFSCREEN_RESULT kind={kind} status=image-unavailable", flush=True)
+            return
+        try:
+            left = get_pixel(img, 4, 4) & 0xffffff
+            right = get_pixel(img, 12, 4) & 0xffffff
+        finally:
+            destroy_image(img)
+        # Core and Render use the same screen's native visual. Log actual
+        # colors, not fake success; a genuinely different pair is required.
+        match = {left, right} == {0xff0000, 0x00ff00}
+        print(f"X11_OFFSCREEN_RESULT kind={kind} status={'expected' if match else 'wrong-pixels'} "
+              f"left=0x{left:06x} right=0x{right:06x}", flush=True)
+
+    pm = new_pm(display, root, 16, 8, depth)
+    if not pm:
+        raise SystemExit("X11_OFFSCREEN_STAGE_UNAVAILABLE pixmap")
+    try:
+        gc = make_gc(display, pm, 0, None)
+        if not gc:
+            raise SystemExit("X11_OFFSCREEN_STAGE_UNAVAILABLE gc")
+        try:
+            foreground(display, gc, 0xff0000)
+            fill(display, pm, gc, 0, 0, 8, 8)
+            foreground(display, gc, 0x00ff00)
+            fill(display, pm, gc, 8, 0, 8, 8)
+            readback("core", pm)
+        finally:
+            free_gc(display, gc)
+    finally:
+        free_pm(display, pm)
+
+    if not ext(display, c.byref(a), c.byref(b)):
+        raise SystemExit("X11_OFFSCREEN_STAGE_UNAVAILABLE render-extension")
+    fmt = format_of(display, visual_of(display, screen))
+    if not fmt:
+        raise SystemExit("X11_OFFSCREEN_STAGE_UNAVAILABLE render-visual")
+    pm = new_pm(display, root, 16, 8, depth)
+    if not pm:
+        raise SystemExit("X11_OFFSCREEN_STAGE_UNAVAILABLE render-pixmap")
+    try:
+        pic = create_picture(display, pm, fmt, 0, None)
+        if not pic:
+            raise SystemExit("X11_OFFSCREEN_STAGE_UNAVAILABLE render-picture")
+        try:
+            render_fill(display, 1, pic, c.byref(Color(65535, 0, 0, 65535)), 0, 0, 8, 8)
+            render_fill(display, 1, pic, c.byref(Color(0, 65535, 0, 65535)), 8, 0, 8, 8)
+            readback("xrender", pm)
+        finally:
+            release_picture(display, pic)
+    finally:
+        free_pm(display, pm)
+
+
 def probe(lib, wm_stage=False, wm_resources=False, require_uncomposited=False,
-          require_composited=False):
+          require_composited=False, offscreen=False):
     def api(name, result, *args):
         fn = getattr(lib, name)
         fn.restype = result
@@ -98,6 +191,10 @@ def probe(lib, wm_stage=False, wm_resources=False, require_uncomposited=False,
         raise SystemExit("X11_DRAWABLE_UNAVAILABLE: XOpenDisplay")
     try:
         screen = default_screen(display)
+        if offscreen:
+            compare_offscreen(lib, display, screen, root_window(display, screen),
+                              get_image, get_pixel, destroy_image)
+            return None
         def owner(selection):
             atom = intern_atom(display, selection.encode(), 1)
             return selection_owner(display, atom) if atom else 0
@@ -177,11 +274,12 @@ if __name__ == "__main__":
                        help="verify the diagnostic lane has a WM but no compositor owner")
     modes.add_argument("--require-composited", action="store_true",
                        help="verify the vblank comparison still has xfwm as compositor")
+    modes.add_argument("--offscreen", action="store_true", help="test factual core/XRender pixmap pixels")
     args = parser.parse_args()
     result = probe(c.CDLL("libX11.so.6"), wm_stage=args.wm_stage,
                    wm_resources=args.wm_resources,
                    require_uncomposited=args.require_uncomposited,
-                   require_composited=args.require_composited)
+                   require_composited=args.require_composited, offscreen=args.offscreen)
     if result is not None:
         w, h, samples, colors, nonblack = result
         print(f"X11_ROOT_DRAWABLE size={w}x{h} samples={samples} "

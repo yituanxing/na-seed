@@ -2565,6 +2565,48 @@ int nas_vfs_mount_root_registration(const struct nas_fs_node *node,
     }
     return -ESTALE;
 }
+
+int nas_vfs_mount_view_hide_leaf(struct nas_vfs_mount_view *view,
+                                 const struct nas_vfs_path *root) {
+    if(!view || !root || !root->dentry)return -EINVAL;
+    if(root->view!=view)return -EXDEV;
+    struct nas_fs_node node;
+    int rc=nas_vfs_path_node(root,&node);
+    if(rc)return rc;
+    unsigned at=0;
+    for(;at<view->count;at++) {
+        const struct mount_view_member *m=&view->members[at];
+        if(&m->slot->superblock==node.mount && m->incarnation==node.mount_id)
+            break;
+    }
+    if(at==view->count)return -ENOENT;
+    struct mount_slot *slot=view->members[at].slot;
+    /* A scope's bootstrap roots and permanent infrastructure are not
+     * hideable. Dropping a parent would leave a disconnected member. */
+    if(slot->superblock.permanent || !mount_parent_inode(slot))
+        return -EBUSY;
+    uint64_t id=0;
+    bool is_root=false;
+    rc=nas_vfs_statx_mount_identity(node.mount_id,node.ino,&id,&is_root);
+    if(rc)return rc;
+    if(!is_root || id!=slot->device_id)return -EINVAL;
+    for(unsigned i=0;i<view->count;i++) {
+        const struct nas_fs_node *parent=mount_parent_inode(view->members[i].slot);
+        if(parent && parent->mount==node.mount && parent->mount_id==id)
+            return -EBUSY;
+    }
+    /* Commit under the same single-CPU, process-context VFS invariant as
+     * capture. Change exactly one membership lease, not global attachment
+     * or propagation state. An already-owned Path/File still pins its old
+     * inode. Future namei/getdents/mountinfo use the updated membership. */
+    if(!slot->view_refs)__builtin_trap();
+    --view->count;
+    for(unsigned i=at;i<view->count;i++)view->members[i]=view->members[i+1];
+    view->members[view->count]=(struct mount_view_member){0};
+    --slot->view_refs;
+    return 0;
+}
+
 /* Unmount by registration token, never by a mutable descriptor's path.
  * A stable internal slot is reclaimed only when all owned File references
  * and children are gone; other slots never move. */

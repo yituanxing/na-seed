@@ -2,7 +2,7 @@
 # Real guest-side observer. The publisher's runsvdir/LightDM/Xorg/Xfce
 # continue unmodified; this script ONLY observes their real process state
 # and prints diagnostic logs on the physical serial console.
-# Invoked only by the opt-in ARM64 t235 stall observation, under timeout.
+# Invoked only by the opt-in ARM64 pre-CM stall observation, under timeout.
 # Procfs reports genuine VMA ranges but does not necessarily expose mapped
 # file paths or their offsets. Preserve its raw evidence, never infer names.
 if [ "${1:-}" = --snapshot-wm-stall ]; then
@@ -606,7 +606,7 @@ while [ "$n" -lt 160 ]; do
            [ -x /usr/local/bin/naseed-x11-window-probe ]; then
             (
                 start=$(date +%s)
-                for target in 1 30; do
+                for target in 1 30 60; do
                     delay=$((start + target - $(date +%s)))
                     if [ "$delay" -gt 0 ]; then sleep "$delay"; fi
                     echo "VOID_X11_BACKDROP_STAGE_SAMPLE target_elapsed=$target"
@@ -621,11 +621,17 @@ while [ "$n" -lt 160 ]; do
            [ -x /usr/local/bin/naseed-x11-window-probe ]; then
             (
                 start=$(date +%s)
-                for target in 80 190 235; do
+                targets="80 190 235"
+                if [ -f /etc/naseed-arm64-wm-stall-snapshot ]; then
+                    # On the partial-dialog failure, a real early front
+                    # starts the existing visual deadline before +190s.
+                    targets="80 100 190 235"
+                fi
+                for target in $targets; do
                     delay=$((start + target - $(date +%s)))
                     if [ "$delay" -gt 0 ]; then sleep "$delay"; fi
                     echo "VOID_X11_WM_STAGE_SAMPLE target_elapsed=$target"
-                    if [ "$target" = 235 ] &&
+                    if { [ "$target" = 100 ] || [ "$target" = 235 ]; } &&
                        [ -f /etc/naseed-arm64-wm-stall-snapshot ]; then
                         # Reuse the existing authenticated X11 query. On
                         # absent CM/check only, read /proc without ptrace or
@@ -637,6 +643,7 @@ while [ "$n" -lt 160 ]; do
                         echo "VOID_X11_WM_STAGE_SAMPLE_EXIT rc=$rc"
                         if [ "$rc" -eq 0 ] && printf '%s\n' "$result" |
                            grep -Eq '^VOID_X11_WM_STAGE root=0x[0-9a-f]+ wm_owner=0x[1-9a-f][0-9a-f]* cm_owner=0x0 wm_check=0x0 wm_check_self=0x0$'; then
+                            echo "VOID_ARM64_WM_STALL_SNAPSHOT_TARGET=$target"
                             timeout 8 /bin/sh "$0" --snapshot-wm-stall
                             echo "VOID_ARM64_WM_STALL_PROC_EXIT rc=$?"
                         else

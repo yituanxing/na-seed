@@ -67,6 +67,12 @@ jobs:
           cc -O2 -Wall -Wextra -Werror -c tests/full-alpine-siginfo-probe.c -o /tmp/alpine-siginfo-probe.o
           cc -O2 -Wall -Wextra -Werror -c tests/full-alpine-lightdm-preexec-probe.c -o /tmp/alpine-lightdm-preexec.o
           cc -O2 -Wall -Wextra -Werror -c tests/full-alpine-sysfs-device-probe.c -o /tmp/alpine-sysfs-device.o
+      - name: Validate offscreen probe against native Xorg protocol
+        run: |
+          set -euo pipefail
+          xvfb-run -a -s "-screen 0 128x96x24" python3 tests/full-alpine-x11-pixel-probe.py --offscreen | tee /tmp/naseed-offscreen-control
+          grep -F 'X11_OFFSCREEN_RESULT kind=core status=expected' /tmp/naseed-offscreen-control
+          grep -F 'X11_OFFSCREEN_RESULT kind=xrender status=expected' /tmp/naseed-offscreen-control
       - name: Require a real KVM accelerator for the x86 timing comparison
         run: |
           test -c /dev/kvm
