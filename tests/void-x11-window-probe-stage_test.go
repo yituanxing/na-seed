@@ -21,7 +21,7 @@ func TestWMStageReadOnly(t *testing.T) {
 			c.SetDeadline(deadline)
 			s.SetDeadline(deadline)
 			done := make(chan error, 1)
-			go func() { defer s.Close(); done <- respondWMStage(s, mode) }()
+			go func() { defer s.Close(); done <- respondWMStage(s, mode, false) }()
 			err := wmStage(c, 0x123)
 			if mode == "sequence-error" {
 				if err == nil || !strings.Contains(err.Error(), "X11 sequence") {
@@ -41,7 +41,28 @@ func TestWMStageReadOnly(t *testing.T) {
 	}
 }
 
-func respondWMStage(conn net.Conn, mode string) error {
+func TestWMStageSummaryDoesNotWalkChildren(t *testing.T) {
+	for _, mode := range []string{"active", "missing", "owned-no-redirect"} {
+		t.Run(mode, func(t *testing.T) {
+			c, s := net.Pipe()
+			deadline := time.Now().Add(2 * time.Second)
+			c.SetDeadline(deadline)
+			s.SetDeadline(deadline)
+			done := make(chan error, 1)
+			go func() { defer s.Close(); done <- respondWMStage(s, mode, true) }()
+			err := rootStage(c, 0x123, wmSummaryProbe)
+			c.Close()
+			if err != nil {
+				t.Fatalf("want complete root-only readiness query: %v", err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func respondWMStage(conn net.Conn, mode string, summary bool) error {
 	le := binary.LittleEndian
 	byAtom := map[string]uint32{"WM_S0": 41, "_NET_WM_CM_S0": 42, "_NET_SUPPORTING_WM_CHECK": 43,
 		"_NET_NUMBER_OF_DESKTOPS": 44, "_NET_WORKAREA": 45}
@@ -64,6 +85,9 @@ func respondWMStage(conn net.Conn, mode string) error {
 		r[0] = 1
 		le.PutUint16(r[2:4], seq)
 		last := false
+		if summary && (h[0] == 15 || h[0] == 14 || (h[0] == 3 && le.Uint32(q) != 0x123)) {
+			return fmt.Errorf("summary walked children: opcode %d", h[0])
+		}
 		switch h[0] {
 		case 16:
 			if h[1] != 1 || len(q) < 4 {
@@ -75,6 +99,8 @@ func respondWMStage(conn net.Conn, mode string) error {
 			}
 			if mode != "missing" {
 				le.PutUint32(r[8:12], byAtom[string(q[4:4+n])])
+			} else if summary && string(q[4:4+n]) == "_NET_WORKAREA" {
+				last = true
 			}
 			if mode == "sequence-error" {
 				le.PutUint16(r[2:4], seq+1)
@@ -101,6 +127,9 @@ func respondWMStage(conn net.Conn, mode string) error {
 				if le.Uint32(q) != 0x123 || le.Uint32(q[8:12]) != 6 ||
 					le.Uint32(q[12:16]) != 0 || le.Uint32(q[16:20]) != uint32(n) {
 					return fmt.Errorf("not a bounded root CARDINAL request")
+				}
+				if summary && id == 45 {
+					last = true
 				}
 				if mode == "owned-no-redirect" {
 					break
@@ -175,6 +204,12 @@ func respondWMStage(conn net.Conn, mode string) error {
 			return err
 		}
 		if last {
+			if summary {
+				want := map[string]uint16{"active": 12, "missing": 6, "owned-no-redirect": 11}[mode]
+				if seq != want {
+					return fmt.Errorf("summary request count: got %d want %d", seq, want)
+				}
+			}
 			return nil
 		}
 	}

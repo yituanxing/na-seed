@@ -651,8 +651,12 @@ while [ "$n" -lt 160 ]; do
                             echo VOID_ARM64_WM_STALL_PROC_SKIPPED
                         fi
                     else
-                        su -s /bin/sh anon -c 'DISPLAY=:0 XAUTHORITY=/home/anon/.Xauthority timeout 5 /usr/local/bin/naseed-x11-window-probe --wm-stage'
-                        echo "VOID_X11_WM_STAGE_SAMPLE_EXIT rc=$?"
+                        # Keep the stock milestones and 5s bound. Read only
+                        # root readiness here; no per-child tree requests.
+                        # Compare their serial position with native KMS
+                        # front-reference records, not with the PID gate.
+                        su -s /bin/sh anon -c 'DISPLAY=:0 XAUTHORITY=/home/anon/.Xauthority timeout 5 /usr/local/bin/naseed-x11-window-probe --wm-stage-summary'
+                        echo "VOID_X11_WM_STAGE_SAMPLE_EXIT mode=summary rc=$?"
                     fi
                 done
             ) </dev/null >/dev/console 2>&1 &

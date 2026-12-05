@@ -146,10 +146,18 @@ func backdropScalar(r []byte, typ uint32) (uint32, error) {
 // wmStage is a read-only snapshot. It doesn't select events, create windows,
 // change X properties, or acquire a compositing overlay.
 func wmStage(conn net.Conn, root uint32) error {
-	return rootStage(conn, root, false)
+	return rootStage(conn, root, wmTreeProbe)
 }
 
-func rootStage(conn net.Conn, root uint32, backdrop bool) error {
+type rootProbeMode int
+
+const (
+	wmTreeProbe rootProbeMode = iota
+	wmSummaryProbe
+	backdropProbe
+)
+
+func rootStage(conn net.Conn, root uint32, mode rootProbeMode) error {
 	le := binary.LittleEndian
 	vanished := errors.New("X11 window disappeared")
 	var seq uint16
@@ -219,7 +227,7 @@ func rootStage(conn net.Conn, root uint32, backdrop bool) error {
 		}
 		return le.Uint32(r[8:12]), nil
 	}
-	if backdrop {
+	if mode == backdropProbe {
 		scalar := func(name string, typ uint32) (uint32, error) {
 			id, err := atom(name)
 			if err != nil || id == 0 {
@@ -370,6 +378,15 @@ func rootStage(conn net.Conn, root uint32, backdrop bool) error {
 	}
 	fmt.Printf("VOID_X11_WM_SETTINGS desktops=%v desktops_tail_bytes=%d first_workarea=%v workarea_tail_bytes=%d\n",
 		desktops, desktopTail, workArea, workAreaTail)
+	if mode == wmSummaryProbe {
+		// Finish with the authoritative root properties. On ARM TCG the
+		// serialized child walk can exhaust the entire next X11 sample
+		// budget, even with both selection replies already in the log.
+		// Give the host a complete marker it can place BEFORE/AFTER the
+		// native KMS-image command records in the same guest serial log.
+		fmt.Printf("VOID_X11_WM_STAGE_SUMMARY_END requests=%d\n", seq)
+		return nil
+	}
 	r, err := byID(15, root, "QueryTree")
 	if err != nil {
 		return err
@@ -452,7 +469,8 @@ func run()error {
  fmt.Printf("VOID_X11_PROBE_AUTH_PASS root=0x%x roots=%d vendor=%q\n",root,roots,body[32:32+vendor])
  if len(os.Args)>1 && os.Args[1]=="--watch" { return watchRootEvents(conn,root) }
  if len(os.Args)>1 && os.Args[1]=="--wm-stage" { return wmStage(conn,root) }
- if len(os.Args)>1 && os.Args[1]=="--backdrop-stage" { return rootStage(conn,root,true) }
+ if len(os.Args)>1 && os.Args[1]=="--wm-stage-summary" { return rootStage(conn,root,wmSummaryProbe) }
+ if len(os.Args)>1 && os.Args[1]=="--backdrop-stage" { return rootStage(conn,root,backdropProbe) }
  query:=func(window uint32)([]uint32,error){
   q:=make([]byte,8);q[0]=15
   binary.LittleEndian.PutUint16(q[2:],2)

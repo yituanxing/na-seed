@@ -10,7 +10,9 @@ permissions:
 env:
   NAS_FULL_XFCE: "1"
 concurrency:
-  group: full-alpine-stock-xfce-${{ github.ref }}
+  # An unrelated PR187 push skips installed-alpine below. Give that no-op
+  # its own group so it does not cancel a real installed-distro comparison.
+  group: ${{ (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && !contains(github.event.head_commit.message, '[alpine-stock-riscv64]') && !contains(github.event.head_commit.message, '[alpine-stock-riscv64-defaults-ab]')) && format('full-alpine-stock-xfce-noop-{0}', github.run_id) || format('full-alpine-stock-xfce-{0}', github.ref) }}
   cancel-in-progress: true
 jobs:
   installed-alpine:
