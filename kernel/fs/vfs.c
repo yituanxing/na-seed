@@ -244,7 +244,7 @@ struct mount_slot {
     char path[256];
     char source_label[64];
     char covered_name[256];
-    uint32_t open_refs,child_refs;
+    uint32_t open_refs,child_refs,private_writers;
     /* A view holds a backend incarnation without manufacturing an inode
      * lease. For now normal unmount is conservatively busy while retained. */
     uint32_t view_refs;
@@ -333,6 +333,7 @@ static bool private_write_target(const struct nas_vfs_mount_view *view,
         const struct mount_slot *slot=m->slot;
         if(!slot->used || slot->device_id!=m->incarnation ||
            !slot->private_attachment || slot->superblock.read_only ||
+           slot->superblock.attachment_read_only ||
            slot->superblock.type->read_only)continue;
         if(!node || (&slot->superblock==node->mount &&
                      slot->device_id==node->mount_id))return true;
@@ -377,6 +378,41 @@ int nas_vfs_prepare_external_boot_root(void) {
  * A borrowed snapshot from a detached mount must never call into a
  * destroyed device adapter. A recycled ino with a different backend
  * identity must not reach any provider before the final old File closes. */
+/* Resolve only stable slot identity; do not dereference a stale mount or
+ * run a provider callback when acquiring/releasing a counted write owner. */
+static struct mount_slot *private_writer_slot(const struct nas_fs_node *node) {
+    if(!node || !node->mount || !node->mount_id)return NULL;
+    for(unsigned i=0;i<mount_slots;i++) {
+        struct mount_slot *slot=mount_slot_at(i);
+        if(slot->used && &slot->superblock==node->mount &&
+           slot->device_id==node->mount_id)return slot;
+    }
+    return NULL;
+}
+int nas_vfs_private_writer_get(const struct nas_fs_node *node,bool *held) {
+    if(!held)return -EINVAL;
+    *held=false;
+    struct mount_slot *slot=private_writer_slot(node);
+    if(!slot || !slot->open_refs)return -ESTALE;
+    if(!slot->private_attachment)return 0;
+    const struct inode_size_lease *lease=inode_lease(node);
+    if(!lease || lease_conflicts(lease,node))return -ESTALE;
+    if(slot->superblock.attachment_read_only ||
+       slot->superblock.read_only || slot->superblock.type->read_only)return -EROFS;
+    if(slot->private_writers==UINT32_MAX)return -EMFILE;
+    ++slot->private_writers;
+    *held=true;
+    return 0;
+}
+int nas_vfs_private_writer_put(const struct nas_fs_node *node) {
+    struct mount_slot *slot=private_writer_slot(node);
+    if(!slot || !slot->private_attachment || !slot->open_refs ||
+       !slot->private_writers)return -ESTALE;
+    const struct inode_size_lease *lease=inode_lease(node);
+    if(!lease || lease_conflicts(lease,node))return -ESTALE;
+    --slot->private_writers;
+    return 0;
+}
 static int vfs_node_status(const struct nas_fs_node *node) {
     if(!node || !node->filesystem || !node->mount)return -EINVAL;
     ensure_defaults();
@@ -425,7 +461,7 @@ int nas_vfs_register_mount(const struct nas_vfs_mount *mount) {
                       mount->mountpoint && !strcmp(mount->mountpoint,"/");
     if(external_boot_root_pending && !initial_root)return -EBUSY;
     if(!initial_root)ensure_defaults();
-    if (!mount || mount->private_restrictions || !mount->type || !mount->type->root ||
+    if (!mount || mount->private_restrictions || mount->attachment_read_only || !mount->type || !mount->type->root ||
         !mount->type->lookup_child || !mount->type->name ||
         !canonical_mountpoint(mount->mountpoint))
         return -EINVAL;
@@ -757,10 +793,8 @@ int nas_vfs_mount_view_snapshot(const struct nas_vfs_mount_view *view,
         const struct nas_fs_node *parent=dentry_node(edge_parent);
         out->mount_id=out->device=slot->device_id;
         out->parent_id=parent ? parent->mount_id : slot->device_id;
-        out->read_only=mnt->read_only || mnt->type->read_only;
-        /* Today the root ext4 remount changes both the live provider and
-         * its view. There are no read-only bind views yet. */
-        out->super_read_only=out->read_only;
+        out->super_read_only=mnt->read_only || mnt->type->read_only;
+        out->read_only=out->super_read_only || mnt->attachment_read_only;
         out->private_restrictions=mnt->private_restrictions;
         out->permanent=mnt->permanent;
         return 0;
@@ -1310,6 +1344,7 @@ int nas_vfs_path_put(struct nas_vfs_path *path) {
     if(!path || !path->dentry)return -EINVAL;
     struct nas_vfs_dentry *d=path->dentry;
     struct nas_vfs_mount_view *view=path->view;
+    if(path->file_write_lease && nas_vfs_private_writer_put(&d->node))__builtin_trap();
     *path=(struct nas_vfs_path){0};
     int rc=dentry_put(d);
     nas_vfs_mount_view_put(view);
@@ -1555,6 +1590,34 @@ static struct nas_vfs_dentry *private_cover_root(const struct mount_slot *slot,
            d->node.mount==&slot->superblock && d->node.mount_id==slot->device_id)
             return d;
     return NULL;
+}
+int nas_vfs_private_mount_remount_ro(struct nas_vfs_mount_view *view,
+                                    const struct nas_vfs_path *root,bool read_only) {
+    if(!view || !root || !root->dentry)return -EINVAL;
+    if(root->view!=view)return -EXDEV;
+    struct nas_fs_node node;
+    int rc=nas_vfs_path_node(root,&node);
+    if(rc)return rc;
+    if(!node.is_dir)return -ENOTDIR;
+    struct mount_slot *slot=private_writer_slot(&node);
+    if(!slot || !slot->private_attachment || slot->superblock.worker_io)
+        return -EINVAL;
+    if(slot->private_disconnected || !mount_project_edge(slot,NULL,NULL))
+        return -ENOENT;
+    bool member=false;
+    for(unsigned i=0;i<view->count;i++)
+        if(view->members[i].slot==slot &&
+           view->members[i].incarnation==node.mount_id)member=true;
+    if(!member)return -EXDEV;
+    if(private_cover_root(slot,slot->covered_path.dentry)!=root->dentry)
+        return -EINVAL;
+    if(!read_only && (slot->superblock.read_only ||
+                      slot->superblock.type->read_only))return -EROFS;
+    if(read_only && slot->private_writers)return -EBUSY;
+    /* Private mounts exclude worker providers. Like private registration,
+     * this is one native nonpreemptible VFS publication without callbacks. */
+    slot->superblock.attachment_read_only=read_only;
+    return 0;
 }
 /* Foreign delete/overwrite is supported only for private leaf mounts.
  * A child attachment needs a subtree-detach transaction, not merely a
@@ -2362,7 +2425,8 @@ int nas_vfs_path_read_dir(const struct nas_vfs_path *path,
 /* Authorization for an already validated inode. Keep attachment and
  * provider policy at one gate so metadata and data writes cannot diverge. */
 static bool vfs_node_read_only(const struct nas_fs_node *node) {
-    return node->filesystem->read_only || node->mount->read_only;
+    return node->filesystem->read_only || node->mount->read_only ||
+           node->mount->attachment_read_only;
 }
 bool nas_vfs_can_write(const struct nas_fs_node *node) {
     return !vfs_node_status(node) && !vfs_node_read_only(node);
@@ -2507,14 +2571,17 @@ int nas_vfs_open_path_in_view(struct nas_vfs_mount_view *view,
         rc=nas_dac_mode(&node,need);
     }
     if(!rc)rc=nas_vfs_node_pin(&node);
+    const bool pinned=!rc;
+    if(!rc && view && !options->path_only && options->access)
+        rc=nas_vfs_private_writer_get(&node,&target_path.file_write_lease);
     if(!rc && options->truncate && !options->path_only &&
        !character && !fifo) {
         rc=nas_vfs_resize(&node,0);
-        if(rc)(void)nas_vfs_node_unpin(&node);
-        else node.size=0;
+        if(!rc)node.size=0;
     }
     if(rc) {
         if(target_path.dentry)(void)nas_vfs_path_put(&target_path);
+        if(pinned)(void)nas_vfs_node_unpin(&node);
         return rc;
     }
     inotify_emit_inode_and_parents(&node,NAS_IN_OPEN);
@@ -2902,7 +2969,7 @@ int nas_vfs_mount_view_register_private(struct nas_vfs_mount_view *view,
     if(!view || !target || !target->dentry || !registration ||
        !registration->type || !registration->type->root ||
        !registration->type->lookup_child || !registration->type->name ||
-       registration->permanent ||
+       registration->permanent || registration->attachment_read_only ||
        (registration->private_restrictions&~NAS_VFS_MOUNT_PRIVATE_RESTRICTIONS) ||
        registration->fallback_on_miss || registration->allow_missing_mountpoint ||
        registration->worker_io)return -EINVAL;
@@ -3015,7 +3082,8 @@ int nas_vfs_mount_view_register_private(struct nas_vfs_mount_view *view,
  * and children are gone; other slots never move. */
 static int unregister_mount_slot(unsigned at) {
     if(mount_slot_at(at)->superblock.permanent || mount_slot_at(at)->open_refs ||
-       mount_slot_at(at)->child_refs || mount_slot_at(at)->view_refs) {
+       mount_slot_at(at)->child_refs || mount_slot_at(at)->view_refs ||
+       mount_slot_at(at)->private_writers) {
 #ifdef NAS_ENABLE_M191_ALPINE_ROOT
         /* The final Alpine PID1 shutdown must never hide a live File/cwd
          * mount pin behind one generic lwext4 error. These are counted VFS
@@ -3081,7 +3149,7 @@ int nas_vfs_mount_view_unregister_private(struct nas_vfs_mount_view *view,
         struct mount_slot *slot=m->slot;
         if(!slot->private_attachment || slot->registration!=registration ||
            m->incarnation!=id || slot->device_id!=id)continue;
-        if(slot->open_refs || slot->child_refs)return -EBUSY;
+        if(slot->open_refs || slot->child_refs || slot->private_writers)return -EBUSY;
         if(slot->view_refs!=1)return -ESTALE;
         unsigned at=0;
         for(;at<mount_slots && mount_slot_at(at)!=slot;at++) {}

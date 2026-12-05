@@ -24,6 +24,7 @@ struct nas_vfs_path {
     uint64_t mount_id;
     struct nas_vfs_dentry *dentry;
     struct nas_vfs_mount_view *view; /* owned, NULL for live default */
+    bool file_write_lease; /* owned by the original writable open, not Path copies */
 };
 int nas_vfs_path_bind(const struct nas_fs_node *inode,
                       const char *canonical,struct nas_vfs_path *out);
@@ -239,7 +240,8 @@ struct nas_vfs_mount {
      * not and must not synthesize entries for them. */
     bool allow_missing_mountpoint;
     bool permanent; /* bootstrap filesystem mounts cannot be detached */
-    bool read_only;  /* per-mount restriction */
+    bool read_only; /* legacy/provider-wide restriction */
+    bool attachment_read_only; /* VFS-owned private remount state; never a provider option */
     uint32_t private_restrictions; /* exact private attachment only */
     /* A block callback on this mount may suspend a kernel worker until IRQ
      * completion. User Task control-plane entry must then reject concurrent
@@ -413,6 +415,15 @@ int nas_vfs_chown(const struct nas_fs_node *node,uint32_t uid,uint32_t gid);
 int nas_vfs_utimens(const struct nas_fs_node *node, uint64_t atime,
                     uint64_t mtime, bool set_atime, bool set_mtime);
 bool nas_vfs_can_write(const struct nas_fs_node *node);
+/* Internal private mount transition: exact visible mounted root in this view.
+ * Existing provider-wide/initial read-only policy is never modified. */
+int nas_vfs_private_mount_remount_ro(struct nas_vfs_mount_view *view,
+                                    const struct nas_vfs_path *root,bool read_only);
+/* A capable shared mapping has its own attachment writer independently of
+ * its originating File. The caller already owns an inode pin. No-op on
+ * legacy global mounts (held=false); true ownership requires one release. */
+int nas_vfs_private_writer_get(const struct nas_fs_node *node,bool *held);
+int nas_vfs_private_writer_put(const struct nas_fs_node *node);
 /* VFS owns the open inode transaction and policy, independent of Linux
  * native O_* bit positions or backend type. A successful call returns one
  * mount+inode reference that MUST be released on final File close. */

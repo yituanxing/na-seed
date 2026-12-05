@@ -182,8 +182,102 @@ static void nodev_contract(void) {
     }
     assert(nas_vfs_unregister_mount(&base)==0);
 }
+static void expect_mount_ro(struct nas_vfs_mount_view *view,uint64_t id,
+                            bool attachment_ro,bool backend_ro) {
+    struct nas_vfs_mount_snapshot snapshot={0};
+    for(unsigned i=0;nas_vfs_mount_view_snapshot(view,i,&snapshot)==0;i++) {
+        if(snapshot.mount_id!=id)continue;
+        assert(snapshot.read_only==attachment_ro && snapshot.super_read_only==backend_ro);
+        return;
+    }
+    assert(!"missing mount");
+}
+
+static void attachment_writer_contract(void) {
+    struct nas_vfs_type immutable=type;
+    immutable.read_only=true;
+    const struct nas_vfs_mount underlay={.type=&immutable,.mountpoint="/"};
+    assert(nas_vfs_register_mount(&underlay)==0);
+    struct nas_vfs_mount_view *a=NULL,*b=NULL;
+    struct nas_vfs_path cover_a={0},cover_b={0},root_a={0},root_b={0};
+    assert(nas_vfs_mount_view_capture(&a)==0 && nas_vfs_mount_view_capture(&b)==0);
+    assert(nas_fs_lookup_path_in_view(a,NULL,NULL,"/child",true,&cover_a)==0);
+    assert(nas_fs_lookup_path_in_view(b,NULL,NULL,"/child",true,&cover_b)==0);
+    uint64_t id_a=0,id_b=0;
+    assert(nas_vfs_mount_private_tmpfs(a,&cover_a,0700,false,4,7,&id_a)==0);
+    assert(nas_vfs_mount_private_tmpfs(b,&cover_b,0700,false,4,7,&id_b)==0);
+    assert(nas_fs_lookup_path_in_view(a,NULL,NULL,"/child",true,&root_a)==0);
+    assert(nas_fs_lookup_path_in_view(b,NULL,NULL,"/child",true,&root_b)==0);
+    assert(nas_vfs_private_mount_remount_ro(b,&root_a,true)==-EXDEV);
+    assert(nas_vfs_private_mount_remount_ro(a,&cover_a,true)==-EINVAL);
+
+    const struct nas_vfs_open_options rw={.follow_final=true,.create=true,
+                                         .access=2,.create_mode=0666};
+    const struct nas_vfs_open_options read_only={.follow_final=true};
+    struct nas_open_file *opened=&nas_open_files[2];
+    struct nas_fs_node other={0},node={0};struct nas_vfs_path other_path={0},path={0},copy={0};
+    assert(nas_vfs_open_path_in_view(a,&root_a,NULL,"data",&rw,&opened->vnode,&opened->vpath)==0);
+    assert(nas_vfs_open_path_in_view(b,&root_b,NULL,"data",&rw,&other,&other_path)==0);
+    assert(nas_vfs_path_get(&opened->vpath,&copy)==0);
+    assert(!copy.file_write_lease);
+    assert(nas_vfs_private_mount_remount_ro(a,&root_a,true)==-EBUSY);
+    expect_mount_ro(a,id_a,false,false);
+    assert(nas_vfs_write_at(&opened->vnode,0,(const uint8_t *)"a",1)==1);
+
+    /* Exercise actual VFS data-backed mappings. Model transfer of the
+     * internal owned Path into a File; this scoped open has no public ABI. */
+    struct nas_fd_table fds={0};
+    struct nas_task task={.fds=&fds};
+    fds.entries[3]=(struct nas_fd_entry){.kind=FD_ARCHIVE,.slot=2};
+    opened->refcount=1;opened->vnode_pinned=true;opened->status_flags=2;
+    nas_current_task=&task;
+    struct nas_mapped_file *mapped=NULL,*writable=NULL,*cow=NULL;
+    assert(nas_fs_mmap_pin(3,false,&mapped)==0); /* MAYWRITE via mprotect */
+    assert(nas_fs_mmap_pin(3,true,&writable)==0);
+    assert(nas_fs_mmap_pin_private(3,&cow)==0);
+    assert(nas_fs_mmap_get(mapped)); /* fork/split share owner */
+    nas_current_task=NULL;
+    assert(nas_vfs_path_put(&opened->vpath)==0 && nas_vfs_node_unpin(&opened->vnode)==0);
+    *opened=(struct nas_open_file){0};
+    assert(nas_vfs_private_mount_remount_ro(a,&root_a,true)==-EBUSY);
+    assert(nas_fs_mmap_dirty(mapped)==0);
+    assert(nas_fs_mmap_dirty(writable)==0);
+    nas_fs_mmap_put(writable);
+    nas_fs_mmap_put(mapped);
+    assert(nas_vfs_private_mount_remount_ro(a,&root_a,true)==-EBUSY);
+    nas_fs_mmap_put(mapped);
+
+    assert(nas_vfs_private_mount_remount_ro(a,&root_a,true)==0);
+    expect_mount_ro(a,id_a,true,false);
+    expect_mount_ro(b,id_b,false,false);
+    assert(nas_vfs_mkdir_child(&root_a,"new",0700)==-EROFS);
+    assert(nas_vfs_open_path_in_view(a,&root_a,NULL,"new",&rw,&node,&path)==-EROFS);
+    assert(nas_vfs_open_path_in_view(a,&root_a,NULL,"data",&rw,&node,&path)==-EROFS);
+    assert(nas_vfs_open_path_in_view(a,&root_a,NULL,"data",&read_only,&node,&path)==0);
+    uint8_t stamp=0;
+    assert(nas_vfs_write_at(&node,0,(const uint8_t *)"x",1)==-EROFS);
+    assert(nas_vfs_read_at(&node,0,&stamp,1)==1 && stamp=='a');
+    assert(nas_fs_mmap_read_private(cow,0,&stamp,1)==1 && stamp=='a');
+    assert(nas_vfs_write_at(&other,0,(const uint8_t *)"b",1)==1);
+    assert(nas_vfs_mkdir_child(&root_b,"new",0700)==0);
+    assert(nas_vfs_private_mount_remount_ro(a,&root_a,false)==0);
+    expect_mount_ro(a,id_a,false,false);
+    assert(nas_vfs_create_child(&root_a,"new",0600)==0);
+
+    nas_fs_mmap_put(cow);
+    assert(nas_vfs_path_put(&copy)==0);
+    assert(nas_vfs_path_put(&path)==0 && nas_vfs_node_unpin(&node)==0);
+    assert(nas_vfs_path_put(&other_path)==0 && nas_vfs_node_unpin(&other)==0);
+    assert(nas_vfs_path_put(&root_a)==0 && nas_vfs_path_put(&root_b)==0);
+    assert(nas_vfs_path_put(&cover_a)==0 && nas_vfs_path_put(&cover_b)==0);
+    nas_vfs_mount_view_put(a);nas_vfs_mount_view_put(b);
+    assert(nas_vfs_umount_private_tmpfs(id_a)==0 && nas_vfs_umount_private_tmpfs(id_b)==0);
+    assert(nas_vfs_unregister_mount(&underlay)==0);
+}
+
 int main(void) {
     defaults_ready=true;
+    attachment_writer_contract();
     nodev_contract();
     struct nas_vfs_type immutable=type;
     immutable.read_only=true;

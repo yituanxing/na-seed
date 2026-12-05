@@ -118,7 +118,7 @@ int nas_fs_mmap_immutable_readonly(uint64_t fd) {
  * pathname snapshots. No per-provider inode fields escape this adapter. */
 struct nas_mapped_file {
     uint32_t refs;
-    bool write_allowed;
+    bool write_allowed,private_writer;
     struct nas_fs_node node;
 };
 static int mmap_pin_node(const struct nas_fs_node *node,bool write_allowed,
@@ -130,8 +130,18 @@ static int mmap_pin_node(const struct nas_fs_node *node,bool write_allowed,
         (void)nas_heap_free(mapped);
         return rc;
     }
+    bool private_writer=false;
+    /* PROT_READ MAP_SHARED from a writable File may later mprotect WRITE.
+     * Retain its write eligibility even across descriptor close/fork/split.
+     * A private snapshot is never a backing attachment writer. */
+    if(write_allowed)rc=nas_vfs_private_writer_get(node,&private_writer);
+    if(rc) {
+        if(nas_vfs_node_unpin(node))__builtin_trap();
+        (void)nas_heap_free(mapped);
+        return rc;
+    }
     *mapped=(struct nas_mapped_file){.refs=1,
-                .write_allowed=write_allowed,.node=*node};
+                .write_allowed=write_allowed,.private_writer=private_writer,.node=*node};
     *out=mapped;
     return 0;
 }
@@ -168,7 +178,8 @@ static int mmap_pin_file(uint64_t fd,bool shared,bool writable,
      * at mmap time, rather than SIGBUS on the first userspace store. */
     if(shared && writable && !node->filesystem->touch_shared)return -ENODEV;
     if(writable && !nas_vfs_can_write(node))return -EACCES;
-    return mmap_pin_node(node,access==2U,out);
+    return mmap_pin_node(node,shared && access==2U &&
+                         node->filesystem->touch_shared,out);
 }
 int nas_fs_mmap_pin(uint64_t fd,bool writable,struct nas_mapped_file **out) {
     return mmap_pin_file(fd,true,writable,out);
@@ -193,6 +204,7 @@ bool nas_fs_mmap_get(struct nas_mapped_file *file) {
 void nas_fs_mmap_put(struct nas_mapped_file *file) {
     if(!file || !file->refs)__builtin_trap();
     if(--file->refs)return;
+    if(file->private_writer && nas_vfs_private_writer_put(&file->node))__builtin_trap();
     if(nas_vfs_node_unpin(&file->node))__builtin_trap();
     if(!nas_heap_free(file))__builtin_trap();
 }
