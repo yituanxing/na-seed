@@ -107,6 +107,21 @@ int main(void) {
     nas_pipe_diag_alpine_x11_sample(5);
     assert(!x->matched_since_sample && !x->slow_queue.request.sequence &&
            !x->classes[0].count);
+    const uint8_t grab_and_barrier[20]={33,0,4,0, [16]=43,[18]=1};
+    const uint8_t ungrab[12]={34,0,3,0};
+    const uint8_t mapping_notice[32]={34};
+    const uint8_t fake_mapping_notice[32]={34|0x80};
+    send_bytes(5,ungrab,12,101);
+    send_bytes(5,grab_and_barrier,17,102);
+    send_bytes(5,grab_and_barrier+17,3,103);
+    drain_bytes(8,ungrab,12,110);
+    drain_bytes(8,grab_and_barrier,20,110);
+    send_bytes(8,mapping_notice,32,112);
+    send_bytes(8,fake_mapping_notice,32,113);
+    assert(x->grabs==1 && x->ungrabs==1 && x->grab_barriers==1);
+    assert(x->mapping_events==1 && x->last_ungrab_seq==4 && x->last_ungrab_ms==101);
+    nas_pipe_diag_alpine_x11_sample(5);
+    assert(x->grabs==1 && x->ungrabs==1 && x->grab_barriers==1);
     close_pair();
 
     setup();

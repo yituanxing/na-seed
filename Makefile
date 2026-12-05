@@ -239,6 +239,12 @@ $(error M180 user filesystem IRQ broker requires NAS_ENABLE_M179_FS_IRQ=1)
 endif
 CFLAGS += -DNAS_ENABLE_M180_FS_USER_IRQ=1
 endif
+ifeq ($(NAS_EXPERIMENT_READY_STREAM_LATENCY),1)
+ifneq ($(ARCH)$(NAS_ENABLE_M191_ALPINE_ROOT),x86_641)
+$(error NAS_EXPERIMENT_READY_STREAM_LATENCY requires the x86 original Alpine kernel)
+endif
+CFLAGS += -DNAS_EXPERIMENT_READY_STREAM_LATENCY=1
+endif
 ifeq ($(NAS_DIAG_ALPINE_XFWM_WAIT),1)
 ifneq ($(ARCH)$(NAS_ENABLE_M191_ALPINE_ROOT),x86_641)
 $(error NAS_DIAG_ALPINE_XFWM_WAIT requires the x86 original Alpine kernel)
@@ -632,7 +638,7 @@ $(OUT)/fs_unix_socket.o: kernel/fs/unix_socket.c kernel/fs/unix_socket.h kernel/
 	mkdir -p $(dir $@)
 	clang $(CFLAGS) -MMD -MP -c $< -o $@
 
-$(OUT)/fs_epoll.o: kernel/fs/epoll.c kernel/fs/epoll.h kernel/fd.h kernel/task.h
+$(OUT)/fs_epoll.o: kernel/fs/epoll.c kernel/fs/epoll.h kernel/fd.h kernel/task.h kernel/task/wait.h
 	mkdir -p $(dir $@)
 	clang $(CFLAGS) -MMD -MP -c $< -o $@
 
@@ -728,7 +734,7 @@ $(OUT)/fs_memfd.o: kernel/fs/memfd.c kernel/fs/memfd.h kernel/fs/open_path.h
 	mkdir -p $(dir $@)
 	clang $(CFLAGS) -MMD -MP -c $< -o $@
 
-$(OUT)/fs_file_io.o: kernel/fs/file_io.c kernel/fs/io.h kernel/fs/file_ops.h kernel/fd.h kernel/tmpfs.h
+$(OUT)/fs_file_io.o: kernel/fs/file_io.c kernel/fs/io.h kernel/fs/file_ops.h kernel/fd.h kernel/tmpfs.h kernel/task/wait.h
 	mkdir -p $(dir $@)
 	clang $(CFLAGS) -MMD -MP -c $< -o $@
 
@@ -740,7 +746,7 @@ $(OUT)/fs_user_broker.o: kernel/fs/user_broker.c kernel/fs/user_broker.h kernel/
 	mkdir -p $(dir $@)
 	clang $(CFLAGS) -MMD -MP -c $< -o $@
 
-$(OUT)/fs_poll_syscall.o: kernel/fs/poll_syscall.c kernel/fs/io.h kernel/fs/file_ops.h kernel/task.h
+$(OUT)/fs_poll_syscall.o: kernel/fs/poll_syscall.c kernel/fs/io.h kernel/fs/file_ops.h kernel/task.h kernel/task/wait.h
 	mkdir -p $(dir $@)
 	clang $(CFLAGS) -MMD -MP -c $< -o $@
 

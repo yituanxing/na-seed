@@ -262,11 +262,11 @@ static int stream_connect_source(const struct local_socket *client) {
     if(client->state==SOCK_NEW || client->state==SOCK_BOUND)return 0;
     return client->state==SOCK_CONNECTED ? -EISCONN : -EINVAL;
 }
-#ifdef NAS_DIAG_ALPINE_XFWM_WAIT
+#if defined(NAS_DIAG_ALPINE_XFWM_WAIT) || defined(NAS_DIAG_VOID_XFWM_WAIT)
 /* Recognize only a genuine Xorg listener opened by the observed guest.
  * xfwm connects at stream byte zero; a scheduler probe would start too late
  * to distinguish setup/authentication and arbitrary mid-request bytes. */
-static bool alpine_x11_diagnostic_peer(const struct local_socket *s) {
+static bool xfwm_x11_diagnostic_peer(const struct local_socket *s) {
     if(strcmp(nas_current_task->comm,"xfwm4"))return false;
     static const char prefix[]="/tmp/.X11-unix/X";
     const unsigned start=s->abstract?1U:0U;
@@ -334,7 +334,10 @@ static int connect_listener(unsigned slot,unsigned listener) {
     s->queue[(s->first+s->count)%NAS_UNIX_BACKLOG]=peer;
     s->count++;
 #ifdef NAS_DIAG_ALPINE_XFWM_WAIT
-    if(alpine_x11_diagnostic_peer(s))nas_pipe_diag_alpine_x11_begin(slot,peer);
+    if(xfwm_x11_diagnostic_peer(s))nas_pipe_diag_alpine_x11_begin(slot,peer);
+#elif defined(NAS_DIAG_VOID_XFWM_WAIT)
+    if(xfwm_x11_diagnostic_peer(s))
+        nas_pipe_diag_void_x11_begin(slot,peer,nas_current_task->tgid);
 #endif
     return 0;
 }

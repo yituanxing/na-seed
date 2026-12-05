@@ -193,7 +193,11 @@ static _Alignas(16) uint8_t scheduler_stack[NAS_SCHED_STACK_BYTES];
 static _Alignas(16) uint8_t task_bootstrap[NAS_TASK_LIMIT][NAS_TASK_BOOTSTRAP_BYTES];
 static struct nas_kernel_context scheduler_cpu;
 static bool scheduler_ready;
+#ifdef NAS_EXPERIMENT_READY_STREAM_LATENCY
+static struct nas_sched_stream_policy native_stream_policy;
+#else
 static unsigned native_cursor;
+#endif
 /* Single CPU, masked inside the IRQ-to-scheduler C continuation. A timer
  * preemption has a real Task owner until the dispatcher commits its next
  * native context; it is NOT equivalent to any cooperative syscall yield. */
@@ -287,10 +291,14 @@ static void native_dispatcher(void) {
                 nas_print(" signal=");nas_dec(pty_sig);nas_print("\n");
             }
         }
+        unsigned slot=0;
+#ifdef NAS_EXPERIMENT_READY_STREAM_LATENCY
+        struct nas_task *next=nas_sched_stream_pick(&native_stream_policy,&slot);
+#else
         struct nas_sched_scan scan;
         nas_sched_scan_init(&scan,native_cursor);
-        unsigned slot=0;
         struct nas_task *next=nas_sched_scan_next(&scan,&slot);
+#endif
         if(next) {
             /* scan_next already consumed a BLOCKED task's readiness check.
              * Rechecking a one-shot PTY/wait completion here can observe a
@@ -303,6 +311,14 @@ static void native_dispatcher(void) {
             if(next->state==NAS_TASK_BLOCKED &&
                !next->kernel_exec.cpu.saved_sp)
                 sched_fail("blocked Task lost native C continuation");
+#ifdef NAS_EXPERIMENT_READY_STREAM_LATENCY
+            static bool stream_handoff_reported;
+            if(native_stream_policy.last_expedited && !stream_handoff_reported) {
+                nas_print("[SCHED STREAM] first expedited native handoff pid=");
+                nas_dec(next->pid);nas_print("\n");
+                stream_handoff_reported=true;
+            }
+#endif
             /* Publish a REAL native Task handoff, not the retired
              * scheduler's frame-copy "to" result. Pipeline acceptance
              * requires proof that producer and consumer both ran. */
@@ -318,7 +334,9 @@ static void native_dispatcher(void) {
             next->state=NAS_TASK_RUNNING;
             next->resume_valid=false;
             nas_current_task=next;
+#ifndef NAS_EXPERIMENT_READY_STREAM_LATENCY
             native_cursor=(slot+1U)%NAS_TASK_LIMIT;
+#endif
             nas_arch_bind_live_trap(next->kernel_exec.cpu.saved_sp ? next : 0);
             nas_arch_restore_cpu(next);
             nas_task_cpu_account_switch(next);

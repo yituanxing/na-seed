@@ -20,6 +20,40 @@
 #include "../fs/socket_syscall.h"
 #include "wait.h"
 
+#ifdef NAS_EXPERIMENT_READY_STREAM_LATENCY
+bool nas_wait_stream_slot_has_rx(unsigned slot) {
+    /* Unlike POLLIN this excludes EOF-only and listening-only sockets.
+     * Read preflight sees committed bytes without peeking/copying payload. */
+    return nas_file_slot_live(slot) && nas_unix_socket_connected(slot) &&
+           !nas_pipe_socket_read_shutdown(slot) &&
+           nas_pipe_read_amount(slot,1U,true)==1;
+}
+bool nas_task_wait_stream_rx_ready(const struct nas_task *task) {
+    if(!task || task->state!=NAS_TASK_BLOCKED || !task->resume_valid ||
+       !task->wait.pending_valid || task->wait.fs_request ||
+       task->wait.netlink_receive)return false;
+    /* Only the wait owner's actual current subscription is authoritative.
+     * In particular an epoll_ctl from a sibling can change its live watches
+     * after the task's initial wait interest mask was armed. */
+    bool received;
+    switch(task->wait.blocked_op) {
+    case NAS_SC_poll: case NAS_SC_ppoll: case NAS_SC_select: case NAS_SC_pselect6:
+        received=nas_fs_poll_stream_rx_ready(task);
+        break;
+    case NAS_SC_epoll_wait: case NAS_SC_epoll_pwait:
+        received=nas_epoll_task_stream_rx_ready(task);
+        break;
+    case NAS_SC_read: case NAS_SC_readv: case NAS_SC_recvfrom:
+        received=nas_fs_io_stream_rx_ready(task->wait.pending_io);
+        break;
+    default: return false;
+    }
+    if(!received || nas_signal_user_pending(task))return false;
+    return !task->wait.deadline_active ||
+        !nas_time_deadline_expired(nas_arch_monotonic_ns(),task->wait.deadline_ns);
+}
+#endif
+
 /* Inspect only kernel-owned slots; replay only after selected task's VM
  * has been restored. No foreign user pointer read during readiness scan. */
 static bool task_io_ready(const struct nas_task *task) {

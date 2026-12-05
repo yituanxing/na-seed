@@ -30,6 +30,36 @@ struct nas_task *nas_sched_scan_next(struct nas_sched_scan *scan,
     }
     return 0;
 }
+#ifdef NAS_EXPERIMENT_READY_STREAM_LATENCY
+struct nas_task *nas_sched_stream_pick(struct nas_sched_stream_policy *policy,
+                                       unsigned *slot) {
+    if(!policy)return 0;
+    if(!policy->last_expedited) {
+        for(unsigned i=0;i<NAS_TASK_LIMIT;i++) {
+            unsigned s=(policy->stream_cursor+i)%NAS_TASK_LIMIT;
+            struct nas_task *task=nas_task_at(s);
+            if(!nas_task_wait_stream_rx_ready(task) ||
+               !nas_sched_user_eligible(task))continue;
+            policy->stream_cursor=(s+1U)%NAS_TASK_LIMIT;
+            policy->last_expedited=true;
+            if(slot)*slot=s;
+            return task;
+        }
+    }
+    /* Do not advance the ordinary cursor on a priority choice. Otherwise
+     * repeatedly ready socket pairs could jump over ordinary tasks forever. */
+    struct nas_sched_scan scan;
+    nas_sched_scan_init(&scan,policy->ordinary_cursor);
+    unsigned s;
+    struct nas_task *next=nas_sched_scan_next(&scan,&s);
+    if(next) {
+        policy->ordinary_cursor=(s+1U)%NAS_TASK_LIMIT;
+        policy->last_expedited=false;
+        if(slot)*slot=s;
+    }
+    return next;
+}
+#endif
 bool nas_sched_user_eligible(const struct nas_task *candidate) {
     if(!candidate || !candidate->resume_valid)return false;
     return candidate->state==NAS_TASK_READY ||

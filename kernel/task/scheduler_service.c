@@ -202,6 +202,9 @@ static void trace_xfwm_wait(uint64_t now) {
 #endif
             }
         }
+#ifdef NAS_DIAG_VOID_XFWM_WAIT
+        nas_pipe_diag_void_x11_sample(task->tgid);
+#endif
         nas_print("\n");
         return;
     }

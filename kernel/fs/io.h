@@ -110,5 +110,9 @@ unsigned nas_fs_diag_io_slot(const struct nas_pending_io *pending);
 /* Sample a kernel-owned poll episode without changing its interest set. */
 void nas_fs_diag_alpine_poll_sample(struct nas_poll_snapshot *snapshot);
 #endif
+#ifdef NAS_EXPERIMENT_READY_STREAM_LATENCY
+bool nas_fs_poll_stream_rx_ready(const struct nas_task *task);
+bool nas_fs_io_stream_rx_ready(const struct nas_pending_io *pending);
+#endif
 bool nas_fs_poll_ready(const struct nas_task *task);
 #endif

@@ -4,6 +4,9 @@
 #include <limine.h>
 #include "../errno.h"
 #include "../task.h"
+#ifdef NAS_EXPERIMENT_READY_STREAM_LATENCY
+#include "../task/wait.h"
+#endif
 #include "../fd.h"
 #include "../bootfs.h"
 #include "../tmpfs.h"
@@ -884,6 +887,12 @@ static uint64_t io_pending_execute(const struct nas_pending_io *pending) {
 static bool io_read_op(uint64_t op) {
     return op==NAS_SC_read || op==NAS_SC_readv || op==NAS_SC_recvfrom;
 }
+#ifdef NAS_EXPERIMENT_READY_STREAM_LATENCY
+bool nas_fs_io_stream_rx_ready(const struct nas_pending_io *pending) {
+    return pending && io_read_op(pending->op) &&
+           nas_wait_stream_slot_has_rx(pending->request.slot);
+}
+#endif
 /* Only import metadata once. The stack request owns its File reference
  * during the initial operation; a blocked return transfers BOTH resources
  * to a heap request belonging exclusively to Task.wait. */

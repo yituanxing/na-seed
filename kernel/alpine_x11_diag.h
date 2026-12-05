@@ -1,4 +1,4 @@
-/* Included only inside pipe.c, under NAS_DIAG_ALPINE_XFWM_WAIT.
+/* Included only inside pipe.c for explicitly enabled Xfwm observations.
  * No queue, protocol, scheduler, or File lifetime depends on this observer. */
 #include "arch/arch.h"
 #include "lib/string.h"
@@ -29,11 +29,15 @@ struct x11_reply_class {
 struct x11_trace {
     bool active,little;
     unsigned client,server;
+#ifdef NAS_DIAG_VOID_XFWM_WAIT
+    uint64_t owner_tgid;
+#endif
     struct x11_frame stream[2];
     uint64_t sequence,consumed,next_unread,missed;
     struct x11_request request[X11_DIAG_HISTORY];
     struct x11_response last,slow_queue,slow_server;
     uint64_t matched_since_sample,repeat,class_overflow;
+    uint64_t grabs,ungrabs,grab_barriers,mapping_events,last_ungrab_seq,last_ungrab_ms;
     struct x11_reply_class classes[X11_DIAG_CLASSES];
 };
 static struct x11_trace x11_trace[X11_DIAG_CONNECTIONS];
@@ -49,14 +53,14 @@ static void x11_forget(unsigned slot) {
     struct x11_trace *x=x11_for_slot(slot);
     if(x)x->active=false;
 }
-void nas_pipe_diag_alpine_x11_begin(unsigned client,unsigned server) {
+static struct x11_trace *x11_begin(unsigned client,unsigned server) {
     if(client>=NAS_OPEN_FILE_LIMIT || server>=NAS_OPEN_FILE_LIMIT ||
        nas_pipe_peer_slot(client)!=(int)server ||
        nas_pipe_peer_slot(server)!=(int)client || client==server ||
        !pipe_for_slot(client,true)->socket_channel ||
        !pipe_for_slot(server,true)->socket_channel ||
        pipe_for_slot(client,true)->count || pipe_for_slot(server,true)->count ||
-       x11_for_slot(client) || x11_for_slot(server))return;
+       x11_for_slot(client) || x11_for_slot(server))return NULL;
     for(unsigned i=0;i<X11_DIAG_CONNECTIONS;i++) {
         struct x11_trace *x=&x11_trace[i];
         if(x->active)continue;
@@ -65,9 +69,22 @@ void nas_pipe_diag_alpine_x11_begin(unsigned client,unsigned server) {
         x->server=server;
         x->next_unread=1;
         x->active=true;
-        return;
+        return x;
     }
+    return NULL;
 }
+#ifdef NAS_DIAG_ALPINE_XFWM_WAIT
+void nas_pipe_diag_alpine_x11_begin(unsigned client,unsigned server) {
+    (void)x11_begin(client,server);
+}
+#endif
+#ifdef NAS_DIAG_VOID_XFWM_WAIT
+void nas_pipe_diag_void_x11_begin(unsigned client,unsigned server,uint64_t tgid) {
+    if(!tgid)return;
+    struct x11_trace *x=x11_begin(client,server);
+    if(x)x->owner_tgid=tgid;
+}
+#endif
 static uint64_t x11_number(const struct x11_trace *x,const uint8_t *p,unsigned n) {
     uint64_t out=0;
     for(unsigned i=0;i<n;i++)out=(out<<8)|p[x->little?n-1-i:i];
@@ -101,6 +118,7 @@ static void x11_response(struct x11_trace *x,const struct x11_frame *f,
      * Sequence matching is only for actual replies/errors; the live history
      * is far shorter than the protocol's 16-bit wrapping serial. */
     const uint8_t type=f->header[0];
+    if(type==34U)++x->mapping_events; /* genuine core MappingNotify; not synthetic */
     if(type>1)return;
     const uint64_t serial=x11_number(x,f->header+2,2);
     const struct x11_request *r=&x->request[serial%X11_DIAG_HISTORY];
@@ -134,6 +152,16 @@ static void x11_complete(struct x11_trace *x,bool reply,struct x11_frame *f,
         uint64_t seq=++x->sequence;
         const uint8_t major=f->header[0];
         const uint64_t words=x11_number(x,f->header+2,2);
+        if(major==33U && words==4U)++x->grabs; /* GrabKey */
+        if(major==34U && words==3U) { /* UngrabKey, exact target not inspected */
+            ++x->ungrabs;
+            x->last_ungrab_seq=seq;
+            x->last_ungrab_ms=now;
+        }
+        if(major==43U && words==1U && seq>1U) {
+            const struct x11_request *previous=&x->request[(seq-1U)%X11_DIAG_HISTORY];
+            if(previous->major==33U && previous->bytes==16U)++x->grab_barriers;
+        }
         x->request[seq%X11_DIAG_HISTORY]=(struct x11_request){
             .sequence=seq,.end=f->offset,.queued_ms=now,
             .bytes=4U*(words?words:x11_number(x,f->header+4,4)),
@@ -239,14 +267,18 @@ static void x11_print_response(const char *key,const struct x11_response *r) {
     nas_print(":");nas_dec(r->reply_ms);
     nas_print(":");nas_dec(r->type);
 }
-void nas_pipe_diag_alpine_x11_sample(unsigned client) {
-    struct x11_trace *x=x11_for_slot(client);
-    if(!x || x->client!=client)return;
+static void x11_sample(struct x11_trace *x) {
     nas_print("/rpc_client_framed=");nas_dec(x->stream[0].established && !x->stream[0].bad);
     nas_print("/rpc_server_framed=");nas_dec(x->stream[1].established && !x->stream[1].bad);
     nas_print("/rpc_matched=");nas_dec(x->matched_since_sample);
     nas_print("/rpc_missed_total=");nas_dec(x->missed);
     nas_print("/rpc_reply_repeat=");nas_dec(x->repeat);
+    nas_print("/rpc_grab_epochs=");nas_dec(x->grabs);
+    nas_print(":");nas_dec(x->ungrabs);
+    nas_print(":");nas_dec(x->grab_barriers);
+    nas_print(":");nas_dec(x->mapping_events);
+    nas_print(":");nas_dec(x->last_ungrab_seq);
+    nas_print(":");nas_dec(x->last_ungrab_ms);
     for(unsigned i=0;i<X11_DIAG_CLASSES && x->classes[i].count;i++) {
         const struct x11_reply_class *c=&x->classes[i];
         nas_print("/rpc_class=");nas_dec(c->major);
@@ -275,3 +307,33 @@ void nas_pipe_diag_alpine_x11_sample(unsigned client) {
     x->slow_queue.request.sequence=0;
     x->slow_server.request.sequence=0;
 }
+
+#ifdef NAS_DIAG_ALPINE_XFWM_WAIT
+void nas_pipe_diag_alpine_x11_sample(unsigned client) {
+    struct x11_trace *x=x11_for_slot(client);
+    if(x && x->client==client)x11_sample(x);
+}
+#endif
+#ifdef NAS_DIAG_VOID_XFWM_WAIT
+/* The ARM window manager can be sampled in futex, running, or parked on
+ * another descriptor after X11 traffic. Drain each bounded histogram
+ * once per owner sample, separately from any live poll-watch fields. */
+void nas_pipe_diag_void_x11_sample(uint64_t tgid) {
+    if(!tgid)return;
+    for(unsigned i=0;i<X11_DIAG_CONNECTIONS;i++) {
+        struct x11_trace *x=&x11_trace[i];
+        if(!x->active || x->owner_tgid!=tgid ||
+           nas_pipe_peer_slot(x->client)!=(int)x->server ||
+           nas_pipe_peer_slot(x->server)!=(int)x->client)continue;
+        const struct nas_pipe *client=pipe_for_slot(x->client,false);
+        const struct nas_pipe *server=pipe_for_slot(x->server,false);
+        if(!client || !server || !client->socket_channel || !server->socket_channel)
+            continue;
+        nas_print(" wire_watch=");nas_dec(x->client);
+        nas_print("/peer=x11/x11_server_slot=");nas_dec(x->server);
+        nas_print("/client_rx=");nas_dec(client->count);
+        nas_print("/server_rx=");nas_dec(server->count);
+        x11_sample(x);
+    }
+}
+#endif

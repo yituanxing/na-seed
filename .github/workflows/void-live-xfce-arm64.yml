@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       xfwm_wait_observer:
-        description: Observe kernel Xfwm4 waits and conditionally sample late guest procfs
+        description: Observe kernel Xfwm4 waits, X11 request timing and late guest procfs
         type: choice
         options: ["off", "on"]
         default: "off"
@@ -17,7 +17,40 @@ concurrency:
   group: original-void-arm64-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: false
 jobs:
+  select-xfwm-lanes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    outputs:
+      lanes: ${{ steps.select.outputs.lanes }}
+    env:
+      RELATED_HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.number == 187 && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'experiment/alpine-lightdm-preexec-audit-20261130' }}
+    steps:
+      # Only read the subject of the immutable PR head; never run checked-out code here.
+      - uses: actions/checkout@v4
+        if: env.RELATED_HEAD == 'true'
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - id: select
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          MANUAL_OBSERVER: ${{ inputs.xfwm_wait_observer }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          lanes='["off"]'
+          if [[ "$MANUAL_OBSERVER" == on ]]; then
+            lanes='["on"]'
+          elif [[ "$RELATED_HEAD" == true ]]; then
+            test "$(git rev-parse HEAD)" = "$PR_HEAD"
+            subject="$(git log -1 --format=%s)"
+            if [[ "$subject" == *'[void-arm-xfwm-rpc]'* ]]; then
+              lanes='["off","on"]'
+            fi
+          fi
+          printf 'lanes=%s\n' "$lanes" >> "$GITHUB_OUTPUT"
   void-arm64-vendor-rootfs:
+    needs: select-xfwm-lanes
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
@@ -39,8 +72,8 @@ jobs:
         # or udevadm test CPU work. The original process and strict
         # native KMS/SDL full-desktop gates are unchanged.
         udev_diag_ab: [none]
-        # Only an explicit manual run enables the expensive wait observer.
-        xfwm_wait_ab: ${{ fromJSON(inputs.xfwm_wait_observer == 'on' && '["on"]' || '["off"]') }}
+        # Enabled only by manual selection or the exact opt-in PR head.
+        xfwm_wait_ab: ${{ fromJSON(needs.select-xfwm-lanes.outputs.lanes) }}
     steps:
       - uses: actions/checkout@v4
       - name: Install native AArch64 QEMU, cross-rootfs and GPU tools

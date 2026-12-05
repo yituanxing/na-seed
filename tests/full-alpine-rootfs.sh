@@ -28,6 +28,13 @@ case "$xfwm_wait" in
         { echo "xfwm wait sampling is only a fast x86_64 KVM diagnostic" >&2; exit 2; } ;;
     *) exit 2 ;;
 esac
+stream_latency=${NAS_EXPERIMENT_READY_STREAM_LATENCY:-0}
+case "$stream_latency" in
+    0) ;;
+    1) test "$xfwm_wait" = 1 && test "$xfwm_compositor" = stock ||
+         { echo "stream-latency comparison requires the unchanged stock KVM Xfce lane and timing observer" >&2; exit 2; } ;;
+    *) exit 2 ;;
+esac
 root="$work/root"
 mkdir -p "$work"
 version=3.23.7
@@ -109,6 +116,9 @@ sudo install -m 0755 tests/full-alpine-auxv-probe.py "$root/root/naseed-auxv-pro
 sudo install -m 0644 tests/full-alpine-siginfo-probe.c "$root/root/naseed-siginfo-probe.c"
 sudo install -m 0755 tests/full-alpine-xfce-diagnose.sh "$root/root/naseed-xfce-diagnose.sh"
 sudo install -D -m 0644 tests/full-alpine-x11-pixel-probe.py "$root/usr/local/share/naseed/x11-pixel-probe.py"
+if [ "${NAS_EXPERIMENT_READY_STREAM_LATENCY+x}" = x ] && [ "$xfwm_wait" = 1 ]; then
+    sudo install -D -m 0644 tests/full-alpine-stream-rtt.py "$root/usr/local/share/naseed/stream-rtt.py"
+fi
 sudo install -D -m 0644 tests/full-alpine-x11-wm-check.sh "$root/usr/local/share/naseed/x11-wm-check.sh"
 sudo install -m 0755 tests/full-alpine-xfce-bus-probe.py "$root/root/naseed-xfce-bus-probe.py"
 sudo install -m 0644 tests/full-alpine-lightdm-preexec-probe.c "$root/root/naseed-lightdm-preexec-probe.c"
@@ -214,6 +224,7 @@ e2fsck -fn "$disk"
 if [ "$arch" = x86_64 ]; then
     out="$work/kernel"
     make ARCH=x86_64 OUT="$out" NAS_ENABLE_LWEXT4=1 NAS_ENABLE_VIRTIO_BLK=1 \
+        NAS_EXPERIMENT_READY_STREAM_LATENCY="$stream_latency" \
         NAS_DIAG_ALPINE_XFWM_WAIT="$xfwm_wait" \
         NAS_ENABLE_M191_ALPINE_ROOT=1 NAS_ENABLE_VIRTIO_GPU=1 NAS_ENABLE_VIRTIO_INPUT=1 \
         NAS_EXPERIMENT_TGOS_DRM_FFI=1 NAS_EXPERIMENT_TGOS_GPU_OWNER=1 \
@@ -221,6 +232,14 @@ if [ "$arch" = x86_64 ]; then
     if [ "$xfwm_wait" = 1 ]; then
         strings "$out/kernel.elf" | grep -Fq '[ALPINE XFWM WAIT]' ||
             { echo "xfwm wait diagnostic missing from the real boot kernel" >&2; exit 2; }
+    fi
+    nm "$out/kernel.elf" > "$out/stream-latency-symbols.txt"
+    if [ "$stream_latency" = 1 ]; then
+        grep -Eq '[[:space:]]nas_sched_stream_pick$' "$out/stream-latency-symbols.txt" ||
+            { echo "requested stream scheduling missing from the real boot kernel" >&2; exit 2; }
+    elif grep -Eq '[[:space:]]nas_sched_stream_pick$' "$out/stream-latency-symbols.txt"; then
+        echo "unexpected stream policy in the control boot kernel" >&2
+        exit 2
     fi
     cp "$work/rescue.cpio" "$out/iso/boot/rootfs.cpio"
     printf 'timeout: 0\n/NaSeed\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: naseed.argv=/sbin/init\n    module_path: boot():/boot/rootfs.cpio\n' > "$out/iso/boot/limine/limine.conf"

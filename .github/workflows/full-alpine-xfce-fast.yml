@@ -24,19 +24,21 @@ permissions:
 env:
   NAS_FULL_XFCE: "1"
   NAS_FAST_DESKTOP: "1"
-  NAS_DIAG_ALPINE_XFWM_WAIT: ${{ (inputs.xfwm_wait_observer == true || (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-xfwm-wait]'))) && '1' || '0' }}
+  NAS_DIAG_ALPINE_XFWM_WAIT: ${{ (inputs.xfwm_wait_observer == true || (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && (contains(github.event.head_commit.message, '[alpine-xfwm-wait]') || contains(github.event.head_commit.message, '[alpine-stream-wake-ab]')))) && '1' || '0' }}
 concurrency:
   group: alpine-fast-xfce-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   original-alpine-xfce-fast:
-    name: Alpine x86 original Xfce (compositor ${{ matrix.xfwm_compositor }})
+    name: Alpine x86 original Xfce (compositor ${{ matrix.xfwm_compositor }}, stream ${{ matrix.stream_latency }})
     strategy:
       fail-fast: false
       matrix:
         # One explicit commit marker runs a same-SHA control alongside the
         # stock lane. Ordinary pushes still run only the unmodified desktop.
-        xfwm_compositor: ${{ fromJSON(inputs.xfwm_compositor == 'off' && '["off"]' || inputs.xfwm_compositor == 'vblank-off' && '["vblank-off"]' || (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && (contains(github.event.head_commit.message, '[alpine-xfwm-native-off-ab]') || contains(github.event.head_commit.message, '[alpine-xfwm-wait]')) && '["stock","off"]' || '["stock"]')) }}
+        # The stream experiment changes only the kernel, never the compositor or rootfs.
+        stream_latency: ${{ fromJSON((github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-stream-wake-ab]')) && '["0","1"]' || '["0"]') }}
+        xfwm_compositor: ${{ fromJSON((github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-stream-wake-ab]')) && '["stock"]' || inputs.xfwm_compositor == 'off' && '["off"]' || inputs.xfwm_compositor == 'vblank-off' && '["vblank-off"]' || (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && (contains(github.event.head_commit.message, '[alpine-xfwm-native-off-ab]') || contains(github.event.head_commit.message, '[alpine-xfwm-wait]')) && '["stock","off"]' || '["stock"]')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -63,6 +65,7 @@ jobs:
           python3 -m py_compile tests/full-alpine-boot.py tests/full-alpine-x11-pixel-probe.py \
             tests/full-alpine-xfwm-preference.py tests/full-alpine-xfce-bus-probe.py
           python3 tests/full-alpine-xfce-bus-probe-contract.py
+          timeout 12 python3 tests/full-alpine-stream-rtt.py
           cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections \
             tests/kobject-socket-filter-contract.c -o /tmp/naseed-kobject-filter
           /tmp/naseed-kobject-filter
@@ -81,6 +84,13 @@ jobs:
         run: |
           cc -std=c11 -O2 -Wall -Wextra -Werror -I kernel tests/alpine-x11-rpc-contract.c -o /tmp/naseed-alpine-x11-rpc
           /tmp/naseed-alpine-x11-rpc
+      - name: Check bounded connected stream wake and ordinary fairness
+        run: |
+          make build/deps/limine.h
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections \
+            -Ibuild/deps -DNAS_EXPERIMENT_READY_STREAM_LATENCY tests/sched-stream-latency-contract.c \
+            kernel/task/sched_core.c kernel/task/wait.c kernel/pipe.c kernel/fs/unix_socket.c -o /tmp/na-stream-contract
+          /tmp/na-stream-contract
       - name: Validate offscreen probe against native Xorg protocol
         run: |
           set -euo pipefail
@@ -101,6 +111,7 @@ jobs:
         env:
           NAS_ALPINE_X86_ACCEL: kvm
           NAS_ALPINE_XFWM_COMPOSITOR: ${{ matrix.xfwm_compositor }}
+          NAS_EXPERIMENT_READY_STREAM_LATENCY: ${{ matrix.stream_latency }}
         run: sh tests/full-alpine-rootfs.sh x86_64
       - name: Check whether genuine install export is available for next run
         if: always()
@@ -110,7 +121,7 @@ jobs:
             echo "available=yes" >> "$GITHUB_OUTPUT"
           fi
       - name: Save upstream-installed Alpine once for future source edits
-        if: always() && matrix.xfwm_compositor == 'stock' && steps.alpine-root-cache.outputs.cache-hit != 'true' && steps.new-cache-file.outputs.available == 'yes'
+        if: always() && matrix.xfwm_compositor == 'stock' && matrix.stream_latency == '0' && steps.alpine-root-cache.outputs.cache-hit != 'true' && steps.new-cache-file.outputs.available == 'yes'
         uses: actions/cache/save@v4
         with:
           path: build/full-alpine-xfce/x86_64/installed-root.tar
@@ -119,7 +130,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.xfwm_compositor == 'stock' && 'fast-original-alpine-xfce-x86' || format('fast-alpine-xfce-x86-{0}-diagnostic', matrix.xfwm_compositor == 'off' && 'compositor-off' || matrix.xfwm_compositor) }}${{ env.NAS_DIAG_ALPINE_XFWM_WAIT == '1' && '-xfwm-wait' || '' }}
+          name: ${{ matrix.xfwm_compositor == 'stock' && 'fast-original-alpine-xfce-x86' || format('fast-alpine-xfce-x86-{0}-diagnostic', matrix.xfwm_compositor == 'off' && 'compositor-off' || matrix.xfwm_compositor) }}${{ env.NAS_DIAG_ALPINE_XFWM_WAIT == '1' && '-xfwm-wait' || '' }}${{ matrix.stream_latency == '1' && '-stream-ready' || '' }}
           path: |
             build/full-alpine-xfce/x86_64/packages.txt
             build/full-alpine-xfce/x86_64/apk-world.txt

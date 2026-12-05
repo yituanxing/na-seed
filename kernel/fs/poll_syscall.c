@@ -401,6 +401,20 @@ int nas_fs_poll_arm(uint64_t address,uint64_t nfds) {
     if(rc){nas_fs_poll_snapshot_release(snap);return rc;}
     return snapshot_arm(snap);
 }
+#ifdef NAS_EXPERIMENT_READY_STREAM_LATENCY
+bool nas_fs_poll_stream_rx_ready(const struct nas_task *task) {
+    const struct nas_poll_snapshot *snap=task->wait.poll_snapshot;
+    if(!snap)return false; /* never guess from a legacy/fallback slot bitmap */
+    for(unsigned i=0;i<snap->count;i++) {
+        const struct nas_poll_watch *w=&snap->watches[i];
+        if(w->valid && w->pinned && (w->events&0x0001U) &&
+           nas_wait_stream_slot_has_rx(w->slot) &&
+           (nas_fs_poll_description_task(w->slot,w->events,task)&0x0001U))
+            return true;
+    }
+    return false;
+}
+#endif
 bool nas_fs_poll_ready(const struct nas_task *task) {
     if(!task)return false;
     if(task->wait.poll_tty_read && nas_tty_poll_readable())return true;

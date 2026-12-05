@@ -360,6 +360,10 @@ with log.open("w") as output:
                 x11_env = "su desktop -c 'export DISPLAY=:0 XAUTHORITY=/home/desktop/.Xauthority; "
                 wm_check = x11_env + "timeout 18 sh /usr/local/share/naseed/x11-wm-check.sh'"
                 x11_probe = x11_env + "timeout 30 python3 /usr/local/share/naseed/x11-pixel-probe.py"
+                stream_rtt = (fast_desktop and
+                              os.environ.get("NAS_EXPERIMENT_READY_STREAM_LATENCY") in ("0", "1") and
+                              os.environ.get("NAS_DIAG_ALPINE_XFWM_WAIT") == "1")
+                stream_rtt_probe = "timeout 15 python3 /usr/local/share/naseed/stream-rtt.py"
                 # Sample startup without aborting the independent host
                 # pixel measurement; final PASS still requires real EWMH.
                 run(wm_check, "STOCK_XFCE_WM_EARLY", 45, required=False)
@@ -433,8 +437,16 @@ with log.open("w") as output:
                             55, required=False)
                         run(x11_probe + " --client-pixmaps'", "X11_CLIENT_PIXMAPS_ON_BLACK",
                             55, required=False)
+                    if stream_rtt:
+                        run(stream_rtt_probe, "ALPINE_STREAM_RTT_ON_BLACK", 22, required=False)
                     raise RuntimeError("stock Xfce did not produce real VirtIO-GPU host pixels")
                 run(wm_check, "STOCK_XFCE_WINDOW_MANAGER", 45)
+                if stream_rtt:
+                    run(stream_rtt_probe, "ALPINE_STREAM_RTT_AFTER_PIXELS", 22, required=False)
+                    # Run the same independent control after a real pixel
+                    # and WM pass, without allowing it to affect the verdict.
+                    run(x11_probe + " --core-rtt'", "X11_CORE_RTT_AFTER_PIXELS",
+                        38, required=False)
                 if fast_desktop:
                     # A visual PASS and an actual bus-owned login service
                     # are separate results. Read the daemon's existing

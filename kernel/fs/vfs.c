@@ -1059,9 +1059,9 @@ static const struct nas_fs_node *dentry_node(const struct nas_vfs_dentry *d) {
 }
 /* Project an attached mount from its covered Dentry, not its registration
  * spelling. Ancestor moves preserve the root's immediate edge and can be
- * rendered through the owned chain. Moving or detaching the cover itself
- * would require rekeying existing mounted-root owners: fail closed until
- * that is implemented. Do not confuse namespace visibility with receipt
+ * rendered through the owned chain. Same-parent rename rekeys the root
+ * and updates its name guard together. Cross-parent moves and disconnects
+ * still fail closed until their ownership semantics are supported. Do not confuse namespace visibility with receipt
  * liveness. Unregistration still uses its separately counted anchors. */
 static bool mount_project_edge(const struct mount_slot *slot,
                                const struct nas_vfs_dentry **parent,
@@ -1532,6 +1532,34 @@ int nas_vfs_path_lookup_child_in_view(struct nas_vfs_mount_view *view,
     if(rc)return rc;
     return path_take_dentry(entry,view,out);
 }
+/* For a same-parent move, no additional owner is needed: both the
+ * attachment and any live mounted-root Dentry already own this parent.
+ * Rekey the existing mounted root in place, so open descendants keep
+ * their exact ancestor and a subsequent namei finds that same root.
+ * The pinned cover is authoritative; a peer alias with identical
+ * spelling/inode must never rekey this attachment. */
+static void private_cover_rename_same_parent(struct nas_vfs_dentry *cover,
+                                              const char *name) {
+    if(!cover->node.is_dir || !strcmp(cover->name,name))return;
+    for(unsigned i=0;i<mount_slots;i++) {
+        struct mount_slot *slot=mount_slot_at(i);
+        if(!slot->used || !slot->private_attachment ||
+           slot->covered_path.dentry!=cover ||
+           !mount_project_edge(slot,NULL,NULL))continue;
+        unsigned bucket=dentry_bucket(cover->parent,cover->name,slot->device_id);
+        for(struct nas_vfs_dentry *d=dentry_buckets[bucket];d;d=d->hash_next) {
+            if(d->parent!=cover->parent || strcmp(d->name,cover->name) ||
+               d->node.mount!=&slot->superblock ||
+               d->node.mount_id!=slot->device_id)continue;
+            (void)dentry_index_remove(d);
+            memcpy(d->name,name,strlen(name)+1);
+            dentry_index_insert(d);
+            break;
+        }
+        memcpy(slot->covered_name,name,strlen(name)+1);
+    }
+}
+
 /* A namespace mutation changes the exact edges resolved before calling
  * the provider, not every Dentry sharing their printed names. An unrelated
  * mount view can have a different incarnation under the same parent/name.
@@ -1543,6 +1571,8 @@ static void dentry_notice_rename(const struct nas_vfs_path *source,
                                  const char *new_name) {
     struct nas_vfs_dentry *moved=source->dentry;
     dentry_detach(victim->dentry);
+    if(moved->parent==new_parent->dentry)
+        private_cover_rename_same_parent(moved,new_name);
     /* Parent owner (when changing parents) was reserved before rename. */
     (void)dentry_index_remove(moved);
     if(moved->parent!=new_parent->dentry) {
@@ -1562,6 +1592,10 @@ static void dentry_notice_exchange(const struct nas_vfs_path *source,
                                    const struct nas_vfs_path *new_parent) {
     struct nas_vfs_dentry *a=source->dentry,*b=target->dentry;
     if(!a || !b || a==b)return;
+    if(old_parent->dentry==new_parent->dentry) {
+        private_cover_rename_same_parent(a,b->name);
+        private_cover_rename_same_parent(b,a->name);
+    }
     (void)dentry_index_remove(a);
     (void)dentry_index_remove(b);
     char saved_name[256];

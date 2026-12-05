@@ -282,6 +282,23 @@ bool nas_epoll_task_ready(const struct nas_task *task){
     if(!nas_file_slot_live(slot))return true;
     return instance_ready(slot,task);
 }
+#ifdef NAS_EXPERIMENT_READY_STREAM_LATENCY
+bool nas_epoll_task_stream_rx_ready(const struct nas_task *task) {
+    if(!task->wait.description_release ||
+       !nas_file_slot_live(task->wait.description_slot))return false;
+    const struct ep_state *state=epoll_state(task->wait.description_slot);
+    if(!state)return false;
+    for(unsigned i=0;i<NAS_EPOLL_EVENTS_MAX;i++) {
+        const struct ep_watch *w=&state->watches[i];
+        if(!w->used || w->disabled || !(w->events&EP_IN) ||
+           !nas_wait_stream_slot_has_rx(w->slot))continue;
+        uint16_t ready=ready_now(w,task);
+        if((ready&EP_IN) && (!(w->events&EP_EDGE) || !(w->last_ready&EP_IN)))
+            return true;
+    }
+    return false;
+}
+#endif
 /* A provider's successful I/O can produce a new notification even when no
  * epoll_wait observed the intervening empty/full state. Rearm only the
  * affected readiness bits; ONESHOT remains disabled until MOD. */

@@ -657,6 +657,15 @@ if [ "$compiled_observer" != "$xfwm_wait_observer" ]; then
     exit 1
 fi
 echo "VOID_ARM64_KERNEL_XFWM_WAIT_OBSERVER=$compiled_observer"
+compiled_rpc=0
+if LC_ALL=C grep -aFq '/rpc_client_framed=' "$kernel_elf"; then
+    compiled_rpc=1
+fi
+if [ "$compiled_rpc" != "$xfwm_wait_observer" ]; then
+    echo "VOID_ARM64_KERNEL_X11_RPC_OBSERVER_MISMATCH requested=$xfwm_wait_observer compiled=$compiled_rpc" >&2
+    exit 1
+fi
+echo "VOID_ARM64_KERNEL_X11_RPC_OBSERVER=$compiled_rpc"
 cp "build/native-boot/aarch64/efi.img" "$work/boot-efi.img"
 mcopy -o -i "$work/boot-efi.img" "$kernel_elf" ::/boot/kernel
 mcopy -i "$work/boot-efi.img" "$work/rescue.cpio" ::/boot/rescue.cpio
