@@ -1059,10 +1059,9 @@ static const struct nas_fs_node *dentry_node(const struct nas_vfs_dentry *d) {
 }
 /* Project an attached mount from its covered Dentry, not its registration
  * spelling. Ancestor moves preserve the root's immediate edge and can be
- * rendered through the owned chain. Same-parent rename rekeys the root
- * and updates its name guard together. Cross-parent moves and disconnects
- * still fail closed until their ownership semantics are supported. Do not confuse namespace visibility with receipt
- * liveness. Unregistration still uses its separately counted anchors. */
+ * rendered through the owned chain. Cover moves rekey the mounted root
+ * and its receipt together. Disconnected edges are not namespace-visible;
+ * unregistration still uses its separately counted anchors. */
 static bool mount_project_edge(const struct mount_slot *slot,
                                const struct nas_vfs_dentry **parent,
                                const char **name) {
@@ -1532,12 +1531,23 @@ int nas_vfs_path_lookup_child_in_view(struct nas_vfs_mount_view *view,
     if(rc)return rc;
     return path_take_dentry(entry,view,out);
 }
-/* For a same-parent move, no additional owner is needed: both the
- * attachment and any live mounted-root Dentry already own this parent.
- * Rekey the existing mounted root in place, so open descendants keep
- * their exact ancestor and a subsequent namei finds that same root.
- * The pinned cover is authoritative; a peer alias with identical
- * spelling/inode must never rekey this attachment. */
+static bool private_cover_has_attachment(const struct nas_vfs_dentry *cover) {
+    for(unsigned i=0;i<mount_slots;i++) {
+        const struct mount_slot *slot=mount_slot_at(i);
+        if(slot->used && slot->private_attachment &&
+           slot->covered_path.dentry==cover)return true;
+    }
+    return false;
+}
+static struct nas_vfs_dentry *private_cover_root(const struct mount_slot *slot,
+                                                const struct nas_vfs_dentry *cover) {
+    unsigned bucket=dentry_bucket(cover->parent,cover->name,slot->device_id);
+    for(struct nas_vfs_dentry *d=dentry_buckets[bucket];d;d=d->hash_next)
+        if(d->parent==cover->parent && !strcmp(d->name,cover->name) &&
+           d->node.mount==&slot->superblock && d->node.mount_id==slot->device_id)
+            return d;
+    return NULL;
+}
 static void private_cover_rename_same_parent(struct nas_vfs_dentry *cover,
                                               const char *name) {
     if(!cover->node.is_dir || !strcmp(cover->name,name))return;
@@ -1546,18 +1556,99 @@ static void private_cover_rename_same_parent(struct nas_vfs_dentry *cover,
         if(!slot->used || !slot->private_attachment ||
            slot->covered_path.dentry!=cover ||
            !mount_project_edge(slot,NULL,NULL))continue;
-        unsigned bucket=dentry_bucket(cover->parent,cover->name,slot->device_id);
-        for(struct nas_vfs_dentry *d=dentry_buckets[bucket];d;d=d->hash_next) {
-            if(d->parent!=cover->parent || strcmp(d->name,cover->name) ||
-               d->node.mount!=&slot->superblock ||
-               d->node.mount_id!=slot->device_id)continue;
-            (void)dentry_index_remove(d);
-            memcpy(d->name,name,strlen(name)+1);
-            dentry_index_insert(d);
-            break;
+        struct nas_vfs_dentry *root=private_cover_root(slot,cover);
+        if(root) {
+            (void)dentry_index_remove(root);
+            memcpy(root->name,name,strlen(name)+1);
+            dentry_index_insert(root);
         }
         memcpy(slot->covered_name,name,strlen(name)+1);
     }
+}
+
+/* A private attachment's parent and its materialized root are two owners.
+ * Gather exactly the moving covers (both directions of EXCHANGE) before
+ * the provider is called. The live-root pin also makes the publication
+ * independent of the lifetime of any external root Path. */
+struct cover_move {
+    struct mount_slot *slot;
+    struct nas_vfs_dentry *root,*parent;
+    const char *name;
+};
+struct cover_moves {
+    struct cover_move *items;
+    unsigned count;
+};
+static void cover_moves_discard(struct cover_moves *moves) {
+    for(unsigned i=0;i<moves->count;i++) {
+        struct cover_move *move=&moves->items[i];
+        if(move->root) {
+            (void)dentry_put(move->root);
+            (void)dentry_put(move->parent);
+        }
+        (void)dentry_put(move->parent);
+    }
+    if(moves->items)(void)nas_heap_free(moves->items);
+}
+static int cover_moves_prepare(struct cover_moves *moves,
+                               struct nas_vfs_dentry *a,struct nas_vfs_dentry *b,
+                               struct nas_vfs_dentry *old_parent,
+                               struct nas_vfs_dentry *new_parent,
+                               const char *old_name,const char *new_name) {
+    for(unsigned i=0;i<mount_slots;i++) {
+        struct mount_slot *slot=mount_slot_at(i);
+        if(!slot->used || !slot->private_attachment)continue;
+        struct nas_vfs_dentry *cover=slot->covered_path.dentry;
+        if(cover!=a && (!b || cover!=b))continue;
+        if(!mount_project_edge(slot,NULL,NULL))return -EBUSY;
+        struct nas_vfs_dentry *parent=cover==a?new_parent:old_parent;
+        const char *name=cover==a?new_name:old_name;
+        /* Provider rename already requires one exact superblock. Do not
+         * migrate the mount's structural child_ref to another provider. */
+        if(slot->parent_path.mount!=parent->node.mount ||
+           slot->parent_path.mount_id!=parent->node.mount_id)return -EXDEV;
+        if(!moves->items) {
+            moves->items=nas_heap_calloc(mount_slots,sizeof(*moves->items));
+            if(!moves->items)return -ENOMEM;
+        }
+        struct nas_vfs_dentry *root=private_cover_root(slot,cover);
+        int rc=dentry_ref(parent);
+        if(rc)return rc;
+        if(root) {
+            rc=dentry_ref(parent);
+            if(rc) {
+                (void)dentry_put(parent);
+                return rc;
+            }
+            rc=dentry_ref(root);
+            if(rc) {
+                (void)dentry_put(parent);
+                (void)dentry_put(parent);
+                return rc;
+            }
+        }
+        moves->items[moves->count++]=(struct cover_move){slot,root,parent,name};
+    }
+    return 0;
+}
+static void cover_moves_publish(struct cover_moves *moves) {
+    for(unsigned i=0;i<moves->count;i++) {
+        struct cover_move *move=&moves->items[i];
+        struct mount_slot *slot=move->slot;
+        struct nas_vfs_dentry *old=slot->parent_path.dentry;
+        slot->parent_path.dentry=move->parent;
+        memcpy(slot->covered_name,move->name,strlen(move->name)+1);
+        if(move->root) {
+            (void)dentry_index_remove(move->root);
+            move->root->parent=move->parent;
+            memcpy(move->root->name,move->name,strlen(move->name)+1);
+            dentry_index_insert(move->root);
+            (void)dentry_put(old);
+            (void)dentry_put(move->root);
+        }
+        (void)dentry_put(old);
+    }
+    if(moves->items)(void)nas_heap_free(moves->items);
 }
 
 /* A namespace mutation changes the exact edges resolved before calling
@@ -1631,6 +1722,15 @@ static bool mounted_child(const struct nas_vfs_path *parent,
         if(slot->used && !slot->private_attachment &&
            slot->parent_path.dentry==parent->dentry &&
            !strcmp(slot->covered_name,name))return true;
+    }
+    unsigned cursor=0;
+    const struct mount_slot *slot;
+    while(parent->view && (slot=next_visible_attachment(parent->view,&cursor))) {
+        const struct nas_vfs_dentry *edge_parent;
+        const char *edge_name;
+        if(slot->private_attachment &&
+           mount_project_edge(slot,&edge_parent,&edge_name) &&
+           edge_parent==parent->dentry && !strcmp(edge_name,name))return true;
     }
     return false;
 }
@@ -1866,7 +1966,7 @@ int nas_vfs_rename_child_with_intent(const struct nas_vfs_path *old_parent,
     if(rc)return rc;
     if(mounted_child(old_parent,old_name) ||
        mounted_child(new_parent,new_name))return -EBUSY;
-    if(before.mount!=after.mount)return -EXDEV;
+    if(before.mount!=after.mount || before.mount_id!=after.mount_id)return -EXDEV;
     struct nas_vfs_path source={0},target={0};
     struct nas_fs_node overwritten={0};
     bool erased_overwritten=false;
@@ -1912,6 +2012,10 @@ int nas_vfs_rename_child_with_intent(const struct nas_vfs_path *old_parent,
             if(dropped && !rc)rc=dropped;
             goto finish;
         }
+        /* Moving a source attachment is supported here. Replacing a
+         * foreign cover needs its own disconnected-receipt transaction. */
+        if(!rc && flags!=2ULL && private_cover_has_attachment(target.dentry))
+            rc=-EBUSY;
         if(!rc && flags!=2ULL && (victim.is_dir || victim.nlink<=1)) {
             overwritten=victim;
             erased_overwritten=true;
@@ -1951,11 +2055,18 @@ int nas_vfs_rename_child_with_intent(const struct nas_vfs_path *old_parent,
         if(rc)goto finish;
         reserved=true;
     }
-    rc=before.filesystem->rename(&before,old_name,&after,new_name,flags);
+    struct cover_moves moves={0};
+    if(old_parent->dentry!=new_parent->dentry)
+        rc=cover_moves_prepare(&moves,source.dentry,flags==2ULL?target.dentry:NULL,
+                               old_parent->dentry,new_parent->dentry,
+                               old_name,new_name);
+    else rc=0;
+    if(!rc)rc=before.filesystem->rename(&before,old_name,&after,new_name,flags);
     if(!rc) {
         if(flags==2ULL)
             dentry_notice_exchange(&source,&target,old_parent,new_parent);
         else dentry_notice_rename(&source,&target,new_parent,new_name);
+        cover_moves_publish(&moves);
         uint32_t cookie=nas_inotify_rename_cookie();
         nas_inotify_emit_child(&before,old_name,NAS_IN_MOVED_FROM,cookie,
                               source_node.is_dir);
@@ -1974,10 +2085,13 @@ int nas_vfs_rename_child_with_intent(const struct nas_vfs_path *old_parent,
                 nas_inotify_emit_node(&exchanged,NAS_IN_MOVE_SELF);
             }
         }
-    } else if(exchange_refs) {
-        (void)dentry_put(old_parent->dentry);
-        (void)dentry_put(new_parent->dentry);
-    } else if(reserved)(void)dentry_put(new_parent->dentry);
+    } else {
+        cover_moves_discard(&moves);
+        if(exchange_refs) {
+            (void)dentry_put(old_parent->dentry);
+            (void)dentry_put(new_parent->dentry);
+        } else if(reserved)(void)dentry_put(new_parent->dentry);
+    }
 finish:
     {
         if(target.dentry) {

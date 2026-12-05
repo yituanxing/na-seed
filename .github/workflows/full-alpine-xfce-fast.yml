@@ -86,7 +86,7 @@ jobs:
           /tmp/naseed-alpine-x11-rpc
       - name: Check bounded connected stream wake and ordinary fairness
         run: |
-          make build/deps/limine.h
+          make NAS_DIAG_ALPINE_XFWM_WAIT=0 NAS_EXPERIMENT_READY_STREAM_LATENCY=0 build/deps/limine.h
           cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections \
             -Ibuild/deps -DNAS_EXPERIMENT_READY_STREAM_LATENCY tests/sched-stream-latency-contract.c \
             kernel/task/sched_core.c kernel/task/wait.c kernel/pipe.c kernel/fs/unix_socket.c -o /tmp/na-stream-contract

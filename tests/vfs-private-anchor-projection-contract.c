@@ -6,19 +6,29 @@
 #undef main
 
 static const char *ancestor_name="original",*cover_name="covered",*other_name="other";
+static uint64_t cover_parent=13,other_parent=13;
 static bool fail_rename;
 static unsigned rename_attempts;
 static int projection_rename(const struct nas_fs_node *from,const char *old_name,
                              const struct nas_fs_node *to,const char *new_name,
                              uint64_t flags) {
-    assert(from->ino==13 && to->ino==13 && !strcmp(old_name,cover_name));
+    const bool primary=from->ino==cover_parent && !strcmp(old_name,cover_name);
+    const bool secondary=from->ino==other_parent && !strcmp(old_name,other_name);
+    assert((primary || secondary) && (to->ino==13 || to->ino==16));
     ++rename_attempts;
     if(fail_rename)return -EIO;
     if(flags==2ULL) {
-        assert(!strcmp(new_name,other_name));
-        other_name=cover_name;
-    } else assert(!flags && strcmp(new_name,other_name));
-    cover_name=new_name;
+        assert(primary && to->ino==other_parent && !strcmp(new_name,other_name));
+        other_name=old_name;
+        other_parent=from->ino;
+    } else assert(!flags && (to->ino!=other_parent || strcmp(new_name,other_name)));
+    if(primary) {
+        cover_parent=to->ino;
+        cover_name=new_name;
+    } else {
+        other_parent=to->ino;
+        other_name=new_name;
+    }
     return 0;
 }
 void nas_inotify_erase_node(const struct nas_fs_node *node) {assert(node);}
@@ -27,19 +37,28 @@ static int projection_lookup(const struct nas_fs_node *parent,const char *name,
                              struct nas_fs_node *out) {
     if(parent->ino==1 && (!strcmp(name,ancestor_name) || !strcmp(name,"alias")))
         *out=(struct nas_fs_node){.ino=13,.mode=0040755,.is_dir=true};
-    else if(parent->ino==13 && !strcmp(name,cover_name))
+    else if(parent->ino==1 && !strcmp(name,"destination"))
+        *out=(struct nas_fs_node){.ino=16,.mode=0040755,.is_dir=true};
+    else if(parent->ino==cover_parent && !strcmp(name,cover_name))
         *out=(struct nas_fs_node){.ino=14,.mode=0040755,.is_dir=true};
-    else if(parent->ino==13 && !strcmp(name,other_name))
+    else if(parent->ino==other_parent && !strcmp(name,other_name))
         *out=(struct nas_fs_node){.ino=15,.mode=0040755,.is_dir=true};
     else return -ENOENT;
     return 0;
 }
 static int projection_readdir(const struct nas_fs_node *node,uint64_t cursor,
                               struct nas_vfs_dirent *out,unsigned count) {
-    const char *names[]={".","..",node->ino==13 ? cover_name : ancestor_name,other_name};
-    const uint64_t inos[]={node->ino,1,node->ino==13 ? 14U : 13U,15U};
+    const char *names[5]={".",".."};
+    uint64_t inos[5]={node->ino,1};
+    unsigned n=2;
+    if(node->ino==1) {
+        names[n]=ancestor_name;inos[n++]=13;
+        names[n]="destination";inos[n++]=16;
+    }
+    if(node->ino==cover_parent) {names[n]=cover_name;inos[n++]=14;}
+    if(node->ino==other_parent) {names[n]=other_name;inos[n++]=15;}
     unsigned done=0;
-    while(cursor<(node->ino==13 ? 4U : 3U) && done<count) {
+    while(cursor<n && done<count) {
         out[done]=(struct nas_vfs_dirent){.ino=inos[cursor],.dtype=4,
              .name_len=(uint8_t)strlen(names[cursor])};
         memcpy(out[done].name,names[cursor],out[done].name_len+1U);
@@ -184,6 +203,74 @@ int main(void) {
     assert(nas_fs_lookup_path_in_view(peer,NULL,NULL,"/renamed/other",true,&found)==0 &&
            found.dentry==peer_root.dentry);
     assert(nas_vfs_path_put(&found)==0);
+    struct nas_vfs_path destination={0},global_dest={0};
+    assert(nas_fs_lookup_path_in_view(view,NULL,NULL,"/destination",true,&destination)==0);
+    assert(nas_fs_lookup_path_in_view(NULL,NULL,NULL,"/destination",true,&global_dest)==0 &&
+           destination.dentry==global_dest.dentry);
+    assert(nas_fs_lookup_path_in_view(NULL,NULL,NULL,"/renamed",true,&global_home)==0);
+    assert(nas_fs_lookup_path_in_view(view,NULL,NULL,"/renamed/other/child",true,&descendant)==0);
+    uint32_t dest_refs=destination.dentry->refs;
+    parent_refs=home.dentry->refs;
+    unsigned attempts=rename_attempts;
+    immutable.read_only=false;
+    /* The same-view mountpoint is not mutable, even though the peer/default
+     * view can move its shared cover, as distinct from its mounted root. */
+    assert(mounted_child(&home,"other"));
+    assert(nas_vfs_rename_child_with_intent(&home,"other",&destination,
+                                           "cross",0,false)==-EOPNOTSUPP);
+    /* Exhaust the destination refcount after one attachment's reservation
+     * and part of the second's. The provider must not be called at all. */
+    destination.dentry->refs=UINT32_MAX-4U;
+    assert(nas_vfs_rename_child_with_intent(&global_home,"other",&global_dest,
+                                           "cross",0,false)==-EMFILE);
+    assert(rename_attempts==attempts && destination.dentry->refs==UINT32_MAX-4U &&
+           home.dentry->refs==parent_refs);
+    destination.dentry->refs=dest_refs;
+    fail_rename=true;
+    assert(nas_vfs_rename_child_with_intent(&global_home,"other",&global_dest,
+                                           "cross",0,false)==-EIO);
+    assert(rename_attempts==++attempts && destination.dentry->refs==dest_refs &&
+           home.dentry->refs==parent_refs);
+    expect_entry(view,id,owner.mount_id,"/renamed/other");
+    expect_entry(peer,peer_id,owner.mount_id,"/renamed/other");
+    fail_rename=false;
+    assert(nas_vfs_rename_child_with_intent(&global_home,"other",&global_dest,
+                                           "cross",0,false)==0);
+    assert(rename_attempts==++attempts && destination.dentry->refs==dest_refs+5U &&
+           home.dentry->refs==parent_refs-5U);
+    expect_entry(view,id,owner.mount_id,"/destination/cross");
+    expect_entry(peer,peer_id,owner.mount_id,"/destination/cross");
+    assert(nas_vfs_rename_child_with_intent(&global_dest,"cross",&global_home,
+                                           "new-cover",0,false)==-EBUSY);
+    assert(rename_attempts==attempts && destination.dentry->refs==dest_refs+5U &&
+           home.dentry->refs==parent_refs-5U);
+    assert(nas_vfs_path_string(&descendant,rendered)==0 &&
+           !strcmp(rendered,"/destination/cross/child"));
+    assert(nas_vfs_path_parent(&mounted,&owner,&found)==0 &&
+           found.dentry==destination.dentry);
+    assert(nas_vfs_path_put(&found)==0);
+    assert(nas_vfs_path_read_dir(&destination,0,entries,4)==3 && entries[2].ino==1);
+    assert(nas_fs_lookup_path_in_view(view,NULL,NULL,"/destination/cross",true,&found)==0 &&
+           found.dentry==mounted.dentry);
+    assert(nas_vfs_path_put(&found)==0);
+
+    assert(nas_vfs_rename_child_with_intent(&global_dest,"cross",&global_home,
+                                           "new-cover",2,false)==0);
+    assert(rename_attempts==++attempts && destination.dentry->refs==dest_refs+3U &&
+           home.dentry->refs==parent_refs-3U);
+    expect_entry(view,id,owner.mount_id,"/renamed/new-cover");
+    expect_entry(view,other_id,owner.mount_id,"/destination/cross");
+    expect_entry(peer,peer_id,owner.mount_id,"/renamed/new-cover");
+    assert(nas_vfs_path_string(&other_root,rendered)==0 &&
+           !strcmp(rendered,"/destination/cross"));
+    assert(nas_vfs_path_string(&descendant,rendered)==0 &&
+           !strcmp(rendered,"/renamed/new-cover/child"));
+    assert(nas_vfs_path_put(&descendant)==0);
+    assert(nas_vfs_path_put(&global_dest)==0);
+    assert(nas_vfs_path_put(&global_home)==0);
+    assert(nas_vfs_path_put(&destination)==0);
+    immutable.read_only=true;
+
     assert(nas_vfs_path_put(&peer_root)==0);
     assert(nas_vfs_mount_view_unregister_private(peer,&peer_private,peer_id)==0);
     assert(nas_vfs_path_put(&peer_cover)==0);
