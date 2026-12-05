@@ -457,7 +457,7 @@ static int tmp_preallocate_node(const struct nas_fs_node *node,
                            offset,length,mode);
 }
 static const struct nas_vfs_type tmp_type={
-    .name="tmpfs",.exec_source_label="tmpfs",
+    .name="tmpfs",.exec_source_label="tmpfs",.coherent_readonly_alias_source=true,
     .root=tmp_root,.lookup_child=tmp_child,
     .last_inode_unpin=tmp_last_inode_unpin,.getattr=tmp_getattr,
     .statfs=tmp_statfs,

@@ -77,6 +77,10 @@ struct nas_vfs_statfs {
     uint64_t files, free_files, fragment_size, name_max;
     bool effective_read_only; /* populated by VFS, never a provider hint */
 };
+enum nas_vfs_rename_invalidated {
+    NAS_VFS_RENAME_INVALIDATE_SOURCE = 1U,
+    NAS_VFS_RENAME_INVALIDATE_TARGET = 2U
+};
 struct nas_vfs_type {
     const char *name;
     /* User-visible Linux filesystem type; keeps provider implementation
@@ -85,6 +89,11 @@ struct nas_vfs_type {
     /* Explicit immutable directory tree; cached copied namespace edges
      * cannot be invalidated behind the VFS while a root alias exists. */
     bool immutable_directory_tree;
+    /* For synchronous mounts only: visible mutations are fully mediated
+     * by VFS, failed operations leave visible edges unchanged, and the
+     * provider retains overwritten/unlinked pinned inodes. Allows a
+     * closed RO alias; not a capability for a blocking worker mount. */
+    bool coherent_readonly_alias_source;
     /* Human-readable source label for stable exec acceptance diagnostics;
      * does not participate in dispatch or inode ownership. */
     const char *exec_source_label;
@@ -202,6 +211,13 @@ struct nas_vfs_type {
     int (*rename)(const struct nas_fs_node *old_parent,const char *old_name,
                   const struct nas_fs_node *new_parent,const char *new_name,
                   uint64_t flags);
+    /* Optional, in lieu of rename. On negative errno, set a bit if an
+     * old name no longer has its pre-call inode or cannot be verified.
+     * VFS retires those exact namespace edges without dropping inode
+     * leases or publishing a successful VFS rename. */
+    int (*rename_checked)(const struct nas_fs_node *old_parent,const char *old_name,
+                          const struct nas_fs_node *new_parent,const char *new_name,
+                          uint64_t flags,unsigned *invalidated);
     int (*link)(const struct nas_fs_node *old_parent,const char *old_name,
                 const struct nas_fs_node *new_parent,const char *new_name);
     int (*symlink)(const struct nas_fs_node *parent,const char *name,
@@ -299,6 +315,11 @@ int nas_vfs_mount_view_alias_immutable_root(struct nas_vfs_mount_view *view,
                 const struct nas_vfs_mount *receipt,uint64_t *id);
 /* Same closed immutable leaf contract; selects an exact provider subtree. */
 int nas_vfs_mount_view_alias_immutable_subtree(struct nas_vfs_mount_view *view,
+                const struct nas_vfs_path *source,const struct nas_vfs_path *target,
+                const struct nas_vfs_mount *receipt,uint64_t *id);
+/* Closed RO projection of a mutable synchronous source onto an exact
+ * disjoint immutable underlay. No worker, propagation or user mount ABI. */
+int nas_vfs_mount_view_alias_mutable_readonly_subtree(struct nas_vfs_mount_view *view,
                 const struct nas_vfs_path *source,const struct nas_vfs_path *target,
                 const struct nas_vfs_mount *receipt,uint64_t *id);
 int nas_vfs_mount_view_unregister_private(struct nas_vfs_mount_view *view,

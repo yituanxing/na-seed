@@ -935,6 +935,115 @@ static void mutable_alias_edge_contract(void) {
     assert(alias_provider_renames==2 && alias_provider_unlinks==2 && !dentry_live);
     puts("VFS_MUTABLE_ALIAS_EDGE_CONTRACT_PASS");
 }
+/* The source is a production runtime tmpfs, writable from the
+ * canonical namespace for the whole test. No policy bit is toggled. */
+static void live_mutable_readonly_alias_contract(void) {
+    struct nas_vfs_type base_type=type;
+    base_type.read_only=true;
+    const struct nas_vfs_mount base={.type=&base_type,.mountpoint="/"};
+    const struct nas_vfs_mount receipt={0};
+    const struct nas_vfs_mount nested_mount={.type=&base_type,
+                                              .mountpoint="/proc/closed/nested"};
+    uint64_t id=0,spare=0;
+    struct nas_vfs_mount_view *view=NULL,*other=NULL;
+    struct nas_vfs_path original={0},root={0},canonical={0},
+                        alias={0},old_data={0},old_dir={0},fresh={0},
+                        cover={0},scope_root={0},scope_source={0},
+                        unrelated={0},peer={0},outside_cover={0},nested_cover={0};
+    struct nas_fs_node node={0},source_node={0},alias_node={0},held={0};
+    const uint8_t before=0x62,after=0x79;
+    uint8_t readback=0;
+    assert(nas_vfs_register_mount(&base)==0);
+    assert(nas_vfs_mount_tmpfs("/proc","tmpfs",0755,false,6,20,false)==0);
+    assert(nas_fs_lookup_path_in_view(NULL,NULL,NULL,"/proc",true,&root)==0);
+    assert(nas_vfs_mkdir_child(&root,"closed",0755)==0);
+    assert(nas_vfs_mkdir_child(&root,"outside",0755)==0);
+    assert(nas_vfs_path_lookup_child(&root,"closed",&canonical)==0);
+    assert(nas_vfs_mkdir_child(&canonical,"nested",0755)==0);
+    assert(nas_vfs_create_child(&canonical,"data",0644)==0);
+    assert(nas_vfs_path_lookup_child(&canonical,"data",&original)==0);
+    assert(nas_vfs_path_node(&original,&source_node)==0 &&
+           nas_vfs_write_at(&source_node,0,&before,1)==1);
+    assert(nas_vfs_mount_view_capture(&view)==0 &&
+           nas_vfs_mount_view_capture(&other)==0);
+    assert(nas_fs_lookup_path_in_view(view,NULL,NULL,"/proc",true,&scope_root)==0);
+    assert(nas_fs_lookup_path_in_view(view,NULL,NULL,"/proc/closed",true,&scope_source)==0);
+    assert(nas_fs_lookup_path_in_view(view,NULL,NULL,"/child",true,&cover)==0);
+    assert(nas_fs_lookup_path_in_view(view,NULL,NULL,"/proc/closed/nested",true,
+                                      &nested_cover)==0);
+    assert(nas_fs_lookup_path_in_view(other,NULL,NULL,"/child",true,&peer)==0);
+    assert(nas_vfs_mount_view_alias_mutable_readonly_subtree(view,&scope_source,
+           &peer,&receipt,&id)==-EXDEV && !id);
+    assert(nas_vfs_mount_view_alias_mutable_readonly_subtree(view,&scope_source,
+           &nested_cover,&receipt,&id)==-EOPNOTSUPP && !id);
+    assert(nas_vfs_mount_view_alias_mutable_readonly_subtree(view,&scope_source,
+           &cover,&receipt,&id)==0 && id);
+    assert(nas_fs_lookup_path_in_view(view,NULL,NULL,"/child",true,&alias)==0 &&
+           alias.mount_id==id);
+    assert(nas_vfs_path_node(&alias,&alias_node)==0 &&
+           nas_vfs_node_device(&alias_node)==nas_vfs_node_device(&source_node));
+    struct nas_vfs_statfs fs={0};
+    assert(nas_vfs_statfs(&alias_node,&fs)==0 && fs.effective_read_only);
+    assert(nas_vfs_statfs(&source_node,&fs)==0 && !fs.effective_read_only);
+    bool seen=false;
+    for(unsigned i=0;;i++) {
+        struct nas_vfs_mount_snapshot snap;
+        if(nas_vfs_mount_view_snapshot(view,i,&snap))break;
+        if(snap.mount_id!=id)continue;
+        assert(!seen && snap.read_only && !snap.super_read_only &&
+               !strcmp(snap.root,"/closed") && !strcmp(snap.target,"/child"));
+        seen=true;
+    }
+    assert(seen);
+    assert(nas_vfs_private_mount_remount_ro(view,&alias,false)==-EROFS);
+    assert(nas_vfs_path_lookup_child(&alias,"data",&old_data)==0);
+    assert(nas_vfs_path_node(&old_data,&held)==0 &&
+           nas_vfs_nodes_same_backing_inode(&source_node,&held));
+    assert(nas_vfs_read_at(&held,0,&readback,1)==1 && readback==before);
+    assert(nas_vfs_write_at(&held,0,&after,1)==-EROFS);
+    assert(nas_vfs_write_at(&source_node,0,&after,1)==1);
+    assert(nas_vfs_read_at(&held,0,&readback,1)==1 && readback==after);
+    assert(nas_vfs_path_lookup_child(&alias,"nested",&old_dir)==0);
+    assert(nas_vfs_mount_view_hide_leaf(view,&scope_root)==-EBUSY);
+    assert(nas_vfs_register_mount(&nested_mount)==-EBUSY);
+    assert(nas_vfs_mount_private_tmpfs(view,&nested_cover,0755,false,1,3,&spare)
+           ==-EBUSY && !spare);
+    assert(nas_vfs_rename_child_with_intent(&root,"closed",&root,"blocked",0,false)==-EBUSY);
+    assert(nas_vfs_rename_child_with_intent(&root,"outside",&root,"unrelated",0,false)==0);
+    assert(nas_vfs_path_lookup_child(&root,"unrelated",&unrelated)==0);
+    const struct nas_vfs_mount unrelated_mount={.type=&base_type,
+                                                 .mountpoint="/proc/unrelated"};
+    assert(nas_vfs_register_mount(&unrelated_mount)==0);
+    assert(nas_vfs_unregister_mount(&unrelated_mount)==0);
+    assert(nas_vfs_rename_child_with_intent(&canonical,"nested",&canonical,"moved",0,false)==0);
+    assert(nas_vfs_path_parent(&old_dir,&alias,&fresh)==-ENOENT);
+    assert(nas_vfs_path_lookup_child(&alias,"moved",&fresh)==0 &&
+           fresh.dentry!=old_dir.dentry && nas_vfs_path_put(&fresh)==0);
+    assert(nas_vfs_unlink_child(&canonical,"data",0)==0);
+    assert(nas_vfs_path_lookup_child(&alias,"data",&fresh)==-ENOENT);
+    assert(nas_vfs_create_child(&canonical,"data",0644)==0);
+    assert(nas_vfs_path_lookup_child(&alias,"data",&fresh)==0 && fresh.dentry!=old_data.dentry);
+    assert(nas_vfs_path_node(&fresh,&node)==0 &&
+           !nas_vfs_nodes_same_backing_inode(&node,&held));
+    assert(nas_vfs_read_at(&held,0,&readback,1)==1 && readback==after);
+    assert(nas_fs_lookup_path_in_view(other,NULL,NULL,"/child",true,&outside_cover)==0 &&
+           outside_cover.dentry==peer.dentry && nas_vfs_path_put(&outside_cover)==0);
+    assert(nas_vfs_mount_view_unregister_private(view,&receipt,id)==-EBUSY);
+    assert(nas_vfs_path_put(&fresh)==0 && nas_vfs_path_put(&old_dir)==0 &&
+           nas_vfs_path_put(&old_data)==0 && nas_vfs_path_put(&alias)==0);
+    assert(nas_vfs_mount_view_unregister_private(view,&receipt,id)==0);
+    assert(nas_fs_lookup_path_in_view(view,NULL,NULL,"/child",true,&fresh)==0 &&
+           fresh.dentry==cover.dentry && nas_vfs_path_put(&fresh)==0);
+    assert(nas_vfs_path_put(&nested_cover)==0 && nas_vfs_path_put(&unrelated)==0 &&
+           nas_vfs_path_put(&peer)==0 && nas_vfs_path_put(&scope_source)==0 &&
+           nas_vfs_path_put(&scope_root)==0 && nas_vfs_path_put(&cover)==0 &&
+           nas_vfs_path_put(&original)==0 && nas_vfs_path_put(&canonical)==0 &&
+           nas_vfs_path_put(&root)==0);
+    nas_vfs_mount_view_put(view);
+    nas_vfs_mount_view_put(other);
+    assert(nas_vfs_umount_tmpfs("/proc")==0 && nas_vfs_unregister_mount(&base)==0 && !dentry_live);
+    puts("VFS_LIVE_MUTABLE_READONLY_ALIAS_CONTRACT_PASS");
+}
 int main(void) {
     defaults_ready=true;
     attachment_writer_contract();
@@ -1132,6 +1241,7 @@ int main(void) {
     detached_mapping_contract();
     immutable_root_alias_contract();
     mutable_alias_edge_contract();
+    live_mutable_readonly_alias_contract();
 #ifdef NAS_ENABLE_M180_FS_USER_IRQ
     mutable_worker_underlay_contract(false);
     mutable_worker_underlay_contract(true);

@@ -1,6 +1,7 @@
 """Sample Xorg and optionally test rendering in an independent offscreen pixmap."""
 import argparse
 import ctypes as c
+import json
 import os
 import re
 import subprocess
@@ -171,13 +172,13 @@ WINDOW_CLASS = re.compile(r'^\s*(0x[0-9a-fA-F]+) .*\("[^"]*" "([^"]*)"\)')
 CLIENT_ROLES = {"Thunar": "thunar", "Xfce4-panel": "panel", "Xfdesktop": "desktop"}
 
 
-def known_clients(tree):
+def known_clients(tree, max_per_role=3):
     found = {role: [] for role in CLIENT_ROLES.values()}
     for line in tree.splitlines():
         m = WINDOW_CLASS.match(line)
         if m and m[2] in CLIENT_ROLES:
             role, xid = CLIENT_ROLES[m[2]], int(m[1], 16)
-            if xid and xid not in found[role] and len(found[role]) < 3:
+            if xid and xid not in found[role] and len(found[role]) < max_per_role:
                 found[role].append(xid)
     return found
 
@@ -281,6 +282,258 @@ def sample_existing_clients(lib, display, get_image, get_pixel, destroy_image):
         set_error(prior)
 
 
+COMPONENT_MARK = "X11_DESKTOP_COMPONENTS "
+COMPONENT_ROLES = ("panel", "desktop")
+COMPONENT_TILE = 8
+
+
+def component_regions(screen, stack, candidates):
+    """Pick small wholly exposed tiles, not merely mapped windows.
+
+    Stack is bottom-to-top, as returned by core XQueryTree. Mapped root
+    sibling bounds act as opaque blockers (conservative for transparency).
+    Candidate bounds are clipped to the screen and their direct root frame.
+    """
+    width, height = screen
+
+    def clip(a, b):
+        x, y, end_x, end_y = max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])
+        return (x, y, end_x, end_y) if x < end_x and y < end_y else None
+
+    surface = (0, 0, width, height)
+    roots = {xid: (i, bounds) for i, (xid, bounds) in enumerate(stack)}
+    result = {}
+    for role in COMPONENT_ROLES:
+        eligible = []
+        for xid, top, bounds in candidates.get(role, []):
+            if top not in roots:
+                continue
+            index, frame = roots[top]
+            box = clip(bounds, frame)
+            box = clip(box, surface) if box else None
+            if not box:
+                continue
+            x, y, end_x, end_y = box
+            w, h = end_x - x, end_y - y
+            if role == "panel":
+                horizontal = w * 4 >= width and 12 <= h <= height // 4
+                vertical = h * 4 >= height and 12 <= w <= width // 4
+                if not (horizontal or vertical):
+                    continue
+            elif w * 5 < width * 4 or h * 5 < height * 4:
+                continue
+            tiles = []
+            size = COMPONENT_TILE
+            # Exact non-overlapping tiles avoid mistaking one mouse pointer
+            # for two independent regions. Stay away from borders.
+            for j in range(1, 6):
+                for i in range(1, 10):
+                    col = x + w*i//10 - size//2
+                    row = y + h*j//6 - size//2
+                    tile = (col, row, col + size, row + size)
+                    if not (x+2 <= col and y+2 <= row and
+                            col+size <= end_x-2 and row+size <= end_y-2):
+                        continue
+                    if any(clip(tile, block) for _, block in stack[index+1:]):
+                        continue
+                    if any(clip(tile, (a, b, a+size, b+size)) for a, b in tiles):
+                        continue
+                    tiles.append((col, row))
+                    if len(tiles) == 16:
+                        break
+                if len(tiles) == 16:
+                    break
+            eligible.append((xid, box, tiles))
+        if not eligible:
+            result[role] = {"status": "no-mapped-candidate", "tiles": []}
+            continue
+        xid, box, tiles = max(eligible, key=lambda v: len(v[2]))
+        result[role] = {"status": "exposed" if len(tiles) >= 2 else "obscured",
+                        "id": f"0x{xid:x}", "geometry": box, "tiles": tiles}
+    return {"version": 1, "size": screen, "roles": result}
+
+
+def desktop_components(lib, display, root, screen):
+    """Observe only existing guest windows, never map/raise/paint any."""
+    ptr, num, integer = c.c_void_p, c.c_ulong, c.c_int
+
+    class Attributes(c.Structure):
+        _fields_ = ([(name, integer) for name in ("x", "y", "width", "height",
+                                                "border_width", "depth")] +
+                    [("visual", ptr), ("root", num)] +
+                    [(name, integer) for name in ("window_class", "bit_gravity",
+                                                "win_gravity", "backing_store")] +
+                    [("backing_planes", num), ("backing_pixel", num),
+                     ("save_under", integer), ("colormap", num),
+                     ("map_installed", integer), ("map_state", integer),
+                     ("all_event_masks", c.c_long), ("your_event_mask", c.c_long),
+                     ("do_not_propagate_mask", c.c_long),
+                     ("override_redirect", integer), ("screen", ptr)])
+
+    def api(name, result, *args):
+        fn = getattr(lib, name)
+        fn.restype, fn.argtypes = result, args
+        return fn
+
+    children_type = c.POINTER(num)
+    query = api("XQueryTree", integer, ptr, num, c.POINTER(num), c.POINTER(num),
+                c.POINTER(children_type), c.POINTER(c.c_uint))
+    attrs = api("XGetWindowAttributes", integer, ptr, num, c.POINTER(Attributes))
+    translate = api("XTranslateCoordinates", integer, ptr, num, num, integer, integer,
+                    c.POINTER(integer), c.POINTER(integer), c.POINTER(num))
+    release = api("XFree", integer, ptr)
+    sync = api("XSync", integer, ptr, integer)
+    set_error = api("XSetErrorHandler", ptr, ptr)
+    errors = []
+
+    @c.CFUNCTYPE(integer, ptr, ptr)
+    def record_error(_display, _event):
+        errors.append(1)
+        return 0
+
+    def tree(xid, include_children=False):
+        root_out, parent, count, kids = num(), num(), c.c_uint(), children_type()
+        try:
+            if not query(display, xid, c.byref(root_out), c.byref(parent),
+                         c.byref(kids), c.byref(count)) or root_out.value != root:
+                raise ValueError("inconsistent XQueryTree")
+            if include_children:
+                if count.value > 96 or (count.value and not kids):
+                    raise ValueError("unbounded or inconsistent X11 root stack")
+                return [kids[i] for i in range(count.value)]
+            return parent.value
+        finally:
+            if kids:
+                release(c.cast(kids, ptr))
+
+    def attributes(xid):
+        value = Attributes()
+        if not attrs(display, xid, c.byref(value)) or value.root != root:
+            raise ValueError("window attributes unavailable")
+        return value
+
+    def clipbox(value, x, y, include_border=False):
+        border = value.border_width if include_border else 0
+        return (x-border, y-border, x+value.width+border, y+value.height+border)
+
+    listing = xwininfo("-root", "-tree")
+    if not listing:
+        raise ValueError("cannot identify desktop clients")
+    roles = known_clients(listing, max_per_role=8)
+    old = set_error(c.cast(record_error, ptr))
+    try:
+        order = tree(root, True)
+        stack = []
+        for xid in order:
+            a = attributes(xid)
+            if a.map_state == 2 and a.window_class == 1:  # IsViewable, InputOutput
+                border = a.border_width
+                stack.append((xid, clipbox(a, a.x+border, a.y+border, True)))
+        top_levels = {xid for xid, _ in stack}
+        candidates = {}
+        for role in COMPONENT_ROLES:
+            candidates[role] = []
+            for xid in roles[role]:
+                a = attributes(xid)
+                if a.map_state != 2 or a.window_class != 1:
+                    continue
+                ancestor = xid
+                for _ in range(8):
+                    if ancestor in top_levels:
+                        break
+                    ancestor = tree(ancestor)
+                    if ancestor in (0, root):
+                        raise ValueError("mapped client lacks ordered root frame")
+                else:
+                    raise ValueError("unbounded X11 reparenting")
+                x, y, child = integer(), integer(), num()
+                if not translate(display, xid, root, 0, 0,
+                                 c.byref(x), c.byref(y), c.byref(child)):
+                    raise ValueError("window coordinates unavailable")
+                candidates[role].append((xid, ancestor, clipbox(a, x.value, y.value)))
+        sync(display, 0)
+        # Structural changes during discovery make this snapshot unsafe. This
+        # does not request an X server grab and does not perturb its stacking.
+        if errors or tree(root, True) != order:
+            raise ValueError("X11 windows changed during capture")
+        return component_regions(screen, stack, candidates)
+    finally:
+        set_error(old)
+
+
+def component_host_summary(snapshot, rgb):
+    """Score actual displayed RGB for guest-proven exposed tiles.
+
+    A nonblack uniform background is valid; we do not identify a wallpaper
+    image. Panel needs real color variation. Any unavailable/obscured/
+    black/ambiguous record is explicitly not evidence of visible components.
+    """
+    size = COMPONENT_TILE
+    if (not isinstance(snapshot, dict) or snapshot.get("version") != 1 or
+            snapshot.get("size") != [800, 600] or len(rgb) != 800*600*3):
+        raise ValueError("component capture is not the exact 800x600 guest surface")
+    if not isinstance(snapshot.get("roles"), dict):
+        raise ValueError("missing component roles")
+    result = {}
+    for role in COMPONENT_ROLES:
+        hint = snapshot["roles"].get(role)
+        if not isinstance(hint, dict) or not isinstance(hint.get("tiles"), list):
+            raise ValueError("malformed component role")
+        if hint.get("status") not in {"no-mapped-candidate", "obscured", "exposed"}:
+            raise ValueError("invalid component state")
+        good = []
+        tiles = hint["tiles"]
+        if len(tiles) > 16:
+            raise ValueError("too many component tiles")
+        visited = []
+        for tile in tiles:
+            if (not isinstance(tile, list) or len(tile) != 2 or
+                    any(type(p) is not int for p in tile)):
+                raise ValueError("malformed tile")
+            x, y = tile
+            if not (0 <= x <= 800-size and 0 <= y <= 600-size):
+                raise ValueError("tile outside the mapped client")
+            if any(abs(x-a) < size and abs(y-b) < size for a, b in visited):
+                raise ValueError("overlapping component tiles")
+            visited.append((x, y))
+            pixels = [rgb[((y+j)*800+x+i)*3:((y+j)*800+x+i)*3+3]
+                      for i in range(size) for j in range(size)]
+            # Ignore near-black noise, count broad painted evidence rather
+            # than a cursor or a handful of edge pixels.
+            painted = sum(max(pixel) >= 16 for pixel in pixels)
+            if painted >= size*size//2 and (role != "panel" or len(set(pixels)) >= 3):
+                good.append((x, y))
+        outcome = hint.get("status")
+        if outcome == "exposed":
+            independent = any(max(abs(x-a), abs(y-b)) >= 32
+                              for x, y in good for a, b in good)
+            outcome = "visible-painted-regions" if independent else "insufficient-paint"
+        result[role] = {"status": outcome, "tiles": len(tiles), "painted": len(good)}
+    return result
+
+
+def run_host_components(serial_path, image_path):
+    with open(serial_path, encoding="utf-8", errors="replace") as f:
+        records = [line[len(COMPONENT_MARK):] for line in f if line.startswith(COMPONENT_MARK)]
+    # One fixed post-gate capture, not a search for a favorable frame.
+    if len(records) != 1 or len(records[0]) > 4000:
+        raise ValueError("one exact guest component record required")
+    snapshot = json.loads(records[0])
+    env = dict(os.environ, LC_ALL="C")
+    dims = subprocess.check_output(["identify", "-format", "%wx%h", image_path],
+                                   env=env, timeout=4, text=True)
+    if dims != "800x600":
+        raise ValueError("host mapped QEMU client has different dimensions")
+    rgb = subprocess.check_output(["convert", image_path, "-depth", "8", "rgb:-"],
+                                  env=env, timeout=4)
+    result = component_host_summary(snapshot, rgb)
+    for role, evidence in result.items():
+        print(f"ALPINE_HOST_COMPONENT role={role} status={evidence['status']} "
+              f"exposed_tiles={evidence['tiles']} painted_tiles={evidence['painted']}",
+              flush=True)
+    return all(ev["status"] == "visible-painted-regions" for ev in result.values())
+
+
 def sample_core_roundtrips(lib, display):
     # Read-only core opcode 43: no window, compositor, or pixel operations.
     # Each call waits for a distinct server reply on this independent client.
@@ -299,7 +552,8 @@ def sample_core_roundtrips(lib, display):
 
 
 def probe(lib, wm_stage=False, wm_resources=False, require_uncomposited=False,
-          require_composited=False, offscreen=False, client_pixmaps=False, core_rtt=False):
+          require_composited=False, offscreen=False, client_pixmaps=False, core_rtt=False,
+          components=False):
     def api(name, result, *args):
         fn = getattr(lib, name)
         fn.restype = result
@@ -325,6 +579,16 @@ def probe(lib, wm_stage=False, wm_resources=False, require_uncomposited=False,
         raise SystemExit("X11_DRAWABLE_UNAVAILABLE: XOpenDisplay")
     try:
         screen = default_screen(display)
+        if components:
+            size = (width_of(display, screen), height_of(display, screen))
+            if size != (800, 600):
+                raise SystemExit(f"X11_DESKTOP_COMPONENTS_UNAVAILABLE dimensions={size}")
+            try:
+                evidence = desktop_components(lib, display, root_window(display, screen), size)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                raise SystemExit(f"X11_DESKTOP_COMPONENTS_UNAVAILABLE {exc}") from exc
+            print(COMPONENT_MARK + json.dumps(evidence, separators=(",", ":")), flush=True)
+            return None
         if core_rtt:
             sample_core_roundtrips(lib, display)
             return None
@@ -417,12 +681,24 @@ if __name__ == "__main__":
     modes.add_argument("--offscreen", action="store_true", help="test factual core/XRender pixmap pixels")
     modes.add_argument("--client-pixmaps", action="store_true", help="inspect genuine existing desktop client pixels")
     modes.add_argument("--core-rtt", action="store_true", help="time eight read-only X11 round trips")
+    modes.add_argument("--desktop-components", action="store_true",
+                       help="observe exposed panel and desktop regions without altering X11")
+    modes.add_argument("--desktop-components-host", nargs=2,
+                       metavar=("GUEST_SERIAL", "MAPPED_QEMU_XWD"),
+                       help="verify those regions in one exact mapped SDL screenshot")
     args = parser.parse_args()
+    if args.desktop_components_host:
+        try:
+            ok = run_host_components(*args.desktop_components_host)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            raise SystemExit(f"ALPINE_HOST_COMPONENTS_UNAVAILABLE {exc}") from exc
+        raise SystemExit(0 if ok else 1)
     result = probe(c.CDLL("libX11.so.6"), wm_stage=args.wm_stage,
                    wm_resources=args.wm_resources,
                    require_uncomposited=args.require_uncomposited,
                    require_composited=args.require_composited, offscreen=args.offscreen,
-                   client_pixmaps=args.client_pixmaps, core_rtt=args.core_rtt)
+                   client_pixmaps=args.client_pixmaps, core_rtt=args.core_rtt,
+                   components=args.desktop_components)
     if result is not None:
         w, h, samples, colors, nonblack = result
         print(f"X11_ROOT_DRAWABLE size={w}x{h} samples={samples} "

@@ -302,7 +302,7 @@ static const struct nas_fs_node *mount_parent_inode(
 static const struct nas_fs_node *mount_covered_inode(
     const struct mount_slot *slot);
 static const struct nas_fs_node *dentry_node(const struct nas_vfs_dentry *d);
-static int immutable_provider_path(const struct nas_vfs_path *source,
+static int alias_provider_path(const struct nas_vfs_path *source,
                     char *relative,size_t capacity,
                     const struct nas_vfs_dentry **anchor);
 
@@ -570,6 +570,8 @@ static int vfs_node_status(const struct nas_fs_node *node) {
 }
 /* Mountpoint lexical validation applies only to registration. Path routing
  * belongs to component namei and the owned Dentry/Mount graph. */
+static bool mutable_alias_mount_busy(const struct nas_vfs_dentry *parent,
+                                     const struct nas_vfs_dentry *target);
 static bool canonical_mountpoint(const char *path) {
     if(!path || path[0]!='/')return false;
     size_t n=strlen(path);
@@ -701,6 +703,13 @@ int nas_vfs_register_mount(const struct nas_vfs_mount *mount) {
                 (void)nas_vfs_path_put(&attached.parent_path);
                 return rc;
             }
+        }
+        if(mutable_alias_mount_busy(attached.parent_path.dentry,
+                                    attached.covered_path.dentry)) {
+            if(attached.covered_path.dentry)
+                (void)nas_vfs_path_put(&attached.covered_path);
+            (void)nas_vfs_path_put(&attached.parent_path);
+            return -EBUSY;
         }
         const char *last=strrchr(mount->mountpoint,'/');
         if(!last || !last[1]) {
@@ -929,7 +938,7 @@ int nas_vfs_mount_view_snapshot(const struct nas_vfs_mount_view *view,
             if(rc)return rc;
         } else memcpy(out->target,slot->path,strlen(slot->path)+1);
         if(slot->alias_source.dentry) {
-            int rc=immutable_provider_path(&slot->alias_source,out->root,
+            int rc=alias_provider_path(&slot->alias_source,out->root,
                                            sizeof(out->root),NULL);
             if(rc)return rc;
         } else memcpy(out->root,"/",2);
@@ -1192,7 +1201,7 @@ struct nas_vfs_dentry {
     struct nas_vfs_dentry *next,*parent,*hash_next;
     struct nas_fs_node node;
     unsigned refs;
-    bool detached,private_disconnected_root,alias_edge_detached;
+    bool detached,private_disconnected_root,namespace_edge_invalidated;
     char name[256]; /* '/' root or '/mnt' for direct-ELF rootless bootstrap */
 };
 static struct nas_vfs_dentry *dentry_live;
@@ -1243,6 +1252,11 @@ static void dentry_detach(struct nas_vfs_dentry *d) {
     if(!d || d->detached)return;
     (void)dentry_index_remove(d);
     d->detached=true;
+}
+static void dentry_invalidate_namespace(struct nas_vfs_dentry *d) {
+    if(!d)return;
+    dentry_detach(d);
+    d->namespace_edge_invalidated=true;
 }
 static const struct nas_fs_node *dentry_node(const struct nas_vfs_dentry *d) {
     return d ? &d->node : NULL;
@@ -1586,10 +1600,10 @@ int nas_vfs_path_parent(const struct nas_vfs_path *current,
     int rc=nas_vfs_path_node(current,&node);
     if(rc)return rc;
     if(!node.is_dir)return -ENOTDIR;
-    /* A mirrored edge invalidated by a foreign mutation has no published
+    /* An edge invalidated by a foreign or failed mutation has no published
      * parent. It keeps its inode lease, not its historical namespace. */
     for(const struct nas_vfs_dentry *d=current->dentry;d;d=d->parent)
-        if(d->alias_edge_detached)return -ENOENT;
+        if(d->namespace_edge_invalidated)return -ENOENT;
     if(root_clamp && root_clamp->dentry) {
         /* A jailed root is a structural limit, not a printable prefix. */
         if(!nas_vfs_path_beneath(current,root_clamp)) {
@@ -1766,7 +1780,7 @@ int nas_vfs_private_mount_remount_ro(struct nas_vfs_mount_view *view,
     if(!member)return -EXDEV;
     if(private_cover_root(slot,slot->covered_path.dentry)!=root->dentry)
         return -EINVAL;
-    if(!read_only && slot_super_read_only(slot))return -EROFS;
+    if(!read_only && (slot->alias_source.dentry || slot_super_read_only(slot)))return -EROFS;
     if(read_only && slot->private_writers)return -EBUSY;
     /* Private mounts exclude worker providers. Like private registration,
      * this is one native nonpreemptible VFS publication without callbacks. */
@@ -1973,6 +1987,21 @@ static bool dentry_contains(const struct nas_vfs_dentry *ancestor,
         if(d==ancestor)return true;
     return false;
 }
+/* Do not change the current nonrecursive source proof by covering its
+ * exact ancestry or adding a mounted descendant. Target may be NULL
+ * for the historical explicitly permitted missing bootstrap leaf. */
+static bool mutable_alias_mount_busy(const struct nas_vfs_dentry *parent,
+                                     const struct nas_vfs_dentry *target) {
+    for(unsigned i=0;i<mount_slots;i++) {
+        const struct mount_slot *s=mount_slot_at(i);
+        if(!s->used || !s->alias_source.dentry || s->superblock.type->read_only)
+            continue;
+        const struct nas_vfs_dentry *source=s->alias_source.dentry;
+        if(dentry_contains(source,parent) || (target && dentry_contains(target,source)))
+            return true;
+    }
+    return false;
+}
 /* Child namei already asks the provider for each edge before consulting
  * the positive Dentry index. A pinned alias Path, however, can otherwise
  * continue walking its OLD ancestry after the canonical edge changes.
@@ -2024,10 +2053,8 @@ static int alias_mutation_prepare(const struct nas_vfs_path *parent,
 }
 static void alias_mutation_publish(const struct nas_vfs_path *parent,const char *name) {
     for(struct nas_vfs_dentry *d=dentry_live;d;d=d->next)
-        if(alias_mirrors_edge(d,parent,name)) {
-            dentry_detach(d);
-            d->alias_edge_detached=true;
-        }
+        if(alias_mirrors_edge(d,parent,name))
+            dentry_invalidate_namespace(d);
 }
 /* Mountpoints and ancestor directories containing mounted children must
  * never be mutated behind an active attachment.  The test is against the
@@ -2071,6 +2098,18 @@ static bool ancestor_of_mounted_child(const struct nas_vfs_path *path) {
         if(slot->used && !slot->private_attachment && slot->parent_path.dentry &&
            dentry_contains(path->dentry,slot->parent_path.dentry))
             return true;
+    }
+    return false;
+}
+/* A provider with a partial-failure contract cannot leave a mounted
+ * private tree attached to an edge that it may have to invalidate.
+ * Successful rename still uses the existing cover transaction elsewhere. */
+static bool rename_checked_has_private_cover(const struct nas_vfs_dentry *edge) {
+    for(unsigned i=0;i<mount_slots;i++) {
+        const struct mount_slot *s=mount_slot_at(i);
+        if(s->used && s->private_attachment && !s->private_disconnected &&
+           (dentry_contains(edge,s->covered_path.dentry) ||
+            dentry_contains(edge,s->parent_path.dentry)))return true;
     }
     return false;
 }
@@ -2326,12 +2365,16 @@ int nas_vfs_rename_child_with_intent(const struct nas_vfs_path *old_parent,
         rc=-EINVAL;goto finish;
     }
     if(!nas_vfs_can_write(&before)) {rc=-EROFS;goto finish;}
-    if(!before.filesystem->rename) {rc=-EOPNOTSUPP;goto finish;}
+    if(!before.filesystem->rename && !before.filesystem->rename_checked) {
+        rc=-EOPNOTSUPP;goto finish;
+    }
     if(old_parent->dentry==new_parent->dentry &&
        !strcmp(old_name,new_name) && flags<=1U) {
         rc=flags==1U ? -EEXIST : 0;
         goto finish;
     }
+    if(before.filesystem->rename_checked &&
+       rename_checked_has_private_cover(source.dentry)) {rc=-EBUSY;goto finish;}
     bool old_mirrors=false,new_mirrors=false;
     rc=alias_mutation_prepare(old_parent,old_name,source.dentry,&old_mirrors);
     if(rc)goto finish;
@@ -2353,6 +2396,8 @@ int nas_vfs_rename_child_with_intent(const struct nas_vfs_path *old_parent,
             if(dropped && !rc)rc=dropped;
             goto finish;
         }
+        if(!rc && before.filesystem->rename_checked &&
+           rename_checked_has_private_cover(target.dentry))rc=-EBUSY;
         if(!rc && flags!=2ULL && !private_cover_detachable(target.dentry))
             rc=-EBUSY;
         if(!rc)rc=alias_mutation_prepare(new_parent,new_name,target.dentry,&new_mirrors);
@@ -2405,7 +2450,14 @@ int nas_vfs_rename_child_with_intent(const struct nas_vfs_path *old_parent,
                                old_parent->dentry,new_parent->dentry,
                                old_name,new_name);
     else rc=0;
-    if(!rc)rc=before.filesystem->rename(&before,old_name,&after,new_name,flags);
+    unsigned invalidated=0;
+    if(!rc) {
+        if(before.filesystem->rename_checked)
+            rc=before.filesystem->rename_checked(&before,old_name,&after,
+                                                 new_name,flags,&invalidated);
+        else
+            rc=before.filesystem->rename(&before,old_name,&after,new_name,flags);
+    }
     if(!rc) {
         if(old_mirrors)alias_mutation_publish(old_parent,old_name);
         if(new_mirrors)alias_mutation_publish(new_parent,new_name);
@@ -2432,6 +2484,16 @@ int nas_vfs_rename_child_with_intent(const struct nas_vfs_path *old_parent,
             }
         }
     } else {
+        /* There was no successful rename to publish. Retire only the
+         * pre-call edges invalidated by the provider's error outcome. */
+        if(invalidated&NAS_VFS_RENAME_INVALIDATE_SOURCE) {
+            if(old_mirrors)alias_mutation_publish(old_parent,old_name);
+            dentry_invalidate_namespace(source.dentry);
+        }
+        if(invalidated&NAS_VFS_RENAME_INVALIDATE_TARGET) {
+            if(new_mirrors)alias_mutation_publish(new_parent,new_name);
+            dentry_invalidate_namespace(target.dentry);
+        }
         cover_moves_discard(&moves);
         if(exchange_refs) {
             (void)dentry_put(old_parent->dentry);
@@ -2655,7 +2717,7 @@ int nas_vfs_path_read_dir(const struct nas_vfs_path *path,
     int rc=nas_vfs_path_node(path,&node);
     if(rc)return rc;
     for(const struct nas_vfs_dentry *d=path->dentry;d;d=d->parent)
-        if(d->alias_edge_detached)return -ENOENT;
+        if(d->namespace_edge_invalidated)return -ENOENT;
     return read_dir_in_view(path->view,path->dentry,&node,cursor,entries,maximum);
 }
 /* Authorization for an already validated inode. Keep attachment and
@@ -3199,6 +3261,10 @@ int nas_vfs_mount_view_hide_leaf(struct nas_vfs_mount_view *view,
         const struct nas_fs_node *parent=mount_parent_inode(view->members[i].slot);
         if(parent && parent->mount==node.mount && parent->mount_id==id)
             return -EBUSY;
+        const struct mount_slot *member=view->members[i].slot;
+        if(member->alias_source.dentry && !member->superblock.type->read_only &&
+           dentry_contains(root->dentry,member->alias_source.dentry))
+            return -EBUSY;
     }
     /* Commit under the same single-CPU, process-context VFS invariant as
      * capture. Change exactly one membership lease, not global attachment
@@ -3217,6 +3283,7 @@ int nas_vfs_mount_view_hide_leaf(struct nas_vfs_mount_view *view,
 static int private_attach_check_view(const struct nas_vfs_mount_view *view,
                                      const struct nas_vfs_dentry *target) {
     const struct nas_vfs_dentry *parent=target->parent;
+    if(mutable_alias_mount_busy(parent,target))return -EBUSY;
     bool parent_visible=false;
     unsigned cursor=0;
     const struct mount_slot *visible;
@@ -3278,6 +3345,7 @@ static int register_private(struct nas_vfs_mount_view *view,
     if(!parent)return -EBUSY;
     if(covered.mount!=parent->node.mount ||
        covered.mount_id!=parent->node.mount_id)return -EOPNOTSUPP;
+    if(mutable_alias_mount_busy(parent,target->dentry))return -EBUSY;
     /* For mutable providers, an exact cover may be moved or disconnected
      * by another view. Admit only real provider operations that preserve
      * each pinned directory through rewrite/removal. An ordinary RO
@@ -3374,9 +3442,14 @@ static int register_private(struct nas_vfs_mount_view *view,
         .covered_path={.dentry=target->dentry,.mount=covered.mount,
                        .mount_id=covered.mount_id}
     };
-    if(alias)slot->alias_source=(struct nas_vfs_path){
-        .dentry=alias->dentry,.mount=alias->mount,.mount_id=alias->mount_id
-    };
+    if(alias) {
+        slot->alias_source=(struct nas_vfs_path){
+            .dentry=alias->dentry,.mount=alias->mount,.mount_id=alias->mount_id
+        };
+        /* Canonical RO is live and distinct from this permanent alias
+         * restriction. An otherwise writable backing stays writable. */
+        slot->superblock.attachment_read_only=true;
+    }
     memcpy(slot->path,path,strlen(path)+1);
     memcpy(slot->covered_name,target->dentry->name,strlen(target->dentry->name)+1);
     memcpy(slot->source_label,source,strlen(source)+1);
@@ -3398,7 +3471,7 @@ int nas_vfs_mount_view_register_private(struct nas_vfs_mount_view *view,
 }
 /* Derive '/' inside an exact provider instance, never from the
  * visible mount spelling. All ancestors remain pinned through source. */
-static int immutable_provider_path(const struct nas_vfs_path *source,
+static int alias_provider_path(const struct nas_vfs_path *source,
                     char *relative,size_t capacity,
                     const struct nas_vfs_dentry **anchor) {
     if(!source || !source->dentry || !relative || capacity<2)return -EINVAL;
@@ -3427,9 +3500,11 @@ static int immutable_provider_path(const struct nas_vfs_path *source,
     }
     return 0;
 }
-static int alias_immutable(struct nas_vfs_mount_view *view,
+enum alias_source_kind { ALIAS_IMMUTABLE_ROOT,ALIAS_IMMUTABLE_SUBTREE,ALIAS_MUTABLE_SUBTREE };
+static int alias_readonly(struct nas_vfs_mount_view *view,
                 const struct nas_vfs_path *source,const struct nas_vfs_path *target,
-                const struct nas_vfs_mount *receipt,uint64_t *id,bool root_only) {
+                const struct nas_vfs_mount *receipt,uint64_t *id,
+                enum alias_source_kind kind) {
     if(!id)return -EINVAL;
     *id=0;
     if(!view || !source || !target || !source->dentry || !target->dentry ||
@@ -3441,10 +3516,23 @@ static int alias_immutable(struct nas_vfs_mount_view *view,
     rc=nas_vfs_path_node(target,&dst);
     if(rc)return rc;
     if(!src.is_dir || !dst.is_dir)return -ENOTDIR;
-    /* Neither immutable namei nor target-underlay proof may park and
+    /* Only guarded canonical operations on an explicitly synchronous
+     * capability source may alter projected edges. The cover still needs
+     * an intrinsically immutable provider; no shared writable underlay
+     * or a mount-on-itself isolation transaction is accepted here. */
+    if(!dst.filesystem->read_only)return -EOPNOTSUPP;
+    if(kind==ALIAS_MUTABLE_SUBTREE) {
+        const struct nas_vfs_type *type=src.filesystem;
+        if(type->read_only || !type->coherent_readonly_alias_source ||
+           !type->unlink || !type->rename || type->follow_magic ||
+           !type->rename_replace_open_safe ||
+           (!type->unlink_open_safe &&
+            (!type->unlink_open_dir_safe || !type->unlink_open_file_safe)))
+            return -EOPNOTSUPP;
+    } else if(!src.filesystem->read_only || !src.filesystem->immutable_directory_tree)
+        return -EOPNOTSUPP;
+    /* Neither exact source namei nor target-underlay proof may park and
      * allow another task to change this view before publication. */
-    if(!src.filesystem->read_only || !src.filesystem->immutable_directory_tree ||
-       !dst.filesystem->read_only)return -EOPNOTSUPP;
     for(const struct nas_vfs_dentry *d=source->dentry;d;d=d->parent)
         if(d->node.mount->worker_io)return -EOPNOTSUPP;
     for(const struct nas_vfs_dentry *d=target->dentry;d;d=d->parent)
@@ -3457,10 +3545,10 @@ static int alias_immutable(struct nas_vfs_mount_view *view,
     if(rc)return rc;
     const struct nas_vfs_dentry *anchor=NULL;
     char relative[sizeof(((struct nas_vfs_mount_snapshot *)0)->root)];
-    rc=immutable_provider_path(source,relative,sizeof(relative),&anchor);
+    rc=alias_provider_path(source,relative,sizeof(relative),&anchor);
     if(rc)return rc;
     if(!root.is_dir || !anchor->node.is_dir || anchor->node.ino!=root.ino ||
-       anchor->node.inode!=root.inode || (root_only && source->dentry!=anchor))
+       anchor->node.inode!=root.inode || (kind==ALIAS_IMMUTABLE_ROOT && source->dentry!=anchor))
         return -EOPNOTSUPP;
     if(dentry_contains(source->dentry,target->dentry) ||
        dentry_contains(target->dentry,source->dentry))return -EINVAL;
@@ -3492,12 +3580,17 @@ static int alias_immutable(struct nas_vfs_mount_view *view,
 int nas_vfs_mount_view_alias_immutable_root(struct nas_vfs_mount_view *view,
                 const struct nas_vfs_path *source,const struct nas_vfs_path *target,
                 const struct nas_vfs_mount *receipt,uint64_t *id) {
-    return alias_immutable(view,source,target,receipt,id,true);
+    return alias_readonly(view,source,target,receipt,id,ALIAS_IMMUTABLE_ROOT);
 }
 int nas_vfs_mount_view_alias_immutable_subtree(struct nas_vfs_mount_view *view,
                 const struct nas_vfs_path *source,const struct nas_vfs_path *target,
                 const struct nas_vfs_mount *receipt,uint64_t *id) {
-    return alias_immutable(view,source,target,receipt,id,false);
+    return alias_readonly(view,source,target,receipt,id,ALIAS_IMMUTABLE_SUBTREE);
+}
+int nas_vfs_mount_view_alias_mutable_readonly_subtree(struct nas_vfs_mount_view *view,
+                const struct nas_vfs_path *source,const struct nas_vfs_path *target,
+                const struct nas_vfs_mount *receipt,uint64_t *id) {
+    return alias_readonly(view,source,target,receipt,id,ALIAS_MUTABLE_SUBTREE);
 }
 
 

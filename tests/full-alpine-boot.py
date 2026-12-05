@@ -23,6 +23,11 @@ if host_display not in ("sdl", "gtk") or (host_display != "sdl" and not (
         host_display_ab and fast_desktop and accel == "kvm")):
     raise SystemExit("Unsupported Alpine host frontend control")
 display_arg = {"sdl": "sdl,gl=on", "gtk": "gtk,gl=on,show-menubar=off"}[host_display]
+components_audit = os.environ.get("NAS_ALPINE_XFCE_COMPONENTS_AUDIT") == "1"
+if components_audit and not (fast_desktop and host_display == "sdl" and
+                             os.environ.get("NAS_ALPINE_XFWM_SOURCE_AB") == "fix"):
+    raise SystemExit("panel/background audit requires the exact rebuilt XFWM/SDL lane")
+
 xfwm_staged_sha = os.environ.get("NAS_ALPINE_XFWM_STAGED_SHA")
 if xfwm_staged_sha:
     import re
@@ -541,6 +546,23 @@ with log.open("w") as output:
                         'test -n "$pid" && test "$(cat /proc/$pid/comm)" = elogind && '
                         "echo ALPINE_ELOGIND_REAL_LOGIN1_OWNER_PID=$pid",
                         "ALPINE_REAL_LOGIN1_OWNER", 25, required=False)
+                if components_audit:
+                    # A managed Thunar window isn't evidence of panel or
+                    # background. Assess additional mapped regions against
+                    # the actual SDL client, after all original pixel gates.
+                    run(x11_probe + " --desktop-components'",
+                        "STOCK_XFCE_COMPONENT_REGIONS", 45)
+                    output.flush()
+                    desktop_client = work / f"{phase}-sdl-visible-components.xwd"
+                    observer = import_module("full-alpine-qmp-frame")
+                    try:
+                        observer.capture_sdl_window(desktop_client)
+                        subprocess.run(
+                            [sys.executable, "tests/full-alpine-x11-pixel-probe.py",
+                             "--desktop-components-host", str(log), str(desktop_client)],
+                            check=True, timeout=20)
+                    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                        raise RuntimeError(f"no proof of visible XFCE panel and background: {exc}") from exc
                 if xfwm_compositor == "off":
                     # Keep normal WM and pixel acceptance. Additionally
                     # disqualify this control if a compositor did register.

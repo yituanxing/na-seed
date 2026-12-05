@@ -88,6 +88,8 @@ jobs:
         run: |
           cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -I kernel tests/vfs-mount-view-namei-contract.c -o /tmp/naseed-vfs-mount-namei
           /tmp/naseed-vfs-mount-namei
+      - name: Verify real lwext4 rename errors preserve exact path ownership
+        run: sh tests/lwext4-rename-reconcile-contract.sh
       - name: Check exact Dentry mutation across mount identities
         run: |
           cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -I kernel tests/vfs-dentry-mutation-contract.c -o /tmp/naseed-vfs-exact-edges

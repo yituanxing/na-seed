@@ -1018,9 +1018,24 @@ static int ext_unlink_path(const struct nas_fs_node *parent,const char *name,uin
  * worked around in user BusyBox or by changing the vendor. This VFS is
  * currently single-CPU; a staged victim can be rolled back if source
  * rename fails, and a pinned LAST-link victim remains a live orphan. */
+/* Read the live upstream namespace, not a VFS Dentry or a cached
+ * readdir cursor. Only exact identity (or a confirmed miss) is unchanged. */
+static bool ext_name_is(const char *path,uint32_t expected) {
+    struct ext4_inode raw;
+    uint32_t actual=0;
+    int rc=ext4_raw_inode_fill(path,&actual,&raw);
+    return expected ? !rc && actual==expected : rc==ENOENT;
+}
+static int ext_rename_error(const char *from,uint32_t source,const char *to,
+                            uint32_t victim,int error,unsigned *invalidated) {
+    if(!ext_name_is(from,source))*invalidated|=NAS_VFS_RENAME_INVALIDATE_SOURCE;
+    if(!ext_name_is(to,victim))*invalidated|=NAS_VFS_RENAME_INVALIDATE_TARGET;
+    return *invalidated ? -EIO : error;
+}
 static int ext_rename_path(const struct nas_fs_node *old_parent,const char *old_name,
                             const struct nas_fs_node *new_parent,const char *new_name,
-                            uint64_t flags) {
+                            uint64_t flags,unsigned *invalidated) {
+    *invalidated=0;
     if(flags&~1ULL)return -EINVAL; /* Linux RENAME_NOREPLACE only */
     if(!old_parent || !new_parent || old_parent->mount!=new_parent->mount)
         return -EXDEV;
@@ -1047,7 +1062,7 @@ static int ext_rename_path(const struct nas_fs_node *old_parent,const char *old_
             ext_note_renamed_directories(old_parent,new_parent);
             ext_note_inode_change(ctx,source);
         }
-        return rc;
+        return rc ? ext_rename_error(from,source,to,0,rc,invalidated) : 0;
     }
     if(rc)return -rc;
     if(!victim)return -EIO;
@@ -1074,23 +1089,26 @@ static int ext_rename_path(const struct nas_fs_node *old_parent,const char *old_
         defer=nas_vfs_node_has_lease(&node);
     }
     rc=ext_stage_orphan(ctx,to,victim,is_dir);
-    if(rc)return rc;
+    if(rc)return ext_rename_error(from,source,to,victim,rc,invalidated);
     uint32_t serial=ctx->orphan_serial;
     char hidden[256];
     rc=ext_orphan_path(ctx,victim,serial,is_dir,hidden);
-    if(rc)return rc; /* already preflighted by ext_stage_orphan */
+    if(rc)return ext_rename_error(from,source,to,victim,rc,invalidated);
     rc=ext_move_staged(from,to,is_dir);
     if(rc) {
-        /* Keep old destination data safe even if source rename fails.
-         * A failed rollback is a real EIO, not a silent successful rename. */
-        int undo=ext_move_staged(hidden,to,is_dir);
-        if(!undo) {
+        /* A negative upstream errno does not prove that the source
+         * move had no side effects. Never roll back over a live or
+         * unreadable destination. Verify the resulting public edges
+         * independently and keep the hidden victim until last unpin. */
+        if(ext_name_is(to,0) && ext_name_is(hidden,victim))
+            (void)ext_move_staged(hidden,to,is_dir);
+        if(ext_name_is(to,victim) && ext_name_is(hidden,0)) {
             for(unsigned i=0;i<NAS_LWEXT4_ORPHAN_LIMIT;i++)
                 if(ctx->orphans[i].used && ctx->orphans[i].ino==victim &&
                    ctx->orphans[i].serial==serial)
                     ctx->orphans[i].used=false;
         }
-        return undo ? -EIO : -rc;
+        return ext_rename_error(from,source,to,victim,rc,invalidated);
     }
     if(!defer) {
         rc=ext_remove_staged(hidden,is_dir);
@@ -1343,7 +1361,7 @@ static const struct nas_vfs_type ext_type={
     .chmod=ext_chmod_inode,.chown=ext_chown_inode,.utimens=ext_utimens_inode,
     .create=ext_create_path,.mkdir=ext_mkdir_path,
     .mknod=ext_mknod_path,
-    .unlink=ext_unlink_path,.rename=ext_rename_path,
+    .unlink=ext_unlink_path,.rename_checked=ext_rename_path,
     .link=ext_link_path,.symlink=ext_symlink_path,
     .unlink_open_file_safe=true,
     .unlink_open_dir_safe=true,
