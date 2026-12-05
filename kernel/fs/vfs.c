@@ -318,6 +318,19 @@ static const struct mount_slot *next_visible_attachment(
     }
     return NULL;
 }
+static bool private_write_target(const struct nas_vfs_mount_view *view,
+                                  const struct nas_fs_node *node) {
+    if(!view)return false;
+    unsigned cursor=0;
+    const struct mount_slot *slot;
+    while((slot=next_visible_attachment(view,&cursor))) {
+        if(!slot->private_attachment || slot->superblock.read_only ||
+           slot->superblock.type->read_only)continue;
+        if(!node || (&slot->superblock==node->mount &&
+                     slot->device_id==node->mount_id))return true;
+    }
+    return false;
+}
 /* Heap allocation is only needed after all static slots have owners.
  * Keep allocated chunks for reuse so stale borrowed pointers can be
  * recognized without ever dereferencing freed mount metadata. */
@@ -1573,7 +1586,7 @@ static bool ancestor_of_mounted_child(const struct nas_vfs_path *path) {
 }
 static int child_parent_node_access(const struct nas_vfs_path *parent,
                                     const char *name,struct nas_fs_node *node,
-                                    bool mutate) {
+                                    bool mutate,bool scoped_private) {
     if(!parent || !name || !name[0] || strchr(name,'/') ||
        !strcmp(name,".") || !strcmp(name,".."))return -EINVAL;
     if(strlen(name)>=256)return -ENAMETOOLONG;
@@ -1581,18 +1594,19 @@ static int child_parent_node_access(const struct nas_vfs_path *parent,
      * but no mutation may create unreachable descendants through it. */
     for(struct nas_vfs_dentry *d=parent->dentry;d;d=d->parent)
         if(d->detached)return -ENOENT;
-    /* Explicit captured-view Paths only support read traversal for now.
-     * In particular a hardlink cannot mix a captured source and live target. */
-    if(parent->view)return -EOPNOTSUPP;
+    if(parent->view && !scoped_private)return -EOPNOTSUPP;
     int rc=nas_vfs_path_node(parent,node);
     if(rc)return rc;
     if(!node->is_dir)return -ENOTDIR;
+    /* No writes through an explicit view to inherited providers. Only
+     * operations opting into the private regular/dir contract come here. */
+    if(parent->view && !private_write_target(parent->view,node))return -EROFS;
     return nas_dac_mode(node,mutate ? (NAS_DAC_WRITE|NAS_DAC_SEARCH) :
                                       NAS_DAC_SEARCH);
 }
 static int child_parent_node(const struct nas_vfs_path *parent,
                              const char *name,struct nas_fs_node *node) {
-    return child_parent_node_access(parent,name,node,true);
+    return child_parent_node_access(parent,name,node,true,false);
 }
 /* Nonroot files must not stay root-owned in ext4/tmpfs. Inode metadata
  * publication follows successful persistent owner assignment only. */
@@ -1629,8 +1643,9 @@ static int child_exists(const struct nas_vfs_path *parent,
  * is the authority. Never fall back to an absolute path or create under a
  * detached parent, even if a backend would otherwise accept the name. */
 static int child_creation_begin(const struct nas_vfs_path *parent,
-                                const char *name,struct nas_fs_node *owner) {
-    int rc=child_parent_node(parent,name,owner);
+                                const char *name,struct nas_fs_node *owner,
+                                bool scoped_private) {
+    int rc=child_parent_node_access(parent,name,owner,true,scoped_private);
     if(rc)return rc;
     struct nas_vfs_path existing={0};
     rc=child_exists(parent,name,&existing);
@@ -1646,7 +1661,7 @@ static int create_simple_child(const struct nas_vfs_path *parent,
                                const char *name,uint64_t mode,
                                const char *target,enum child_creation_kind kind) {
     struct nas_fs_node owner;
-    int rc=child_creation_begin(parent,name,&owner);
+    int rc=child_creation_begin(parent,name,&owner,kind!=CHILD_SYMLINK);
     if(rc)return rc;
     if(kind==CHILD_REGULAR)
         rc=owner.filesystem->create ?
@@ -1682,7 +1697,7 @@ int nas_vfs_mknod_child(const struct nas_vfs_path *parent,
     if(special_type!=0140000ULL && special_type!=0010000ULL)
         return -EOPNOTSUPP;
     struct nas_fs_node owner;
-    int rc=child_creation_begin(parent,leaf,&owner);
+    int rc=child_creation_begin(parent,leaf,&owner,false);
     if(rc)return rc;
     if(!owner.filesystem->mknod)return -EOPNOTSUPP;
     /* Reserve every allocation and the parent reference before the backend
@@ -1916,7 +1931,7 @@ int nas_vfs_link_child(const struct nas_vfs_path *old_parent,
                        const struct nas_vfs_path *new_parent,
                        const char *new_name) {
     struct nas_fs_node before,after;
-    int rc=child_parent_node_access(old_parent,old_name,&before,false);
+    int rc=child_parent_node_access(old_parent,old_name,&before,false,false);
     if(rc)return rc;
     rc=child_parent_node(new_parent,new_name,&after);
     if(rc)return rc;
@@ -2135,10 +2150,10 @@ int nas_vfs_open_path_in_view(struct nas_vfs_mount_view *view,
     *owned=(struct nas_fs_node){0};
     if(owned_path)*owned_path=(struct nas_vfs_path){0};
     if(options->access>2)return -EINVAL;
-    /* A captured topology is not a writable mount namespace. Reject
-     * these before namei, including the legacy negative-final path. */
-    if(view && (options->access || options->create || options->truncate))
-        return -EROFS;
+    bool write_intent=options->access || options->create || options->truncate;
+    /* A capture alone is never writable. If there is a private writable
+     * instance, check the final inode or negative-final parent below. */
+    if(view && write_intent && !private_write_target(view,NULL))return -EROFS;
     bool follow=options->follow_final &&
                 !(options->create && options->exclusive);
     struct nas_vfs_path target_path={0};
@@ -2152,20 +2167,25 @@ int nas_vfs_open_path_in_view(struct nas_vfs_mount_view *view,
         if(!free_inode_lease_slot())return -ENOMEM;
         struct nas_vfs_path parent={0};
         char leaf[256];
-        rc=nas_fs_resolve_create_parent_at(start,root_clamp,path,
-                                            &parent,leaf);
+        rc=nas_fs_resolve_create_parent_in_view(view,start,root_clamp,path,
+                                                 &parent,leaf);
         if(rc)return rc;
         struct nas_fs_node owner;
-        rc=child_parent_node(&parent,leaf,&owner);
+        rc=child_parent_node_access(&parent,leaf,&owner,true,true);
         if(!rc && !nas_vfs_can_write(&owner))rc=-EROFS;
         if(!rc && !owner.filesystem->create)rc=-EOPNOTSUPP;
         if(!rc && parent.dentry->refs==UINT32_MAX)rc=-EMFILE;
         /* Reserve the exact positive Dentry allocation BEFORE publishing
          * O_CREAT. The common heap cannot fail this acquire after create. */
         struct nas_vfs_dentry *reserved=NULL;
+        struct nas_vfs_mount_view *reserved_view=NULL;
         if(!rc) {
             reserved=nas_heap_calloc(1,sizeof(*reserved));
             if(!reserved)rc=-ENOMEM;
+        }
+        if(!rc && view) {
+            rc=nas_vfs_mount_view_get(view);
+            if(!rc)reserved_view=view;
         }
         if(!rc)rc=nas_vfs_create_child(&parent,leaf,options->create_mode);
         if(!rc) {
@@ -2180,7 +2200,10 @@ int nas_vfs_open_path_in_view(struct nas_vfs_mount_view *view,
                                          reserved,&entry);
                 if(!rc) {
                     target_path=(struct nas_vfs_path){.mount=new_node.mount,
-                                .mount_id=new_node.mount_id,.dentry=entry};
+                                .mount_id=new_node.mount_id,.dentry=entry,
+                                .view=reserved_view};
+                    reserved_view=NULL;
+                    if(entry!=reserved)(void)nas_heap_free(reserved);
                     reserved=NULL;
                     created=true;
                 }
@@ -2193,6 +2216,7 @@ int nas_vfs_open_path_in_view(struct nas_vfs_mount_view *view,
             }
         }
         if(reserved)(void)nas_heap_free(reserved);
+        nas_vfs_mount_view_put(reserved_view);
         int parent_drop=nas_vfs_path_put(&parent);
         if(parent_drop && !rc)rc=parent_drop;
         if(rc) {
@@ -2203,6 +2227,7 @@ int nas_vfs_open_path_in_view(struct nas_vfs_mount_view *view,
     if(!created && options->create && options->exclusive)rc=-EEXIST;
     struct nas_fs_node node={0};
     if(!rc)rc=nas_vfs_path_node(&target_path,&node);
+    if(!rc && view && write_intent && !private_write_target(view,&node))rc=-EROFS;
     if(!rc && options->directory_only && !node.is_dir)rc=-ENOTDIR;
     if(!rc && view && !options->path_only && !node.is_dir &&
        !node.is_symlink && (node.mode&0170000U)!=0100000U)rc=-EOPNOTSUPP;
@@ -2626,9 +2651,13 @@ int nas_vfs_mount_view_register_private(struct nas_vfs_mount_view *view,
     if(!view || !target || !target->dentry || !registration ||
        !registration->type || !registration->type->root ||
        !registration->type->lookup_child || !registration->type->name ||
-       !registration->read_only || registration->permanent ||
+       registration->permanent ||
        registration->fallback_on_miss || registration->allow_missing_mountpoint ||
        registration->worker_io)return -EINVAL;
+    if(!registration->read_only &&
+       (registration->type->read_only || !registration->type->create ||
+        !registration->type->write_at || !registration->type->resize))
+        return -EOPNOTSUPP;
     if(target->view!=view)return -EXDEV;
     struct nas_fs_node covered;
     int rc=nas_vfs_path_node(target,&covered);

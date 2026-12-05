@@ -8,6 +8,7 @@
 
 static unsigned allocated,freed,erased;
 static bool fail_alloc;
+static bool permit_resize_invalidate;
 static struct nas_vfs_dentry covered_parent;
 struct nas_task *nas_current_task;
 static struct nas_vfs_path magic_target;
@@ -111,7 +112,7 @@ void nas_inotify_emit_child(const struct nas_fs_node *parent,const char *name,
 void nas_vm_invalidate_file(const struct nas_fs_node *node,uint64_t new_size) {
     (void)node;
     (void)new_size;
-    assert(0); /* captured view never truncates */
+    assert(permit_resize_invalidate); /* inherited views never truncate */
 }
 static struct mount_slot *fixture(unsigned index,uint64_t id,
                                  const struct nas_vfs_mount *registration) {

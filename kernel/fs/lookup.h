@@ -77,4 +77,10 @@ int nas_fs_resolve_create_parent_at(const struct nas_vfs_path *start,
                                     const char *path,
                                     struct nas_vfs_path *parent,
                                     char leaf[256]);
+int nas_fs_resolve_create_parent_in_view(struct nas_vfs_mount_view *view,
+                                    const struct nas_vfs_path *start,
+                                    const struct nas_vfs_path *root_clamp,
+                                    const char *path,
+                                    struct nas_vfs_path *parent,
+                                    char leaf[256]);
 #endif

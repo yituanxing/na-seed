@@ -8,20 +8,37 @@
 #include "../kernel/fs/vfs_providers.c"
 #undef nas_vfs_register_default_mounts
 #undef nas_vfs_register_pseudo_mounts
+#include "../kernel/fs/file_io.c"
 
 static _Alignas(4096) uint8_t pages[16][4096];
-static unsigned page_used;
+static unsigned refs[16];
+struct nas_open_file nas_open_files[NAS_OPEN_FILE_LIMIT];
 void nas_arch_halt(void) {abort();}
 uint64_t nas_hhdm_offset(void) {return (uintptr_t)pages-4096;}
-uint64_t nas_free_frames(void) {return 16-page_used;}
+uint64_t nas_free_frames(void) {
+    unsigned free_pages=0;
+    for(unsigned i=0;i<16;i++)if(!refs[i])free_pages++;
+    return free_pages;
+}
 uint64_t nas_managed_frames(void) {return 16;}
 uint64_t nas_frame_alloc(void) {
-    assert(page_used<16);
-    return (++page_used)*4096U;
+    for(unsigned i=0;i<16;i++)if(!refs[i]) {
+        refs[i]=1;
+        return (i+1)*4096U;
+    }
+    return 0;
 }
-bool nas_frame_put(uint64_t p) {assert(p && p<=page_used*4096U);return true;}
-bool nas_frame_get(uint64_t p) {assert(p && p<=page_used*4096U);return true;}
-uint32_t nas_frame_refs(uint64_t p) {return p && p<=page_used*4096U ? 1 : 0;}
+uint32_t nas_frame_refs(uint64_t p) {
+    assert(p && p%4096U==0 && p<=16*4096U);return refs[p/4096U-1];
+}
+bool nas_frame_put(uint64_t p) {
+    if(!nas_frame_refs(p))return false;
+    --refs[p/4096U-1];return true;
+}
+bool nas_frame_get(uint64_t p) {
+    if(!nas_frame_refs(p))return false;
+    ++refs[p/4096U-1];return true;
+}
 bool nas_time_realtime_ns(uint64_t *now) {*now=1;return true;}
 uint64_t nas_arch_monotonic_ns(void) {return 1;}
 
@@ -38,7 +55,7 @@ int main(void) {
     assert(nas_vfs_register_mount(&nested_leaf)==0);
     assert(nas_vfs_mount_view_capture(&a)==0);
     assert(nas_fs_lookup_path_in_view(a,NULL,NULL,"/child",true,&blocked)==0);
-    assert(nas_vfs_mount_private_tmpfs(a,&blocked,0700,1,2,&reject)==-EBUSY &&
+    assert(nas_vfs_mount_private_tmpfs(a,&blocked,0700,false,1,2,&reject)==-EBUSY &&
            !reject);
     assert(nas_vfs_path_put(&blocked)==0);
     nas_vfs_mount_view_put(a);
@@ -49,10 +66,10 @@ int main(void) {
     assert(nas_fs_lookup_path_in_view(a,NULL,NULL,"/child",true,&da)==0);
     assert(nas_fs_lookup_path_in_view(b,NULL,NULL,"/child",true,&db)==0);
     uint64_t one=0,two=0;
-    assert(nas_vfs_mount_private_tmpfs(a,&db,0700,1,2,&reject)==-EXDEV && !reject);
-    assert(nas_vfs_mount_private_tmpfs(a,&da,0700,1,2,&one)==0 && one);
-    assert(nas_vfs_mount_private_tmpfs(a,&da,0700,1,2,&reject)==-EEXIST && !reject);
-    assert(nas_vfs_mount_private_tmpfs(b,&db,0755,3,5,&two)==0 && two!=one);
+    assert(nas_vfs_mount_private_tmpfs(a,&db,0700,false,4,7,&reject)==-EXDEV && !reject);
+    assert(nas_vfs_mount_private_tmpfs(a,&da,0700,false,4,7,&one)==0 && one);
+    assert(nas_vfs_mount_private_tmpfs(a,&da,0700,false,4,7,&reject)==-EEXIST && !reject);
+    assert(nas_vfs_mount_private_tmpfs(b,&db,0755,true,3,5,&two)==0 && two!=one);
     assert(nas_fs_lookup_path_in_view(a,NULL,NULL,"/child",true,&la)==0);
     assert(nas_fs_lookup_path_in_view(b,NULL,NULL,"/child",true,&lb)==0);
     assert(la.mount_id==one && lb.mount_id==two);
@@ -67,7 +84,7 @@ int main(void) {
     struct nas_fs_node na={0},nb={0};
     struct nas_vfs_statfs sa,sb;
     assert(nas_vfs_path_node(&la,&na)==0 && nas_vfs_path_node(&lb,&nb)==0);
-    assert(na.inode!=nb.inode && !nas_vfs_can_write(&na));
+    assert(na.inode!=nb.inode && nas_vfs_can_write(&na) && !nas_vfs_can_write(&nb));
     struct nas_vfs_path listing={0};
     struct nas_vfs_dirent entries[4]={0};
     assert(nas_vfs_path_root_in_view(a,&listing)==0);
@@ -79,7 +96,7 @@ int main(void) {
     assert(nas_vfs_path_put(&listing)==0);
     assert(nas_vfs_path_read_dir(&la,0,entries,4)==2); /* real empty tmpfs */
     assert(nas_vfs_statfs(&na,&sa)==0 && nas_vfs_statfs(&nb,&sb)==0);
-    assert(sa.blocks==1 && sb.blocks==3 && sa.files==2 && sb.files==5);
+    assert(sa.blocks==4 && sb.blocks==3 && sa.files==7 && sb.files==5);
     assert(nas_vfs_mount_view_hide_leaf(a,&la)==-EBUSY);
     const struct nas_vfs_mount *token=NULL;
     assert(nas_vfs_mount_root_registration(&na,&token)==0);
@@ -90,12 +107,74 @@ int main(void) {
     /* memfd selection never falls back to an unrelated private mount. */
     assert(nas_vfs_create_anonymous_tmpfs(0600,&transient)==-ENODEV);
 
+    const struct nas_vfs_open_options rw={
+        .follow_final=true,.create=true,.access=2,.create_mode=0644
+    };
+    struct nas_open_file *file=&nas_open_files[2];
+    assert(nas_vfs_open_path_in_view(a,NULL,NULL,"/no-global",&rw,
+                                      &file->vnode,&file->vpath)==-EROFS);
+    assert(nas_vfs_open_path_in_view(a,NULL,NULL,"/regular",&rw,
+                                      &file->vnode,&file->vpath)==-EROFS);
+    assert(nas_vfs_open_path_in_view(b,&lb,NULL,"no-write",&rw,
+                                      &file->vnode,&file->vpath)==-EROFS);
+    assert(nas_vfs_mkdir_child(&la,"nested",0700)==0);
+    assert(nas_vfs_mkdir_child(&da,"no-shared-write",0700)==-EROFS);
+    assert(nas_vfs_open_path_in_view(a,NULL,NULL,"/child/nested/data",&rw,
+                                      &file->vnode,&file->vpath)==0);
+    assert(file->vpath.view==a && file->vnode.mount_id==one);
+    const uint8_t value=0x76;
+    uint8_t got=0;
+    assert(nas_vfs_write_at(&file->vnode,0,&value,1)==1);
+    assert(nas_vfs_read_at(&file->vnode,0,&got,1)==1 && got==value);
+    struct nas_vfs_path should_miss={0};
+    assert(nas_fs_lookup_path_in_view(b,NULL,NULL,"/child/nested",true,&should_miss)
+           ==-ENOENT);
+    assert(nas_fs_lookup_path_in_view(c,NULL,NULL,"/child/nested",true,&should_miss)
+           ==-ENOENT);
+    assert(nas_fs_lookup_path_at(NULL,NULL,"/child/nested",true,&should_miss)==-ENOENT);
+    struct nas_vfs_open_options trunc=rw;
+    trunc.create=false;
+    trunc.truncate=true;
+    struct nas_open_file reopened={0};
+    permit_resize_invalidate=true;
+    assert(nas_vfs_open_path_in_view(a,NULL,NULL,"/child/nested/data",&trunc,
+                                  &reopened.vnode,&reopened.vpath)==0);
+    permit_resize_invalidate=false;
+    assert(nas_vfs_read_at(&file->vnode,0,&got,1)==0);
+    assert(nas_vfs_path_put(&reopened.vpath)==0 &&
+           nas_vfs_node_unpin(&reopened.vnode)==0);
+    assert(nas_vfs_write_at(&file->vnode,0,&value,1)==1);
+    assert(nas_vfs_statfs(&na,&sa)==0 && sa.free_files==4 && sa.free_blocks==3);
+    struct nas_fd_table fds={0};
+    struct nas_task task={.fds=&fds};
+    fds.entries[3]=(struct nas_fd_entry){.kind=FD_ARCHIVE,.slot=2};
+    file->refcount=1;
+    file->vnode_pinned=true;
+    file->status_flags=2;
+    nas_current_task=&task;
+    struct nas_mapped_file *mapping=NULL;
+    assert(nas_fs_mmap_pin(3,true,&mapping)==0);
+    nas_current_task=NULL;
+    assert(nas_fs_mmap_writable(mapping));
+    uint64_t mapped_page=0;
+    assert(nas_fs_mmap_page(mapping,0,&mapped_page)==0 && nas_frame_refs(mapped_page)==2);
+    assert(nas_fs_mmap_dirty(mapping)==0);
+    pages[mapped_page/4096U-1][0]=0x3c;
+    assert(nas_vfs_read_at(&file->vnode,0,&got,1)==1 && got==0x3c);
+    assert(nas_vfs_path_put(&file->vpath)==0 && nas_vfs_node_unpin(&file->vnode)==0);
+    *file=(struct nas_open_file){0};
+    struct nas_vfs_path nested_cwd={0};
+    assert(nas_fs_lookup_path_in_view(a,&la,NULL,"nested",true,&nested_cwd)==0);
     assert(nas_vfs_node_pin(&na)==0); /* independent inode / File owner */
     assert(nas_vfs_umount_private_tmpfs(one)==-EBUSY);
     assert(nas_vfs_path_put(&la)==0 && nas_vfs_path_put(&da)==0);
     nas_vfs_mount_view_put(a); /* registration independently retains it */
     assert(nas_vfs_umount_private_tmpfs(one)==-EBUSY);
     assert(nas_vfs_node_unpin(&na)==0);
+    assert(nas_vfs_path_put(&nested_cwd)==0);
+    assert(nas_vfs_umount_private_tmpfs(one)==-EBUSY); /* MAP_SHARED only */
+    assert(nas_frame_put(mapped_page)); /* retire resident user's PTE */
+    nas_fs_mmap_put(mapping);
     /* Inject the real destroy routine's invalid-root failure AFTER VFS
      * cleanup. Retrying must not touch an already-released view. */
     struct nas_tmp_file *owned_root=runtime_tmpfs[0].root;
@@ -107,9 +186,20 @@ int main(void) {
     assert(nas_vfs_statfs(&na,&sa)==-ENODEV);
     owned_root->is_mount_root=true;
     assert(nas_vfs_umount_private_tmpfs(one)==0);
+    assert(!nas_frame_refs(mapped_page)); /* populated tmpfs page reclaimed */
     assert(nas_vfs_umount_private_tmpfs(one)==-ENOENT);
     assert(nas_vfs_statfs(&na,&sa)==-ENODEV);
     assert(nas_vfs_statfs(&nb,&sb)==0 && sb.blocks==3);
+    uint64_t fresh=0;
+    struct nas_vfs_path fresh_root={0};
+    assert(nas_vfs_mount_private_tmpfs(c,&lc,0700,false,4,7,&fresh)==0 &&
+           fresh!=one && fresh!=two);
+    assert(nas_fs_lookup_path_in_view(c,NULL,NULL,"/child",true,&fresh_root)==0);
+    assert(fresh_root.mount==na.mount); /* same registry slot, new generation */
+    assert(nas_vfs_statfs(&na,&sa)==-ESTALE);
+    assert(nas_fs_lookup_path_in_view(c,&fresh_root,NULL,"nested",true,&should_miss)==-ENOENT);
+    assert(nas_vfs_path_put(&fresh_root)==0);
+    assert(nas_vfs_umount_private_tmpfs(fresh)==0);
     assert(nas_vfs_path_put(&lb)==0 && nas_vfs_path_put(&db)==0);
     nas_vfs_mount_view_put(b);
     assert(nas_vfs_umount_private_tmpfs(two)==0);

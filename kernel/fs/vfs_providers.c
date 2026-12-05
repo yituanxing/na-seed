@@ -552,7 +552,7 @@ int nas_vfs_mount_tmpfs(const char *target,const char *source,
                        strict_atime,false,NULL,NULL,NULL);
 }
 int nas_vfs_mount_private_tmpfs(struct nas_vfs_mount_view *view,
-                 const struct nas_vfs_path *target,uint32_t mode,
+                 const struct nas_vfs_path *target,uint32_t mode,bool read_only,
                  uint64_t max_pages,uint64_t max_inodes,uint64_t *receipt) {
     if(!receipt)return -EINVAL;
     *receipt=0;
@@ -561,7 +561,7 @@ int nas_vfs_mount_private_tmpfs(struct nas_vfs_mount_view *view,
     char path[256];
     int rc=nas_vfs_path_string(target,path);
     if(rc)return rc;
-    return mount_tmpfs(path,"tmpfs",mode,true,max_pages,max_inodes,
+    return mount_tmpfs(path,"tmpfs",mode,read_only,max_pages,max_inodes,
                        false,false,view,target,receipt);
 }
 static int detach_runtime_tmpfs(struct runtime_tmpfs *entry) {
@@ -587,8 +587,8 @@ int nas_vfs_umount_private_tmpfs(uint64_t receipt) {
              * including on a later provider-destroy retry. */
             entry->view=NULL;
         }
-        /* No Path/node references can remain; the mount was RO from its
-         * first publication. Its provider root/quota are receipt-owned. */
+        /* The provider root/quota and possibly populated subtree are
+         * receipt-owned; all Path, File, VMA and child mounts are gone. */
         int rc=tmp_destroy_mount_root(entry->root);
         if(rc)return rc;
         *entry=(struct runtime_tmpfs){0};

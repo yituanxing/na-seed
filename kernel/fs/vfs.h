@@ -270,7 +270,7 @@ void nas_vfs_mount_view_put(struct nas_vfs_mount_view *view);
  * their inode leases. No provider, read-only flag, or propagation is changed. */
 int nas_vfs_mount_view_hide_leaf(struct nas_vfs_mount_view *view,
                                  const struct nas_vfs_path *root);
-/* Paired internal provider registration. A private read-only attachment
+/* Paired internal provider registration. A private attachment
  * is anchored to a currently visible directory over immutable underlay;
  * it retains the view until exact-id unregister. No Linux ABI is exposed. */
 int nas_vfs_mount_view_register_private(struct nas_vfs_mount_view *view,
@@ -314,7 +314,7 @@ int nas_vfs_mount_tmpfs(const char *target,const char *source,
 /* The caller owns the returned nonzero receipt and must pair it with
  * detach. A busy detach preserves the receipt and all provider ownership. */
 int nas_vfs_mount_private_tmpfs(struct nas_vfs_mount_view *view,
-                 const struct nas_vfs_path *target,uint32_t mode,
+                 const struct nas_vfs_path *target,uint32_t mode,bool read_only,
                  uint64_t max_pages,uint64_t max_inodes,uint64_t *receipt);
 int nas_vfs_umount_private_tmpfs(uint64_t receipt);
 int nas_vfs_umount_tmpfs(const char *target);
@@ -418,10 +418,10 @@ int nas_vfs_open_path_at(const struct nas_vfs_path *start,
                          const struct nas_vfs_open_options *options,
                          struct nas_fs_node *owned,
                          struct nas_vfs_path *owned_path);
-/* Kernel-only read-only open for a captured view: the File must keep BOTH
+/* Kernel-only open for a captured view: the File must keep BOTH
  * returned owners (inode pin and Path/view), and release both on final close.
- * An explicit view permits O_PATH or existing regular/directory O_RDONLY;
- * a capture alone is not a mutable or security-isolated mount namespace. */
+ * Inherited mounts are read-only through this interface. Scoped regular
+ * creation, writes and truncation require a private writable attachment. */
 int nas_vfs_open_path_in_view(struct nas_vfs_mount_view *view,
                               const struct nas_vfs_path *start,
                               const struct nas_vfs_path *root_clamp,
