@@ -83,19 +83,20 @@ int main(void) {
     require("origin=0x0000000000000800 key=0x0000000000000880");
     require("cmdflags=0x0000000000000089 expect=0x0000000000000004");
     require("wake_attempts=1 moves=1 last_move_tid=252 queued=1");
-    require("peer_tid=251/state=3");
+    require("peer_tid=251/state=3/cpu_ms=0");
     require("peer_tid=253/state=4");
     assert(!strstr(logbuf,"peer_tid=300"));
     assert(!strstr(logbuf,"peer_tid=301"));
 
     logbuf[0]=0;
+    tasks[2].cpu_runtime_ns=805000000ULL;
     assert(nas_futex_wait_wake(&vm,0x880,1,2)==1);
     now=2250000000ULL;
     nas_futex_diag_finish(&tasks[0],0);
     nas_futex_wait_cancel(&tasks[0]); /* already detached, safe */
     require("wake_attempts=2");
     require("result=0x0000000000000000 wake_tid=252 wake_tgid=250");
-    require("wake_ms=2000 wake_to_return_ms=250");
+    require("wake_ms=2000 wake_cpu_ms=805 wake_to_return_ms=250");
     assert(emitted==1);
     logbuf[0]=0;
     nas_futex_diag_status(&tasks[0],now);

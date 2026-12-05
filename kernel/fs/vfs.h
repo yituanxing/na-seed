@@ -246,6 +246,27 @@ struct nas_vfs_mount_snapshot {
  * All strings are copied and remain caller-owned after this returns. */
 int nas_vfs_mount_snapshot(unsigned ordinal,
                            struct nas_vfs_mount_snapshot *out);
+/* Capture current membership with one lease per real backend incarnation.
+ * The kernel owns the handle; get/put share one set of leases. NULL selects
+ * the live default. Captured membership excludes later
+ * registrations, but metadata (including provider RO) remains live. This
+ * is not a mount namespace: no syscall uses this handle for isolation. */
+struct nas_vfs_mount_view;
+int nas_vfs_mount_view_capture(struct nas_vfs_mount_view **out);
+int nas_vfs_mount_view_get(struct nas_vfs_mount_view *view);
+void nas_vfs_mount_view_put(struct nas_vfs_mount_view *view);
+int nas_vfs_mount_view_snapshot(const struct nas_vfs_mount_view *view,
+                              unsigned ordinal,
+                              struct nas_vfs_mount_snapshot *out);
+/* Kernel-only routing over captured membership; caller owns the optional
+ * view throughout lookup. The returned inode remains a borrowed snapshot.
+ * Reads of an existing parent and fallback still use its actual provider. */
+int nas_vfs_mount_view_lookup_root(const struct nas_vfs_mount_view *view,
+                                  struct nas_fs_node *out);
+int nas_vfs_mount_view_lookup_step(const struct nas_vfs_mount_view *view,
+                                  const struct nas_fs_node *parent,
+                                  const char *absolute,const char *name,
+                                  struct nas_fs_node *out);
 /* Translate a real mounted inode's VFS device incarnation to Linux statx
  * mount identity and STATX_ATTR_MOUNT_ROOT. No guessed path prefixes or
  * matching bare inode numbers across separate superblocks. -ENOENT means

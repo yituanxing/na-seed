@@ -20,7 +20,7 @@
 static struct {
     const struct nas_task *leader;
     uint64_t tid, sequence, started_ns, original_key, cmp_op, wake_ns;
-    uint64_t wake_tid,wake_tgid,last_move_tid;
+    uint64_t wake_tid,wake_tgid,wake_cpu_ns,last_move_tid;
     uint32_t expected, attempts, moves;
     bool active,woken;
 } xfwm_futex;
@@ -45,6 +45,7 @@ void nas_futex_diag_begin(const struct nas_task *t,uint64_t op,uint32_t expected
     xfwm_futex.wake_ns=0;
     xfwm_futex.wake_tid=0;
     xfwm_futex.wake_tgid=0;
+    xfwm_futex.wake_cpu_ns=0;
     xfwm_futex.active=true;
     xfwm_futex.woken=false;
 }
@@ -80,6 +81,16 @@ void nas_futex_diag_status(const struct nas_task *t,uint64_t now) {
         ++sampled;
         nas_print(" peer_tid=");nas_dec(peer->pid);
         nas_print("/state=");nas_dec(peer->state);
+        /* READY is a point sample, not proof of starvation. Accounted CPU
+         * deltas across samples show whether the waker was being serviced. */
+        nas_print("/cpu_ms=");nas_dec(peer->cpu_runtime_ns/1000000U);
+#if defined(__aarch64__)
+        if(peer->resume_valid && (peer->state==NAS_TASK_READY ||
+                                  peer->state==NAS_TASK_BLOCKED)) {
+            nas_print("/saved_pc=");nas_hex(peer->arch.user_elr);
+            nas_print("/saved_lr=");nas_hex(peer->arch.user_regs[30]);
+        }
+#endif
         if(peer->state==NAS_TASK_BLOCKED && peer->wait.pending_valid) {
             nas_print("/op=");nas_dec(peer->wait.blocked_op);
             if(peer->wait.blocked_op==NAS_SC_futex) {
@@ -103,6 +114,7 @@ void nas_futex_diag_finish(const struct nas_task *t,uint64_t rc) {
         nas_print(" wake_tid=");nas_dec(xfwm_futex.wake_tid);
         nas_print(" wake_tgid=");nas_dec(xfwm_futex.wake_tgid);
         nas_print(" wake_ms=");nas_dec(xfwm_futex.wake_ns/1000000U);
+        nas_print(" wake_cpu_ms=");nas_dec(xfwm_futex.wake_cpu_ns/1000000U);
         nas_print(" wake_to_return_ms=");nas_dec(elapsed_ms(xfwm_futex.wake_ns,now));
     }
     nas_print("\n");
@@ -127,6 +139,7 @@ static void notify(struct nas_wait_entry *e,void *opaque) {
             xfwm_futex.wake_ns=nas_arch_monotonic_ns();
             xfwm_futex.wake_tid=nas_current_task?nas_current_task->pid:0;
             xfwm_futex.wake_tgid=nas_current_task?nas_current_task->tgid:0;
+            xfwm_futex.wake_cpu_ns=nas_current_task?nas_current_task->cpu_runtime_ns:0;
         }
 #endif
         t->wait.futex_woken=true;

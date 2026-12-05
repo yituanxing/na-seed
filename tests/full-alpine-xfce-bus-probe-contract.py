@@ -58,4 +58,24 @@ with patch.object(mod.subprocess, 'run') as runner:
     ):
         runner.return_value = subprocess.CompletedProcess([], 1, stdout='', stderr=stderr)
         assert mod.query_owner(bus, name, None) == (expected, None)
+rows = """:1.2 1013 xfconfd desktop :1.2 - - -
+:1.3 1095 xfwm4 desktop :1.3 - - -
+:1.4 1095 xfwm4 desktop :1.4 - - -
+:1.5 - no-pid desktop :1.5 - - -
+:1.6 99999999999 oversized desktop :1.6 - - -
+org.xfce.SessionManager 894 not-unique desktop - - - -
+"""
+assert mod.unique_pid_rows(rows) == (3, 2, {1013, 1095})
+with patch.object(mod.subprocess, 'run') as runner:
+    runner.return_value = subprocess.CompletedProcess([], 0, stdout=rows, stderr='')
+    assert mod.query_clients(bus, None) == ('observed', 3, 2, {1013, 1095})
+    args = runner.call_args.args[0]
+    assert args[0] == 'busctl' and args[-1] == 'list'
+    assert f'--address={bus}' in args and '--unique' in args and '--augment-creds=no' in args
+    assert not ({'--system', '--user', 'call', 'monitor'} & set(args))
+    runner.return_value = subprocess.CompletedProcess([], 0, stdout='', stderr='')
+    assert mod.query_clients(bus, None) == ('no-pid-credentials', 0, 0, set())
+    runner.side_effect = subprocess.TimeoutExpired(args, 5)
+    assert mod.query_clients(bus, None) == ('timeout', 0, 0, set())
+
 print('ALPINE_DBUS_DISCOVERY_AND_READONLY_QUERY_FIXTURE_PASS')

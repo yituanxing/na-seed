@@ -144,6 +144,52 @@ def query_owner(address, name, account="desktop"):
     return "connection-or-query-error", None
 
 
+def unique_pid_rows(text):
+    """Use only unique authenticated peers and explicit bus-reported PIDs."""
+    pids = set()
+    known = unknown = 0
+    for line in text.splitlines():
+        fields = line.split(maxsplit=2)
+        if len(fields) < 2 or not re.fullmatch(r":[0-9]+\.[0-9]+", fields[0]):
+            continue
+        raw_pid = fields[1]
+        if not raw_pid.isascii() or not raw_pid.isdigit() or len(raw_pid) > 10:
+            unknown += 1
+            continue
+        pid = int(raw_pid)
+        if not 0 < pid < 2**31:
+            unknown += 1
+            continue
+        known += 1
+        pids.add(pid)
+    return known, unknown, pids
+
+
+def query_clients(address, account="desktop"):
+    # The existing bus reports credentials for its already connected peers.
+    # Do not ask /proc to infer peers or send messages to names being listed.
+    command = ["busctl", f"--address={address}", "--no-pager", "--no-legend",
+               "--unique", "--full", "--augment-creds=no", "--timeout=2s", "list"]
+    try:
+        creds = {}
+        if account is not None:
+            creds.update(user=account, group=pwd.getpwnam(account).pw_gid, extra_groups=[])
+        result = subprocess.run(command, capture_output=True, text=True, timeout=5,
+                                env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, **creds)
+    except subprocess.TimeoutExpired:
+        return "timeout", 0, 0, set()
+    except OSError:
+        return "list-unavailable", 0, 0, set()
+    if result.returncode:
+        return "connection-or-query-error", 0, 0, set()
+    if len(result.stdout) > UNIX_LIMIT:
+        return "reply-over-limit", 0, 0, set()
+    known, unknown, pids = unique_pid_rows(result.stdout)
+    # The listing connection itself ordinarily has a unique name. An
+    # empty/unrecognized reply is not evidence a target uses neither bus.
+    return ("observed" if known else "no-pid-credentials"), known, unknown, pids
+
+
 def main(argv):
     roles = ("xfwm4", "xfce4-session", "xfconfd", "Xorg", "dbus-daemon", "elogind")
     if not argv or len(argv) != 2 * len(roles):
@@ -166,6 +212,20 @@ def main(argv):
             status, pid = query_owner(address, name)
             print(f"ALPINE_XFCE_BUS kind={kind} daemon_pids={daemon_ids} "
                   f"name={name} status={status} owner_pid={pid or 0}", flush=True)
+        status, known, unknown, connected = query_clients(address)
+        print(f"ALPINE_XFCE_BUS_CLIENTS kind={kind} daemon_pids={daemon_ids} "
+              f"status={status} known={known} unknown={unknown}", flush=True)
+        for role, pid in pids:
+            if role not in ("xfwm4", "xfce4-session", "xfconfd", "elogind"):
+                continue
+            if pid in connected:
+                state = "listed"
+            elif status == "observed" and not unknown:
+                state = "not-listed"
+            else:
+                state = "unknown"
+            print(f"ALPINE_XFCE_BUS_CLIENT kind={kind} daemon_pids={daemon_ids} "
+                  f"role={role} pid={pid} state={state}", flush=True)
 
 
 if __name__ == "__main__":

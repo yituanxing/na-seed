@@ -619,6 +619,11 @@ static void nas_login_dump_on_exit(const struct nas_task *task,
         nas_print(" ret=");nas_hex(e->result);
         nas_print(" a1=");nas_hex(e->argument);
         nas_print(" a2=");nas_hex(e->second);
+        /* Linux x86-64 socket-option calls: show the integer option, not
+         * an unrelated userspace pointer, in the native exit audit. */
+        if(e->nr==54U || e->nr==55U) {
+            nas_print(" optname=");nas_hex(e->third);
+        }
         if(e->path[0]) {nas_print(" path=");nas_print(e->path);}
         nas_print("\n");
     }

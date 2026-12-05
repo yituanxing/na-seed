@@ -268,6 +268,10 @@ with log.open("w") as output:
                     "pidof xfdesktop && pidof xfce4-panel",
                     "STOCK_XFCE_SESSION", 180 if fast_desktop else 400,
                     required=False)
+                elogind_stderr = (
+                    "echo ALPINE_ELOGIND_OPENRC_STDERR; "
+                    "tail -80 /var/log/naseed-elogind-stderr.log 2>/dev/null; "
+                    "echo ALPINE_ELOGIND_OPENRC_STDERR_END; true")
                 if not lightdm_ok or not session_ok:
                     run("rc-status -a; ps -ef | grep -E 'lightdm|Xorg|xfce' ; "
                         "ls -l /dev/tty0 /dev/tty1 /dev/tty7 /dev/dri/card0 2>&1; "
@@ -304,6 +308,8 @@ with log.open("w") as output:
                             "echo XFCE_FILE=\"$f\"; tail -160 \"$f\"; fi; "
                             "done; echo XFCE_DEBUG_END; true",
                             "FAST_XFCE_USER_SESSION_DIAG", 110, required=False)
+                        run(elogind_stderr, "ALPINE_ELOGIND_STARTUP_FAILURE", 30,
+                            required=False)
                     if fast_desktop:
                         # Keep the failed installed session unchanged for
                         # the live authority diagnostic below.
@@ -345,6 +351,7 @@ with log.open("w") as output:
                         run("python3 /root/naseed-xfce-bus-probe.py " +
                             " ".join(f'{role} "$(pidof {role})"' for role in roles),
                             "X11_XFCE_REAL_BUSES_ON_BLACK", 100, required=False)
+                        run(elogind_stderr, "ALPINE_ELOGIND_ON_BLACK", 30, required=False)
                     run(wm_check, "STOCK_XFCE_WM_ON_BLACK", 45, required=False)
                     run(x11_env + "timeout 12 xprop -root _NET_CURRENT_DESKTOP _NET_WORKAREA "
                         "_NET_NUMBER_OF_DESKTOPS _NET_CLIENT_LIST; "

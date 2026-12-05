@@ -170,6 +170,22 @@ if ! sudo grep -Eq '^[[:space:]]*error_log=' "$root/etc/conf.d/lightdm"; then
     printf '%s\n' 'error_log="/var/log/lightdm/naseed-openrc-stderr.log"' |
         sudo tee -a "$root/etc/conf.d/lightdm" >/dev/null
 fi
+# OpenRC may mark the supervisor started even when its elogind child
+# exits before acquiring login1. Preserve the *original daemon's* fatal
+# message instead of replacing it, its service, or its activation policy.
+# Keep logging local to this disposable fast image, not the cached APK tree.
+if [ "${NAS_FAST_DESKTOP:-0}" = 1 ]; then
+    test -x "$root/usr/bin/busctl"
+    elogind_log=/var/log/naseed-elogind-stderr.log
+    if sudo grep -Eq '^[[:space:]]*((export[[:space:]]+)?SYSTEMD_LOG_TARGET|error_log)=' \
+        "$root/etc/conf.d/elogind" 2>/dev/null; then
+        echo "FAIL: unexpected stock elogind log setting; not overriding it" >&2
+        exit 1
+    fi
+    sudo install -m 0600 /dev/null "$root$elogind_log"
+    printf '\n%s\n%s\n' 'export SYSTEMD_LOG_TARGET=console' \
+        "error_log=\"$elogind_log\"" | sudo tee -a "$root/etc/conf.d/elogind" >/dev/null
+fi
 echo "PASS: unmodified Alpine LightDM ordered after original hostname/dbus/elogind/polkit"
 echo "PASS: original Alpine OpenRC desktop session services staged"
 sudo cat "$root/root/installed-package-manifest.txt" > "$work/packages.txt"
