@@ -62,6 +62,14 @@ case "$stream_burst" in
          { echo "stream burst requires opt-in unseeded Alpine with stream sampling" >&2; exit 2; } ;;
     *) exit 2 ;;
 esac
+host_display=${NAS_ALPINE_HOST_DISPLAY:-sdl}
+host_display_ab=${NAS_ALPINE_HOST_DISPLAY_AB:-0}
+case "$host_display:$host_display_ab" in
+    sdl:0) ;;
+    sdl:1|gtk:1) test "$xfwm_wait:$stream_latency:$stream_burst:$bootstrap_defaults:$xfwm_compositor" = 1:1:1:0:stock ||
+         { echo "host display A/B needs unseeded stock KVM Xfce and the same burst" >&2; exit 2; } ;;
+    *) echo "invalid or unmarked Alpine host frontend" >&2; exit 2 ;;
+esac
 # Host-only preflight of the exact conditional path before extraction or boot.
 # CI never sets this variable in the boot step.
 if [ "${NAS_ALPINE_XFWM_CONTROLS_ONLY:-0}" = 1 ]; then
@@ -71,6 +79,10 @@ if [ "${NAS_ALPINE_XFWM_CONTROLS_ONLY:-0}" = 1 ]; then
 fi
 if [ "$burst_compositor_ab" = 1 ]; then
     echo "ALPINE_BURST_COMPOSITOR_AB=$xfwm_compositor"
+fi
+if [ "$host_display_ab" = 1 ]; then
+    printf 'ALPINE_HOST_DISPLAY_AB=%s\n' "$host_display"
+    qemu-system-x86_64 -display help | grep -Eq "^[[:blank:]]*$host_display$"
 fi
 root="$work/root"
 mkdir -p "$work"
@@ -371,7 +383,9 @@ for phase in install reboot; do
     fi
 done
 test "$failed" -eq 0
-if [ "$bootstrap_defaults" = 1 ]; then
+if [ "$host_display_ab" = 1 ]; then
+    echo "DIAGNOSTIC PASS: $arch Alpine host frontend=$host_display, real pixels and clean shutdown"
+elif [ "$bootstrap_defaults" = 1 ]; then
     echo "DIAGNOSTIC PASS: $arch Alpine Xfce identical vendor defaults prefilled, real pixels and clean shutdown"
 elif [ "$xfwm_compositor" != stock ]; then
     echo "DIAGNOSTIC PASS: $arch Alpine Xfce $xfwm_compositor, real pixels and clean shutdown"

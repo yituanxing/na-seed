@@ -5,7 +5,8 @@ env_for() {
         NAS_ALPINE_X86_ACCEL=kvm NAS_DIAG_ALPINE_XFWM_WAIT="${7:-1}" \
         NAS_EXPERIMENT_READY_STREAM_LATENCY="$1" NAS_EXPERIMENT_READY_STREAM_BURST="$2" \
         NAS_ALPINE_XFWM_COMPOSITOR="$3" NAS_ALPINE_XFWM_BOOTSTRAP_DEFAULTS="$4" \
-        NAS_ALPINE_BURST_COMPOSITOR_AB="$5" sh tests/full-alpine-rootfs.sh "$6"
+        NAS_ALPINE_BURST_COMPOSITOR_AB="$5" NAS_ALPINE_HOST_DISPLAY="${8:-sdl}" \
+        NAS_ALPINE_HOST_DISPLAY_AB="${9:-0}" sh tests/full-alpine-rootfs.sh "$6"
 }
 ok() {
     env_for "$@" | grep -q '^ALPINE_XFWM_CONTROLS_OK '
@@ -28,4 +29,10 @@ bad 1 1 vblank-off 0 1 x86_64
 bad 1 1 stock 1 1 x86_64
 bad 1 1 stock 0 1 aarch64
 bad 1 1 off 0 1 x86_64 0
+ok 1 1 stock 0 0 x86_64 1 sdl 1
+ok 1 1 stock 0 0 x86_64 1 gtk 1
+bad 1 1 stock 0 0 x86_64 1 gtk 0
+bad 1 1 off 0 1 x86_64 1 gtk 1
+bad 1 0 stock 0 0 x86_64 1 gtk 1
+bad 1 1 stock 0 0 x86_64 1 other 1
 echo ALPINE_XFWM_BOOT_CONTROLS_CONTRACT_PASS

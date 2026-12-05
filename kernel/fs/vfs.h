@@ -346,6 +346,10 @@ int nas_vfs_prepare_external_boot_root(void);
 /* Only after the final PID1 File/cwd release, detach boot-only pseudo
  * mounts so a physical root can cleanly journal-umount and FLUSH. */
 int nas_vfs_shutdown_external_root_pseudos(void);
+/* No provider calls: compares registered storage and exact backend inode
+ * incarnation, deliberately ignoring namespace attachment identity. */
+bool nas_vfs_nodes_same_backing_inode(const struct nas_fs_node *a,
+                                     const struct nas_fs_node *b);
 int nas_vfs_node_pin(const struct nas_fs_node *node);
 int nas_vfs_node_unpin(const struct nas_fs_node *node);
 /* Advisory locks are common inode/File services (Linux file_lock_context),

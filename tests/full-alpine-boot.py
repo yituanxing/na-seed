@@ -17,6 +17,12 @@ if fast_desktop and (not xfce_mode or arch != "x86_64"):
 accel = os.environ.get("NAS_ALPINE_X86_ACCEL", "tcg")
 if accel not in ("tcg", "kvm") or (accel == "kvm" and arch != "x86_64"):
     raise SystemExit("NAS_ALPINE_X86_ACCEL requires tcg, or kvm on x86_64")
+host_display = os.environ.get("NAS_ALPINE_HOST_DISPLAY", "sdl")
+host_display_ab = os.environ.get("NAS_ALPINE_HOST_DISPLAY_AB") == "1"
+if host_display not in ("sdl", "gtk") or (host_display != "sdl" and not (
+        host_display_ab and fast_desktop and accel == "kvm")):
+    raise SystemExit("Unsupported Alpine host frontend control")
+display_arg = {"sdl": "sdl,gl=on", "gtk": "gtk,gl=on,show-menubar=off"}[host_display]
 xfwm_compositor = os.environ.get("NAS_ALPINE_XFWM_COMPOSITOR", "stock")
 if xfwm_compositor not in ("stock", "off", "vblank-off") or (
         xfwm_compositor != "stock" and not (fast_desktop and accel == "kvm")):
@@ -29,7 +35,7 @@ work = Path(work).resolve()
 assert phase in ("install", "reboot")
 def fw(*paths):
     return str(next(Path(p) for p in paths if Path(p).is_file()))
-args = ["-m", "3072M", "-smp", "1", "-display", "sdl,gl=on",
+args = ["-m", "3072M", "-smp", "1", "-display", display_arg,
         "-monitor", "none", "-serial", "stdio", "-no-reboot", "-no-shutdown",
         "-nic", "none"]
 if arch == "x86_64":
@@ -71,21 +77,23 @@ if fast_desktop and os.environ.get("NAS_DIAG_ALPINE_HOST_SCANOUT") == "1":
 
 def host_scanout_samples(stage):
     if qmp_dir is None:
-        return
+        return {}
+    results = {}
     observer = import_module("full-alpine-qmp-frame")
     samples = [
-        ("SDL_WINDOW", work / f"{phase}-sdl-{stage}.xwd", observer.capture_sdl_window),
+        ("FRONTEND_WINDOW", work / f"{phase}-{host_display}-{stage}.xwd", observer.capture_sdl_window),
         ("QMP_FRAME", work / f"{phase}-qmp-{stage}.ppm",
          lambda path: observer.capture(qmp_address, path)),
     ]
     for source, path, capture in samples:
         try:
-            width, height, colors, nonblack = capture(path)
+            width, height, colors, nonblack = results[source] = capture(path)
             print(f"ALPINE_{source} stage={stage} width={width} height={height} "
                   f"colors={colors} sampled_nonblack={nonblack}", flush=True)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             path.unlink(missing_ok=True)
             print(f"ALPINE_{source} stage={stage} unavailable={exc}", flush=True)
+    return results
 
 
 def observe_serial(guest, seconds):
@@ -419,7 +427,7 @@ with log.open("w") as output:
                 else:
                     print(f"X11_HOST_SCANOUT colors={colors} changed={changed} "
                           f"serial_chars={serial_chars}", flush=True)
-                    host_scanout_samples("failed-sdl-gate")
+                    host_scanout_samples("failed-display-gate")
                     # Observe the shared session path before the many separate
                     # X11 probes; this does not launch a new bus/activate a service.
                     if fast_desktop:
@@ -483,9 +491,17 @@ with log.open("w") as output:
                                   flush=True)
                         except (OSError, subprocess.SubprocessError, AssertionError) as exc:
                             print(f"X11_HOST_LATE_DIAGNOSTIC unavailable={exc}", flush=True)
-                        host_scanout_samples("late-sdl-diagnostic")
+                        host_scanout_samples("late-display-diagnostic")
                     raise RuntimeError("stock Xfce did not produce real VirtIO-GPU host pixels")
-                host_scanout_samples("passed-sdl-gate")
+                host_samples = host_scanout_samples("passed-display-gate")
+                if host_display_ab:
+                    # Do not let chrome satisfy the existing root visual test.
+                    # Both diagnostics also need the mapped 800x600 client.
+                    w, h, colors_window, colored_pixels = host_samples.get(
+                        "FRONTEND_WINDOW", (0, 0, 0, 0))
+                    if (w, h) != (800, 600) or colors_window <= 80 or colored_pixels <= 300:
+                        raise RuntimeError("QEMU client itself lacks real 800x600 desktop pixels")
+                    print(f"ALPINE_HOST_DISPLAY_CLIENT_PASS backend={host_display}", flush=True)
                 run(wm_check, "STOCK_XFCE_WINDOW_MANAGER", 45)
                 if stream_rtt:
                     run(stream_rtt_probe, "ALPINE_STREAM_RTT_AFTER_PIXELS", 22, required=False)
@@ -605,7 +621,9 @@ if gui_failures:
 if not (udev_ok and seatd_ok and system_dbus_ok):
     raise RuntimeError(f"{arch}/{phase}: original system services failed "
                        f"udev={udev_ok} seatd={seatd_ok} dbus={system_dbus_ok} (see guest diagnostics)")
-if bootstrap_defaults:
+if host_display_ab:
+    print(f"DIAGNOSTIC PASS: {arch}/{phase} Alpine host frontend={host_display}, clean shutdown", flush=True)
+elif bootstrap_defaults:
     print(f"DIAGNOSTIC PASS: {arch}/{phase} Alpine vendor defaults prefilled, clean shutdown", flush=True)
 elif xfwm_compositor != "stock":
     print(f"DIAGNOSTIC PASS: {arch}/{phase} Alpine {xfwm_compositor}, clean shutdown", flush=True)

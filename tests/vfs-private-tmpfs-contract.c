@@ -193,6 +193,93 @@ static void expect_mount_ro(struct nas_vfs_mount_view *view,uint64_t id,
     assert(!"missing mount");
 }
 
+/* Exercise the backing/attachment lease seam without publishing a bind or
+ * projecting fake directory aliases. These two borrowed representations
+ * deliberately use VFS's actual lease/writer operations on isolated
+ * fixture slots; the existing fixture below covers real independent tmpfs. */
+static unsigned shared_first,shared_last;
+static uint64_t last_provider_id;
+static int backing_first(const struct nas_fs_node *node) {
+    assert(!nas_vfs_node_has_lease(node));
+    ++shared_first;
+    return 0;
+}
+static void backing_last(const struct nas_fs_node *node) {
+    assert(!nas_vfs_node_has_lease(node));
+    ++shared_last;
+    last_provider_id=node->mount_id;
+}
+static void backing_identity_contract(void) {
+    struct nas_vfs_type local=type;
+    local.first_inode_pin=backing_first;
+    local.last_inode_unpin=backing_last;
+    unsigned at=mount_slots;
+    for(unsigned i=0;i+2<mount_slots;i++) {
+        if(!mount_slot_at(i)->used && !mount_slot_at(i+1)->used &&
+           !mount_slot_at(i+2)->used) {at=i;break;}
+    }
+    assert(at<mount_slots);
+    struct mount_slot *first=mount_slot_at(at),*peer=mount_slot_at(at+1),
+                      *separate=mount_slot_at(at+2);
+    const int shared_context=0,foreign_context=0,token=0,other_token=0,
+              owner_a=0,owner_b=0,owner_c=0;
+    *first=(struct mount_slot){.used=true,.private_attachment=true,.device_id=41,
+        .superblock={.type=&local,.private_data=(void *)&shared_context}};
+    *peer=*first;peer->device_id=42;
+    peer->backing=(struct inode_backing_identity){first,first->device_id};
+    *separate=*first;separate->device_id=43;
+    separate->superblock.private_data=(void *)&foreign_context;
+    struct nas_fs_node a={.filesystem=&local,.mount=&first->superblock,.mount_id=41,
+        .ino=55,.inode=&token,.size=4,.mode=0100644};
+    struct nas_fs_node b=a,c=a,unrelated=a;
+    b.mount=&peer->superblock;b.mount_id=42;
+    c.mount=&separate->superblock;c.mount_id=43;c.size=20;
+    unrelated=b;unrelated.ino=56;unrelated.inode=&other_token;
+    assert(nas_vfs_nodes_same_backing_inode(&a,&b));
+    assert(!nas_vfs_nodes_same_backing_inode(&a,&c));
+    assert(!nas_fs_node_same_identity(&a,&b));
+    assert(nas_vfs_node_pin(&a)==0 && nas_vfs_node_pin(&c)==0 &&
+           nas_vfs_node_pin(&unrelated)==0 && shared_first==3);
+    bool held=true;
+    assert(nas_vfs_node_unpin(&b)==-EINVAL);
+    assert(nas_vfs_private_writer_get(&b,&held)==-ESTALE && !held);
+    assert(nas_vfs_private_writer_get(&a,&held)==0 && held);
+    assert(nas_vfs_private_writer_put(&b)==-ESTALE && first->private_writers==1);
+    assert(nas_vfs_posix_locks(&a)!=nas_vfs_posix_locks(&c));
+    assert(nas_vfs_flock(&a,&owner_a,2)==0);
+    assert(nas_vfs_flock(&c,&owner_c,2)==0);
+    fail_alloc=true; /* Can't attach another exact pin on OOM. */
+    assert(nas_vfs_node_pin(&b)==-ENOMEM && peer->open_refs==1);
+    fail_alloc=false;
+    assert(nas_vfs_node_pin(&b)==0 && shared_first==3);
+    struct nas_mapped_file *aliased_mapping=NULL;
+    assert(mmap_pin_node(&b,false,&aliased_mapping)==0);
+    assert(nas_fs_mmap_matches(aliased_mapping,&a));
+    assert(!nas_fs_mmap_matches(aliased_mapping,&c));
+    assert(nas_vfs_posix_locks(&a)==nas_vfs_posix_locks(&b));
+    assert(nas_vfs_flock(&b,&owner_b,2)==-EWOULDBLOCK);
+    publish_inode_size(&a,12);
+    assert(nas_vfs_node_size(&b)==12 && nas_vfs_node_size(&c)==20);
+    assert(nas_vfs_private_writer_put(&a)==0);
+    assert(nas_vfs_node_unpin(&a)==0 && shared_last==0);
+    assert(unregister_mount_slot(at)==-EBUSY); /* alias owns provider, not a child */
+    assert(nas_vfs_private_writer_get(&a,&held)==-ESTALE && !held);
+    assert(nas_vfs_private_writer_get(&b,&held)==0 && held);
+    assert(nas_vfs_private_writer_put(&a)==-ESTALE);
+    assert(nas_vfs_private_writer_put(&unrelated)==-ESTALE);
+    assert(nas_vfs_private_writer_put(&b)==0);
+    assert(nas_vfs_node_unpin(&b)==0 && shared_last==0);
+    nas_fs_mmap_put(aliased_mapping);
+    assert(shared_last==1 && last_provider_id==41);
+    assert(nas_vfs_node_unpin(&c)==0 && shared_last==2);
+    assert(nas_vfs_node_unpin(&unrelated)==0 && shared_last==3);
+    ++first->device_id;
+    assert(!nas_vfs_nodes_same_backing_inode(&a,&b));
+    assert(nas_vfs_node_pin(&b)==-ESTALE);
+    *first=(struct mount_slot){0};
+    *peer=(struct mount_slot){0};
+    *separate=(struct mount_slot){0};
+}
 static void attachment_writer_contract(void) {
     struct nas_vfs_type immutable=type;
     immutable.read_only=true;
@@ -485,6 +572,8 @@ static void mutable_worker_underlay_contract(bool use_worker) {
 int main(void) {
     defaults_ready=true;
     attachment_writer_contract();
+    backing_identity_contract();
+    puts("VFS_BACKING_ATTACHMENT_HOLD_CONTRACT_PASS");
     nodev_contract();
     struct nas_vfs_type immutable=type;
     immutable.read_only=true;

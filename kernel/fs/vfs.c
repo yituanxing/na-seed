@@ -41,8 +41,27 @@ static void inotify_emit_inode_and_parents(const struct nas_fs_node *node,
  * mount pins acquire an inode lease; dup/fork share the owning File.
  * No File/Task syscall kind is embedded in VFS, and no stale pathname is
  * reopened after rename. VFS is single-CPU, matching mount ref policy. */
+struct mount_slot;
+struct inode_attachment_hold {
+    struct inode_attachment_hold *next;
+    const struct mount_slot *slot;
+    uint64_t generation;
+    uint32_t pins,writers;
+};
+struct inode_backing_identity {
+    const struct mount_slot *slot;
+    uint64_t generation;
+};
+static struct mount_slot *node_attachment_slot(const struct nas_fs_node *node);
+static struct inode_backing_identity node_backing(const struct nas_fs_node *node);
+static bool backing_equal(struct inode_backing_identity a,
+                          struct inode_backing_identity b) {
+    return a.slot && a.slot==b.slot && a.generation==b.generation;
+}
 struct inode_size_lease {
-    const struct nas_vfs_mount *mount;
+    struct inode_backing_identity backing;
+    struct inode_attachment_hold anchor;
+
     uint64_t ino;
     const void *backend_inode; /* only pointer identity, never VFS-owned */
     uint64_t size;
@@ -70,12 +89,12 @@ static struct inode_size_lease *free_inode_lease_slot(void) {
 /* Shared validation is defined after mount registry/default initialization,
  * but already used by stat/inode operations above that definition. */
 static int vfs_node_status(const struct nas_fs_node *node);
-/* flock is keyed by two distinct owners: (mount,inode incarnation)
+/* flock is keyed by two distinct owners: (backing,inode incarnation)
  * for conflict detection, and the shared File object pointer for lifetime.
  * No FD number, task and backend-specific inode struct appears here. */
 #define NAS_VFS_FLOCK_LIMIT 128U
 struct vfs_flock_entry {
-    const struct nas_vfs_mount *mount;
+    struct inode_backing_identity backing;
     uint64_t ino;
     const void *backend_inode;
     const void *file_owner;
@@ -93,16 +112,18 @@ bool nas_vfs_inode_is_pinned(const void *backend_inode) {
     return false;
 }
 static struct inode_size_lease *inode_lease(const struct nas_fs_node *node) {
-    if(!node || !node->mount)return NULL;
+    if(!lease_chunks)return NULL;
+    struct inode_backing_identity key=node_backing(node);
+    if(!key.slot)return NULL;
     for(struct inode_lease_chunk *chunk=lease_chunks;chunk;chunk=chunk->next)
         for(unsigned i=0;i<NAS_VFS_LEASE_CHUNK_SIZE;i++) {
             struct inode_size_lease *entry=&chunk->slots[i];
-            if(entry->refs && entry->mount==node->mount &&
+            if(entry->refs && backing_equal(entry->backing,key) &&
                entry->ino==node->ino)return entry;
         }
     return NULL;
 }
-/* An inode lease is scoped to its mount AND backend incarnation. A stale
+/* An inode lease is scoped to its backing instance and inode incarnation. A stale
  * reused inode number cannot steal a newer File's size or owner reference. */
 static bool lease_conflicts(const struct inode_size_lease *lease,
                             const struct nas_fs_node *node) {
@@ -124,9 +145,9 @@ void nas_vfs_release_posix_locks(const struct nas_fs_node *node,uint64_t pid) {
     if(locks && pid)nas_locks_release(locks,pid);
 }
 static bool flock_matches_node(const struct vfs_flock_entry *entry,
-                               const struct nas_fs_node *node) {
-    return entry->file_owner && entry->mount==node->mount &&
-           entry->ino==node->ino && entry->backend_inode==node->inode;
+                               const struct inode_size_lease *lease) {
+    return entry->file_owner && backing_equal(entry->backing,lease->backing) &&
+           entry->ino==lease->ino && entry->backend_inode==lease->backend_inode;
 }
 int nas_vfs_flock(const struct nas_fs_node *node,const void *owner,
                   unsigned operation) {
@@ -150,7 +171,7 @@ int nas_vfs_flock(const struct nas_fs_node *node,const void *owner,
             mine=entry;
             continue;
         }
-        if(kind!=8U && flock_matches_node(entry,node) &&
+        if(kind!=8U && flock_matches_node(entry,lease) &&
            (kind==2U || entry->exclusive))return -EWOULDBLOCK;
     }
     if(mine)*mine=(struct vfs_flock_entry){0};
@@ -158,7 +179,7 @@ int nas_vfs_flock(const struct nas_fs_node *node,const void *owner,
     struct vfs_flock_entry *target=mine?mine:empty;
     if(!target)return -ENOLCK;
     *target=(struct vfs_flock_entry){
-        .mount=node->mount,.ino=node->ino,.backend_inode=node->inode,
+        .backing=lease->backing,.ino=node->ino,.backend_inode=node->inode,
         .file_owner=owner,.exclusive=kind==2U
     };
     return 0;
@@ -249,6 +270,11 @@ struct mount_slot {
      * lease. For now normal unmount is conservatively busy while retained. */
     uint32_t view_refs;
     uint64_t device_id;
+    /* Registered backing identity is separate from namespace attachment.
+     * NULL means the slot itself owns the provider (all published mounts
+     * today). A future alias must retain this exact live owner/generation
+     * for its entire lifetime; it cannot point at another alias. */
+    struct inode_backing_identity backing;
     /* Lazily resolved immutable root inode for Linux statx. Resolve once,
      * not by an ext4 directory read for every userspace statx call. The
      * mount slot is zeroed on every detach/reuse and remains address-stable. */
@@ -380,7 +406,7 @@ int nas_vfs_prepare_external_boot_root(void) {
  * identity must not reach any provider before the final old File closes. */
 /* Resolve only stable slot identity; do not dereference a stale mount or
  * run a provider callback when acquiring/releasing a counted write owner. */
-static struct mount_slot *private_writer_slot(const struct nas_fs_node *node) {
+static struct mount_slot *node_attachment_slot(const struct nas_fs_node *node) {
     if(!node || !node->mount || !node->mount_id)return NULL;
     for(unsigned i=0;i<mount_slots;i++) {
         struct mount_slot *slot=mount_slot_at(i);
@@ -389,27 +415,96 @@ static struct mount_slot *private_writer_slot(const struct nas_fs_node *node) {
     }
     return NULL;
 }
+static struct inode_backing_identity slot_backing(const struct mount_slot *slot) {
+    if(!slot->backing.slot)
+        return (struct inode_backing_identity){slot,slot->device_id};
+    const struct mount_slot *owner=slot->backing.slot;
+    if(!owner->used || owner->backing.slot ||
+       owner->device_id!=slot->backing.generation ||
+       owner->superblock.type!=slot->superblock.type ||
+       owner->superblock.worker_io!=slot->superblock.worker_io ||
+       owner->superblock.private_data!=slot->superblock.private_data)
+        return (struct inode_backing_identity){0};
+    return slot->backing;
+}
+static struct inode_backing_identity node_backing(const struct nas_fs_node *node) {
+    const struct mount_slot *slot=node_attachment_slot(node);
+    return slot && node->filesystem==slot->superblock.type ?
+        slot_backing(slot) : (struct inode_backing_identity){0};
+}
+static struct nas_fs_node node_on_backing(const struct nas_fs_node *node,
+                                          struct inode_backing_identity key) {
+    struct nas_fs_node backing=*node;
+    backing.mount=&key.slot->superblock;
+    backing.mount_id=key.generation;
+    return backing;
+}
+bool nas_vfs_nodes_same_backing_inode(const struct nas_fs_node *a,
+                                     const struct nas_fs_node *b) {
+    return a && b && a->ino==b->ino && a->inode==b->inode &&
+           backing_equal(node_backing(a),node_backing(b));
+}
+static struct inode_attachment_hold *attachment_hold(
+    struct inode_size_lease *lease,const struct mount_slot *slot) {
+    for(struct inode_attachment_hold *h=&lease->anchor;h;h=h->next)
+        if(h->pins && h->slot==slot && h->generation==slot->device_id)return h;
+    return NULL;
+}
+static struct inode_attachment_hold *reserve_attachment_hold(
+    struct inode_size_lease *lease,const struct mount_slot *slot) {
+    struct inode_attachment_hold *hold=attachment_hold(lease,slot);
+    if(hold)return hold;
+    if(!lease->anchor.pins) {
+        hold=&lease->anchor;
+    } else {
+        hold=nas_heap_calloc(1,sizeof(*hold));
+        if(!hold)return NULL;
+        hold->next=lease->anchor.next;
+        lease->anchor.next=hold;
+    }
+    hold->slot=slot;
+    hold->generation=slot->device_id;
+    return hold;
+}
+static void release_attachment_hold(struct inode_size_lease *lease,
+                                    struct inode_attachment_hold *hold) {
+    if(hold==&lease->anchor) {
+        hold->slot=NULL;
+        hold->generation=0;
+        return;
+    }
+    struct inode_attachment_hold **link=&lease->anchor.next;
+    while(*link!=hold)link=&(*link)->next;
+    *link=hold->next;
+    if(!nas_heap_free(hold))__builtin_trap();
+}
 int nas_vfs_private_writer_get(const struct nas_fs_node *node,bool *held) {
     if(!held)return -EINVAL;
     *held=false;
-    struct mount_slot *slot=private_writer_slot(node);
+    struct mount_slot *slot=node_attachment_slot(node);
     if(!slot || !slot->open_refs)return -ESTALE;
     if(!slot->private_attachment)return 0;
-    const struct inode_size_lease *lease=inode_lease(node);
+    struct inode_size_lease *lease=inode_lease(node);
     if(!lease || lease_conflicts(lease,node))return -ESTALE;
+    struct inode_attachment_hold *hold=attachment_hold(lease,slot);
+    if(!hold || hold->writers>=hold->pins)return -ESTALE;
     if(slot->superblock.attachment_read_only ||
        slot->superblock.read_only || slot->superblock.type->read_only)return -EROFS;
     if(slot->private_writers==UINT32_MAX)return -EMFILE;
     ++slot->private_writers;
+    ++hold->writers;
     *held=true;
     return 0;
 }
 int nas_vfs_private_writer_put(const struct nas_fs_node *node) {
-    struct mount_slot *slot=private_writer_slot(node);
+    struct mount_slot *slot=node_attachment_slot(node);
     if(!slot || !slot->private_attachment || !slot->open_refs ||
        !slot->private_writers)return -ESTALE;
-    const struct inode_size_lease *lease=inode_lease(node);
+    struct inode_size_lease *lease=inode_lease(node);
     if(!lease || lease_conflicts(lease,node))return -ESTALE;
+    struct inode_attachment_hold *hold=attachment_hold(lease,slot);
+    if(!hold || !hold->writers)return -ESTALE;
+    --hold->writers;
     --slot->private_writers;
     return 0;
 }
@@ -425,6 +520,7 @@ static int vfs_node_status(const struct nas_fs_node *node) {
             if(node->mount_id!=mount_slot_at(i)->device_id)return -ESTALE;
             if(worker_mount_denied(node->mount))return -EBUSY;
             if(node->filesystem!=node->mount->type)return -EINVAL;
+            if(!slot_backing(mount_slot_at(i)).slot)return -ESTALE;
             if(lease_conflicts(inode_lease(node),node))return -ESTALE;
             return node->filesystem->validate_inode ?
                    node->filesystem->validate_inode(node) : 0;
@@ -1600,7 +1696,7 @@ int nas_vfs_private_mount_remount_ro(struct nas_vfs_mount_view *view,
     int rc=nas_vfs_path_node(root,&node);
     if(rc)return rc;
     if(!node.is_dir)return -ENOTDIR;
-    struct mount_slot *slot=private_writer_slot(&node);
+    struct mount_slot *slot=node_attachment_slot(&node);
     if(!slot || !slot->private_attachment || slot->superblock.worker_io)
         return -EINVAL;
     if(slot->private_disconnected || !mount_project_edge(slot,NULL,NULL))
@@ -3125,6 +3221,15 @@ int nas_vfs_mount_view_register_private(struct nas_vfs_mount_view *view,
  * A stable internal slot is reclaimed only when all owned File references
  * and children are gone; other slots never move. */
 static int unregister_mount_slot(unsigned at) {
+    const struct mount_slot *owner_slot=mount_slot_at(at);
+    /* Future shared attachments retain their exact provider independently
+     * of dentry, local File and mount-child refs. No storage may disappear
+     * just because the source name no longer has open files. */
+    for(unsigned i=0;i<mount_slots;i++) {
+        const struct mount_slot *other=mount_slot_at(i);
+        if(other->used && other->backing.slot==owner_slot &&
+           other->backing.generation==owner_slot->device_id)return -EBUSY;
+    }
     if(mount_slot_at(at)->superblock.permanent || mount_slot_at(at)->open_refs ||
        mount_slot_at(at)->child_refs || mount_slot_at(at)->view_refs ||
        mount_slot_at(at)->private_writers) {
@@ -3225,58 +3330,63 @@ int nas_vfs_node_pin(const struct nas_fs_node *node) {
        (!node->ino && !node->inode))return -EINVAL;
     int status=vfs_node_status(node);
     if(status)return status;
-    for(unsigned i=0;i<mount_slots;i++)
-        if(mount_slot_at(i)->used && &mount_slot_at(i)->superblock==node->mount) {
-        if(mount_slot_at(i)->open_refs==UINT32_MAX)return -EMFILE;
-        struct inode_size_lease *lease=inode_lease(node);
-        if(lease) {
-            if(lease_conflicts(lease,node))return -ESTALE;
-            if(lease->refs==UINT32_MAX)return -EMFILE;
-            ++lease->refs;
-        } else {
-            lease=free_inode_lease_slot();
-            if(!lease)return -ENOMEM;
-            if(node->filesystem->first_inode_pin) {
-                int acquired=node->filesystem->first_inode_pin(node);
-                if(acquired)return acquired;
-            }
-            *lease=(struct inode_size_lease){
-                .mount=node->mount,.ino=node->ino,
-                .backend_inode=node->inode,.size=node->size,.refs=1
-            };
+    struct mount_slot *slot=node_attachment_slot(node);
+    const struct inode_backing_identity backing=node_backing(node);
+    if(!slot || !backing.slot)return -ESTALE;
+    if(slot->open_refs==UINT32_MAX)return -EMFILE;
+    struct inode_size_lease *lease=inode_lease(node);
+    if(lease) {
+        if(lease_conflicts(lease,node))return -ESTALE;
+        if(lease->refs==UINT32_MAX)return -EMFILE;
+    } else {
+        lease=free_inode_lease_slot();
+        if(!lease)return -ENOMEM;
+        if(node->filesystem->first_inode_pin) {
+            const struct nas_fs_node provider=node_on_backing(node,backing);
+            int acquired=node->filesystem->first_inode_pin(&provider);
+            if(acquired)return acquired;
         }
-        ++mount_slot_at(i)->open_refs;return 0;
+        *lease=(struct inode_size_lease){
+            .backing=backing,.ino=node->ino,
+            .backend_inode=node->inode,.size=node->size
+        };
     }
-    return -ENODEV;
+    struct inode_attachment_hold *hold=reserve_attachment_hold(lease,slot);
+    if(!hold)return -ENOMEM;
+    ++hold->pins;
+    ++lease->refs;
+    ++slot->open_refs;
+    return 0;
 }
 int nas_vfs_node_unpin(const struct nas_fs_node *node) {
     if(!node || !node->mount || !node->filesystem)return -EINVAL;
     ensure_defaults();
-    for(unsigned i=0;i<mount_slots;i++)
-        if(mount_slot_at(i)->used && &mount_slot_at(i)->superblock==node->mount) {
-        if(node->mount_id!=mount_slot_at(i)->device_id)return -ESTALE;
-        if(node->filesystem!=node->mount->type)return -EINVAL;
-        if(!mount_slot_at(i)->open_refs)return -EINVAL;
-        struct inode_size_lease *lease=inode_lease(node);
-        if(!lease || !lease->refs)return -EINVAL;
-        if(lease_conflicts(lease,node))return -ESTALE;
-        --mount_slot_at(i)->open_refs;
-        if(!--lease->refs) {
-            /* A final inode owner cannot retain an advisory lock. In
-             * particular, an unlinked inode may be immediately recycled. */
-            for(unsigned n=0;n<NAS_VFS_FLOCK_LIMIT;n++)
-                if(flock_matches_node(&vfs_flocks[n],node))
-                    vfs_flocks[n]=(struct vfs_flock_entry){0};
-            /* Publish the release BEFORE invoking the backend: tmpfs
-             * orphan cleanup may now query nas_vfs_inode_is_pinned().
-             * The current node is valid for this final owner invocation. */
-            *lease=(struct inode_size_lease){0};
-            if(node->filesystem && node->filesystem->last_inode_unpin)
-                node->filesystem->last_inode_unpin(node);
-        }
-        return 0;
+    struct mount_slot *slot=node_attachment_slot(node);
+    if(!slot) {
+        for(unsigned i=0;i<mount_slots;i++)
+            if(mount_slot_at(i)->used && &mount_slot_at(i)->superblock==node->mount)
+                return -ESTALE;
+        return -ENODEV;
     }
-    return -ENODEV;
+    if(node->filesystem!=slot->superblock.type || !slot->open_refs)return -EINVAL;
+    struct inode_size_lease *lease=inode_lease(node);
+    if(!lease || !lease->refs)return -EINVAL;
+    if(lease_conflicts(lease,node))return -ESTALE;
+    struct inode_attachment_hold *hold=attachment_hold(lease,slot);
+    if(!hold || hold->pins<=hold->writers)return -EINVAL;
+    --slot->open_refs;
+    if(!--hold->pins)release_attachment_hold(lease,hold);
+    if(!--lease->refs) {
+        for(unsigned n=0;n<NAS_VFS_FLOCK_LIMIT;n++)
+            if(flock_matches_node(&vfs_flocks[n],lease))
+                vfs_flocks[n]=(struct vfs_flock_entry){0};
+        /* Publish last backing release before provider orphan cleanup. */
+        const struct nas_fs_node provider=node_on_backing(node,lease->backing);
+        *lease=(struct inode_size_lease){0};
+        if(node->filesystem->last_inode_unpin)
+            node->filesystem->last_inode_unpin(&provider);
+    }
+    return 0;
 }
 
 /* Stable during a mount's lifetime even if preceding mount table entries

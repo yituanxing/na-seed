@@ -238,7 +238,7 @@ bool nas_fs_mmap_matches(struct nas_mapped_file *file,
                          const struct nas_fs_node *node) {
     if(!file || !file->refs || !node)return false;
     const struct nas_fs_node *mine=&file->node;
-    return nas_fs_node_same_identity(mine,node);
+    return nas_vfs_nodes_same_backing_inode(mine,node);
 }
 int64_t nas_fs_mmap_read(uint64_t fd, uint64_t offset,
                         uint8_t *buffer, uint64_t length) {
