@@ -17,11 +17,20 @@ struct nas_sched_scan {
 void nas_sched_scan_init(struct nas_sched_scan *,unsigned start_slot);
 struct nas_task *nas_sched_scan_next(struct nas_sched_scan *,unsigned *slot);
 #ifdef NAS_EXPERIMENT_READY_STREAM_LATENCY
-/* Only one expedited handoff may intervene between unchanged ordinary
- * cursor selections. Separate cursors keep both rings independently fair. */
+/* Separate cursors keep both selection orders independently fair. The
+ * standard experiment allows one shortcut; its burst variant permits
+ * up to four short selections before an unchanged ordinary choice. */
+#ifdef NAS_EXPERIMENT_READY_STREAM_BURST
+#define NAS_SCHED_STREAM_BURST_MAX 4U
+#define NAS_SCHED_STREAM_BURST_NS 3000000ULL
+#endif
 struct nas_sched_stream_policy {
     unsigned ordinary_cursor,stream_cursor;
     bool last_expedited;
+#ifdef NAS_EXPERIMENT_READY_STREAM_BURST
+    unsigned burst_picks;
+    uint64_t burst_start_ns;
+#endif
 };
 struct nas_task *nas_sched_stream_pick(struct nas_sched_stream_policy *,
                                        unsigned *slot);

@@ -218,6 +218,12 @@ struct nas_vfs_type {
      * and a read-only view of a writable volume must not opt in. */
     bool immutable_file_data;
 };
+/* Attachment restrictions are internal until the real namespace syscall
+ * transaction supports all requested policies. Values match MS_NOSUID and
+ * MS_NODEV, not filesystem-wide superblock flags. */
+#define NAS_VFS_MOUNT_NOSUID 2U
+#define NAS_VFS_MOUNT_NODEV 4U
+#define NAS_VFS_MOUNT_PRIVATE_RESTRICTIONS (NAS_VFS_MOUNT_NOSUID|NAS_VFS_MOUNT_NODEV)
 struct nas_vfs_mount {
     /* Registration source path is BORROWED only during attach. VFS stores
      * a separate, stable superblock+mountpoint snapshot until detach. */
@@ -234,6 +240,7 @@ struct nas_vfs_mount {
     bool allow_missing_mountpoint;
     bool permanent; /* bootstrap filesystem mounts cannot be detached */
     bool read_only;  /* per-mount restriction */
+    uint32_t private_restrictions; /* exact private attachment only */
     /* A block callback on this mount may suspend a kernel worker until IRQ
      * completion. User Task control-plane entry must then reject concurrent
      * access while that worker is inside the filesystem provider. */
@@ -250,6 +257,7 @@ struct nas_vfs_mount_snapshot {
      * not an ordinal or textual mountpoint prefix. */
     uint64_t mount_id,parent_id,device;
     bool read_only,permanent,super_read_only;
+    uint32_t private_restrictions;
 };
 /* ordinal is the nth LIVE attachment; success=0, end=-ENOENT.
  * All strings are copied and remain caller-owned after this returns. */
@@ -316,6 +324,10 @@ int nas_vfs_mount_tmpfs(const char *target,const char *source,
 int nas_vfs_mount_private_tmpfs(struct nas_vfs_mount_view *view,
                  const struct nas_vfs_path *target,uint32_t mode,bool read_only,
                  uint64_t max_pages,uint64_t max_inodes,uint64_t *receipt);
+int nas_vfs_mount_private_tmpfs_with_flags(struct nas_vfs_mount_view *view,
+                 const struct nas_vfs_path *target,uint32_t mode,bool read_only,
+                 uint64_t max_pages,uint64_t max_inodes,uint32_t restrictions,
+                 uint64_t *receipt);
 int nas_vfs_umount_private_tmpfs(uint64_t receipt);
 int nas_vfs_umount_tmpfs(const char *target);
 /* After every userspace Task has exited, unmount runtime tmpfs attachments

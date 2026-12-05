@@ -7,6 +7,7 @@
 #include "../fs/vfs.h"
 #ifdef NAS_ENABLE_M253_NONROOT_DAC
 #include "../fs/dac.h"
+#include "exec_setid.h"
 #endif
 #include "../tmpfs.h"
 #include "../task.h"
@@ -67,8 +68,9 @@ static struct exec_snapshot {
 /* All staged executable sources still require the caller's real VFS DAC
  * execute permission. Set-ID ELF images on the physical, POSIX-metadata
  * ext4 root are admitted for a kernel-owned, transactional credential
- * transition at exec commit. Other provider/mount set-ID policies are not
- * implemented (notably tmpfs MS_NOSUID), so they remain fail-closed.
+ * transition at exec commit. A NOSUID attachment suppresses set-ID
+ * semantics without denying otherwise permitted execution; unsupported
+ * unprotected set-ID providers remain fail-closed.
  * Dynamic PT_INTERP loaders are never privilege-transition sources. */
 static int exec_check_dac(const struct nas_fs_node *node,
                           struct nas_fs_node *validated,
@@ -76,7 +78,8 @@ static int exec_check_dac(const struct nas_fs_node *node,
     struct nas_fs_node fresh={0};
     int rc=nas_vfs_getattr(node,&fresh);
     if(rc)return rc;
-    if(nas_dac_nonroot() && (fresh.mode&06000U)) {
+    if(nas_dac_nonroot() &&
+       (nas_exec_effective_setid_mode(fresh.mount,fresh.mode)&06000U)) {
         if(dynamic_loader || !node->mount || !node->filesystem ||
            !node->filesystem->exec_source_label ||
            strcmp(node->filesystem->exec_source_label,"lwext4") ||
@@ -426,30 +429,9 @@ uint64_t nas_task_execve(uint64_t pathname, uint64_t argv, uint64_t envp,
      * setuid helper may regain ONLY NaSeed's implemented capability subset;
      * saved IDs are copied from the post-transition effective IDs as Linux
      * execve requires. No file-capability xattrs are granted or fabricated. */
-    if(!scripted && (executable_cred_source.mode&06000U)) {
-        if(executable_cred_source.mode&04000U) {
-            const bool raise_root=staged_credentials.euid!=0 &&
-                                  executable_cred_source.uid==0;
-            nas_cred_effective_uid(&staged_credentials,
-                                   executable_cred_source.uid);
-            if(raise_root) {
-                staged_credentials.cap_initialized=true;
-                staged_credentials.cap_effective=NAS_CAP_SUPPORTED;
-                staged_credentials.cap_permitted=NAS_CAP_SUPPORTED;
-            }
-        }
-        /* Without group-execute, Linux treats S_ISGID on regular files as
-         * a locking bit rather than granting a new effective group. */
-        if((executable_cred_source.mode&02000U) &&
-           (executable_cred_source.mode&0010U))
-            staged_credentials.egid=staged_credentials.fsgid=
-                executable_cred_source.gid;
-    }
-    staged_credentials.fsuid=staged_credentials.euid;
-    staged_credentials.fsgid=staged_credentials.egid;
-    staged_credentials.suid=staged_credentials.euid;
-    staged_credentials.sgid=staged_credentials.egid;
-    nas_cap_exec_reset(&staged_credentials);
+    const bool committed_setid=nas_exec_stage_identity(&staged_credentials,
+                   executable_cred_source.mount,executable_cred_source.mode,
+                   executable_cred_source.uid,executable_cred_source.gid,scripted);
 #endif
     /* Reset the compact pool on EVERY new exec, including retry after
      * failed syscall; do not retain stale pointers from prior attempts. */
@@ -613,7 +595,7 @@ uint64_t nas_task_execve(uint64_t pathname, uint64_t argv, uint64_t envp,
      * untouched. Never infer privilege from an untrusted pathname/argv. */
 #ifdef NAS_ENABLE_M253_NONROOT_DAC
     TASK.credentials=staged_credentials;
-    if(!scripted && (executable_cred_source.mode&06000U)) {
+    if(committed_setid) {
         nas_print("[EXEC REAL SETID] pid=");nas_dec(TASK.tgid);
         nas_print(" euid=");nas_dec(TASK.credentials.euid);
         nas_print(" egid=");nas_dec(TASK.credentials.egid);

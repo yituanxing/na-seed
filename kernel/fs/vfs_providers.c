@@ -502,12 +502,15 @@ static struct runtime_tmpfs {
 static int mount_tmpfs(const char *target,const char *source,
                         uint32_t mode,bool read_only,uint64_t max_pages,
                         uint64_t max_inodes,bool strict_atime,
-                        bool bootstrap,struct nas_vfs_mount_view *view,
+                        bool bootstrap,uint32_t restrictions,
+                        struct nas_vfs_mount_view *view,
                         const struct nas_vfs_path *covered,uint64_t *receipt) {
     if(!target || !source || !source[0] ||
        strlen(target)>=sizeof(runtime_tmpfs[0].target) ||
        strlen(source)>=sizeof(runtime_tmpfs[0].source) ||
-       (mode&~07777U) || !max_pages || !max_inodes)return -EINVAL;
+       (mode&~07777U) || !max_pages || !max_inodes ||
+       (restrictions&~NAS_VFS_MOUNT_PRIVATE_RESTRICTIONS) ||
+       (restrictions && !view))return -EINVAL;
     struct runtime_tmpfs *entry=NULL;
     for(unsigned i=0;i<NAS_RUNTIME_TMPFS_MAX;i++)
         if(!runtime_tmpfs[i].used) {entry=&runtime_tmpfs[i];break;}
@@ -526,7 +529,8 @@ static int mount_tmpfs(const char *target,const char *source,
     entry->mount=(struct nas_vfs_mount){
         .mountpoint=entry->target,.type=&tmp_type,
         .private_data=root,.source_label=entry->source,
-        .allow_missing_mountpoint=bootstrap,.read_only=read_only
+        .allow_missing_mountpoint=bootstrap,.read_only=read_only,
+        .private_restrictions=restrictions
     };
     uint64_t id=0;
     int rc=view ? nas_vfs_mount_view_register_private(
@@ -549,11 +553,18 @@ int nas_vfs_mount_tmpfs(const char *target,const char *source,
                         uint32_t mode,bool read_only,uint64_t max_pages,
                         uint64_t max_inodes,bool strict_atime) {
     return mount_tmpfs(target,source,mode,read_only,max_pages,max_inodes,
-                       strict_atime,false,NULL,NULL,NULL);
+                       strict_atime,false,0,NULL,NULL,NULL);
 }
 int nas_vfs_mount_private_tmpfs(struct nas_vfs_mount_view *view,
                  const struct nas_vfs_path *target,uint32_t mode,bool read_only,
                  uint64_t max_pages,uint64_t max_inodes,uint64_t *receipt) {
+    return nas_vfs_mount_private_tmpfs_with_flags(view,target,mode,read_only,
+                        max_pages,max_inodes,0,receipt);
+}
+int nas_vfs_mount_private_tmpfs_with_flags(struct nas_vfs_mount_view *view,
+                 const struct nas_vfs_path *target,uint32_t mode,bool read_only,
+                 uint64_t max_pages,uint64_t max_inodes,uint32_t restrictions,
+                 uint64_t *receipt) {
     if(!receipt)return -EINVAL;
     *receipt=0;
     if(!view || !target)return -EINVAL;
@@ -562,7 +573,7 @@ int nas_vfs_mount_private_tmpfs(struct nas_vfs_mount_view *view,
     int rc=nas_vfs_path_string(target,path);
     if(rc)return rc;
     return mount_tmpfs(path,"tmpfs",mode,read_only,max_pages,max_inodes,
-                       false,false,view,target,receipt);
+                       false,false,restrictions,view,target,receipt);
 }
 static int detach_runtime_tmpfs(struct runtime_tmpfs *entry) {
     int rc=nas_vfs_unregister_mount(&entry->mount);
@@ -2111,7 +2122,7 @@ int nas_vfs_register_pseudo_mounts(void) {
     uint64_t limit=nas_managed_frames()/2U;
     if(!limit)limit=1;
     rc=mount_tmpfs("/tmp","tmpfs",01777U,false,limit,limit,false,
-                    true,NULL,NULL,NULL);
+                    true,0,NULL,NULL,NULL);
     if(rc)goto rollback;
     external_pseudos_mounted=true;
     return 0;

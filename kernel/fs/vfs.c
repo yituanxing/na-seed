@@ -425,7 +425,7 @@ int nas_vfs_register_mount(const struct nas_vfs_mount *mount) {
                       mount->mountpoint && !strcmp(mount->mountpoint,"/");
     if(external_boot_root_pending && !initial_root)return -EBUSY;
     if(!initial_root)ensure_defaults();
-    if (!mount || !mount->type || !mount->type->root ||
+    if (!mount || mount->private_restrictions || !mount->type || !mount->type->root ||
         !mount->type->lookup_child || !mount->type->name ||
         !canonical_mountpoint(mount->mountpoint))
         return -EINVAL;
@@ -761,6 +761,7 @@ int nas_vfs_mount_view_snapshot(const struct nas_vfs_mount_view *view,
         /* Today the root ext4 remount changes both the live provider and
          * its view. There are no read-only bind views yet. */
         out->super_read_only=out->read_only;
+        out->private_restrictions=mnt->private_restrictions;
         out->permanent=mnt->permanent;
         return 0;
     }
@@ -2472,6 +2473,11 @@ int nas_vfs_open_path_in_view(struct nas_vfs_mount_view *view,
     if(!created && options->create && options->exclusive)rc=-EEXIST;
     struct nas_fs_node node={0};
     if(!rc)rc=nas_vfs_path_node(&target_path,&node);
+    /* The exact validated attachment controls device activation; do not
+     * consult the parent, a textual path, or a global device registry. */
+    const uint32_t file_kind=node.mode&0170000U;
+    if(!rc && !options->path_only && (file_kind==0020000U || file_kind==0060000U) &&
+       (node.mount->private_restrictions&NAS_VFS_MOUNT_NODEV))rc=-EACCES;
     if(!rc && view && write_intent && !private_write_target(view,&node))rc=-EROFS;
     if(!rc && options->directory_only && !node.is_dir)rc=-ENOTDIR;
     if(!rc && view && !options->path_only && !node.is_dir &&
@@ -2897,6 +2903,7 @@ int nas_vfs_mount_view_register_private(struct nas_vfs_mount_view *view,
        !registration->type || !registration->type->root ||
        !registration->type->lookup_child || !registration->type->name ||
        registration->permanent ||
+       (registration->private_restrictions&~NAS_VFS_MOUNT_PRIVATE_RESTRICTIONS) ||
        registration->fallback_on_miss || registration->allow_missing_mountpoint ||
        registration->worker_io)return -EINVAL;
     if(!registration->read_only &&

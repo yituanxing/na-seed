@@ -132,19 +132,24 @@ int main(void) {
     polling->wait.deadline_active=false;
 
     /* Keep adversarial receive waiters always ready. Both rings progress;
-     * each expedited token is followed by an actual ordinary dispatch. */
+     * ordinary picks must use the unchanged cursor despite expedited work. */
     mark_ready(0);mark_ready(4);mark_ready(10);
     struct nas_sched_stream_policy policy={0};
     unsigned slot,seen=0,last_stream=EP_READER;
     struct nas_sched_scan ordinary;
     nas_sched_scan_init(&ordinary,0);
     for(unsigned j=0;j<50;j++) {
-        bool was=policy.last_expedited;
+        bool has_credit=!policy.last_expedited;
+#ifdef NAS_EXPERIMENT_READY_STREAM_BURST
+        /* Advances much less than the time budget: exhaust count credit. */
+        now+=1000U;
+        has_credit=policy.burst_picks<NAS_SCHED_STREAM_BURST_MAX;
+#endif
         unsigned ordinary_before=policy.ordinary_cursor;
         struct nas_task *selected=nas_sched_stream_pick(&policy,&slot);
         assert(selected==&tasks[slot]);
         seen|=1U<<slot;
-        if(!was) {
+        if(has_credit) {
             assert(policy.last_expedited);
             assert(slot==polling_slot || slot==epolling_slot);
             assert(slot!=last_stream);
@@ -158,6 +163,28 @@ int main(void) {
         }
     }
     assert(seen==((1U<<0)|(1U<<2)|(1U<<4)|(1U<<7)|(1U<<10)));
+#ifdef NAS_EXPERIMENT_READY_STREAM_BURST
+    assert(!policy.burst_picks); /* 50 handoffs finish 10 complete bursts. */
+    assert(nas_sched_stream_pick(&policy,&slot));
+    assert(policy.burst_picks==1);
+    now=policy.burst_start_ns+NAS_SCHED_STREAM_BURST_NS-1;
+    assert(nas_sched_stream_pick(&policy,&slot));
+    assert(policy.burst_picks==2);
+    /* Slow stream task ran for the remaining budget. Expire at equality,
+     * even though count credit is left and both real providers have data. */
+    now=policy.burst_start_ns+NAS_SCHED_STREAM_BURST_NS;
+    unsigned expected;
+    nas_sched_scan_init(&ordinary,policy.ordinary_cursor);
+    struct nas_task *normal=nas_sched_scan_next(&ordinary,&expected);
+    assert(normal && nas_sched_stream_pick(&policy,&slot)==normal);
+    assert(!policy.last_expedited && !policy.burst_picks && slot==expected);
+    assert(nas_sched_stream_pick(&policy,&slot) && policy.burst_picks==1);
+    now=policy.burst_start_ns-1; /* fail closed on an anomalous clock */
+    nas_sched_scan_init(&ordinary,policy.ordinary_cursor);
+    normal=nas_sched_scan_next(&ordinary,&expected);
+    assert(normal && nas_sched_stream_pick(&policy,&slot)==normal);
+    assert(!policy.last_expedited && !policy.burst_picks && slot==expected);
+#endif
 
     /* Direct wait reads preserve the File slot after the integer fd changes.
      * No socket transmit, empty receive/EOF, timeout, or disposed Task hint. */

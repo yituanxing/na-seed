@@ -9,6 +9,7 @@
 #undef nas_vfs_register_default_mounts
 #undef nas_vfs_register_pseudo_mounts
 #include "../kernel/fs/file_io.c"
+#include "../kernel/task/exec_setid.h"
 
 static _Alignas(4096) uint8_t pages[16][4096];
 static unsigned refs[16];
@@ -121,8 +122,69 @@ static void detached_mapping_contract(void) {
     assert(!dentry_live);
 }
 
+static int special_lookup(const struct nas_fs_node *parent,const char *leaf,
+                          struct nas_fs_node *out) {
+    if(!strcmp(leaf,"character")) {
+        *out=(struct nas_fs_node){.ino=101,.mode=0020666,.rdev=(1U<<8)|3};
+        return 0;
+    }
+    if(!strcmp(leaf,"block")) {
+        *out=(struct nas_fs_node){.ino=102,.mode=0060666,.rdev=8U<<8};
+        return 0;
+    }
+    if(!strcmp(leaf,"socket")) {
+        *out=(struct nas_fs_node){.ino=103,.mode=0140666};
+        return 0;
+    }
+    return child_lookup(parent,leaf,out);
+}
+static void nodev_contract(void) {
+    struct nas_vfs_type provider=type;
+    provider.read_only=true;
+    provider.lookup_child=special_lookup;
+    struct nas_vfs_mount base={.type=&provider,.mountpoint="/"};
+    struct nas_vfs_mount restricted_mount={.type=&provider,.mountpoint="/child",
+        .read_only=true,.private_restrictions=NAS_VFS_MOUNT_NODEV};
+    struct nas_vfs_mount unrestricted_mount=restricted_mount;
+    unrestricted_mount.private_restrictions=0;
+    assert(nas_vfs_register_mount(&restricted_mount)==-EINVAL);
+    assert(nas_vfs_register_mount(&base)==0);
+    for(unsigned i=0;i<2;i++) {
+        struct nas_vfs_mount_view *view=NULL;
+        struct nas_vfs_path cover={0},path={0};
+        struct nas_fs_node node={0};
+        uint64_t id=0;
+        const struct nas_vfs_mount *mount=i ? &restricted_mount : &unrestricted_mount;
+        assert(nas_vfs_mount_view_capture(&view)==0);
+        assert(nas_fs_lookup_path_in_view(view,NULL,NULL,"/child",true,&cover)==0);
+        assert(nas_vfs_mount_view_register_private(view,&cover,mount,&id)==0 && id);
+        const struct nas_vfs_open_options rd={.follow_final=true};
+        const struct nas_vfs_open_options opath={.follow_final=true,.path_only=true};
+        const char *devs[]={"/child/character","/child/block"};
+        for(unsigned j=0;j<2;j++) {
+            /* Without NODEV the preexisting scoped special-device support
+             * limit remains EOPNOTSUPP. NODEV itself denies before dispatch. */
+            assert(nas_vfs_open_path_in_view(view,NULL,NULL,devs[j],&rd,&node,&path)
+                   ==(i ? -EACCES : -EOPNOTSUPP));
+            assert(nas_vfs_open_path_in_view(view,NULL,NULL,devs[j],&opath,&node,&path)==0);
+            assert(node.rdev && node.mount_id==id);
+            assert(nas_vfs_path_put(&path)==0 && nas_vfs_node_unpin(&node)==0);
+        }
+        /* NODEV must not change FIFO/socket semantics or the global view. */
+        assert(nas_vfs_open_path_in_view(view,NULL,NULL,"/child/fifo",&rd,&node,&path)==-EOPNOTSUPP);
+        assert(nas_vfs_open_path_in_view(view,NULL,NULL,"/child/socket",&rd,&node,&path)==-EOPNOTSUPP);
+        assert(nas_vfs_open_path_at(NULL,NULL,"/child/character",&rd,&node,&path)==0);
+        assert(node.mount_id!=id && node.mount->private_restrictions==0);
+        assert(nas_vfs_path_put(&path)==0 && nas_vfs_node_unpin(&node)==0);
+        assert(nas_vfs_path_put(&cover)==0);
+        assert(nas_vfs_mount_view_unregister_private(view,mount,id)==0);
+        nas_vfs_mount_view_put(view);
+    }
+    assert(nas_vfs_unregister_mount(&base)==0);
+}
 int main(void) {
     defaults_ready=true;
+    nodev_contract();
     struct nas_vfs_type immutable=type;
     immutable.read_only=true;
     const struct nas_vfs_mount underlay={.type=&immutable,.mountpoint="/"};
@@ -146,7 +208,9 @@ int main(void) {
     assert(nas_fs_lookup_path_in_view(b,NULL,NULL,"/child",true,&db)==0);
     uint64_t one=0,two=0;
     assert(nas_vfs_mount_private_tmpfs(a,&db,0700,false,4,7,&reject)==-EXDEV && !reject);
-    assert(nas_vfs_mount_private_tmpfs(a,&da,0700,false,4,7,&one)==0 && one);
+    assert(nas_vfs_mount_private_tmpfs_with_flags(a,&da,0700,false,4,7,8,&one)==-EINVAL && !one);
+    assert(nas_vfs_mount_private_tmpfs_with_flags(a,&da,0700,false,4,7,
+               NAS_VFS_MOUNT_NOSUID|NAS_VFS_MOUNT_NODEV,&one)==0 && one);
     assert(nas_vfs_mount_private_tmpfs(a,&da,0700,false,4,7,&reject)==-EEXIST && !reject);
     assert(nas_vfs_mount_private_tmpfs(b,&db,0755,true,3,5,&two)==0 && two!=one);
     assert(nas_fs_lookup_path_in_view(a,NULL,NULL,"/child",true,&la)==0);
@@ -201,6 +265,27 @@ int main(void) {
     assert(nas_vfs_open_path_in_view(a,NULL,NULL,"/child/nested/data",&rw,
                                       &file->vnode,&file->vpath)==0);
     assert(file->vpath.view==a && file->vnode.mount_id==one);
+    assert(nas_vfs_chown(&file->vnode,0,42)==0);
+    assert(nas_vfs_chmod(&file->vnode,06755)==0);
+    struct nas_fs_node metadata={0};
+    assert(nas_vfs_getattr(&file->vnode,&metadata)==0 && (metadata.mode&07777U)==06755U);
+    assert(metadata.uid==0 && metadata.gid==42);
+    assert(nas_exec_effective_setid_mode(metadata.mount,metadata.mode)==0100755U);
+#ifdef NAS_ENABLE_M253_NONROOT_DAC
+    struct nas_credentials creds={.euid=1000,.egid=1001,.cap_initialized=true};
+    assert(!nas_exec_stage_identity(&creds,metadata.mount,metadata.mode,
+                                    metadata.uid,metadata.gid,false));
+    assert(creds.euid==1000 && creds.suid==1000 && creds.fsuid==1000 &&
+           creds.egid==1001 && creds.sgid==1001 && creds.fsgid==1001 &&
+           !nas_cap_effective(&creds));
+    /* Compare the genuine shared staging code without NOSUID. A separate
+     * provider DAC gate still restricts which set-ID files can invoke it. */
+    assert(nas_exec_stage_identity(&creds,nb.mount,metadata.mode,
+                                   metadata.uid,metadata.gid,false));
+    assert(creds.euid==0 && creds.suid==0 && creds.egid==42 &&
+           nas_cap_effective(&creds)==NAS_CAP_SUPPORTED);
+#endif
+
     const uint8_t value=0x76;
     uint8_t got=0;
     assert(nas_vfs_write_at(&file->vnode,0,&value,1)==1);

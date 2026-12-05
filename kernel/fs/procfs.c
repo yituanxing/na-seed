@@ -695,6 +695,14 @@ static void mount_field(struct nas_mount_stream *s,const char *field) {
         }
     }
 }
+/* Per-attachment restrictions precede the mountinfo separator. They do
+ * not appear in the shared superblock option field. */
+static void mount_attachment_options(struct nas_mount_stream *s,
+                                     const struct nas_vfs_mount_snapshot *mount) {
+    mount_word(s,mount->read_only?" ro":" rw");
+    if(mount->private_restrictions&NAS_VFS_MOUNT_NOSUID)mount_word(s,",nosuid");
+    if(mount->private_restrictions&NAS_VFS_MOUNT_NODEV)mount_word(s,",nodev");
+}
 static int64_t proc_mounts_read(const struct nas_vfs_mount_view *view,
                                 uint64_t offset,uint8_t *output,unsigned size) {
     if(!size)return 0;
@@ -709,7 +717,8 @@ static int64_t proc_mounts_read(const struct nas_vfs_mount_view *view,
         mount_field(&stream,mount.source);mount_ch(&stream,' ');
         mount_field(&stream,mount.target);mount_ch(&stream,' ');
         mount_field(&stream,mount.fstype);
-        mount_word(&stream,mount.read_only?" ro 0 0\n":" rw 0 0\n");
+        mount_attachment_options(&stream,&mount);
+        mount_word(&stream," 0 0\n");
         if(stream.produced==size)return (int64_t)size;
     }
 }
@@ -738,7 +747,8 @@ static int64_t proc_mountinfo_read(const struct nas_vfs_mount_view *view,
         mount_decimal(&s,(mount.device&0xffU)|((mount.device>>12)&~0xffULL));
         mount_word(&s," / ");
         mount_field(&s,mount.target);
-        mount_word(&s,mount.read_only?" ro - ":" rw - ");
+        mount_attachment_options(&s,&mount);
+        mount_word(&s," - ");
         mount_field(&s,mount.fstype);mount_ch(&s,' ');
         mount_field(&s,mount.source);
         mount_word(&s,mount.super_read_only?" ro\n":" rw\n");

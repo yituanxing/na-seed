@@ -794,7 +794,7 @@ static uint64_t open_path_owned(const char *path,
         if(!rc) {
             have_node=true;
             kind=opened_node.is_dir?FD_DIR:FD_ARCHIVE;
-            if((opened_node.mode&0170000U)==0020000U) {
+            if(!path_only && (opened_node.mode&0170000U)==0020000U) {
                 /* VFS is the namespace authority; the class registry is
                  * ONLY the rdev -> live FileOps/backend owner. Resolve
                  * before publishing any process FD, while the real inode

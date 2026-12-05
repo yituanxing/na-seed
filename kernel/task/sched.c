@@ -318,6 +318,15 @@ static void native_dispatcher(void) {
                 nas_dec(next->pid);nas_print("\n");
                 stream_handoff_reported=true;
             }
+#ifdef NAS_EXPERIMENT_READY_STREAM_BURST
+            static bool stream_burst_reported;
+            if(native_stream_policy.last_expedited &&
+               native_stream_policy.burst_picks>1U && !stream_burst_reported) {
+                nas_print("[SCHED STREAM BURST] consecutive expedited native handoff pid=");
+                nas_dec(next->pid);nas_print("\n");
+                stream_burst_reported=true;
+            }
+#endif
 #endif
             /* Publish a REAL native Task handoff, not the retired
              * scheduler's frame-copy "to" result. Pipeline acceptance

@@ -96,6 +96,8 @@ static uint64_t write_mounted_statfs(const struct nas_fs_node *node,
     result.frsize=(int64_t)fs.fragment_size;
     result.flags=(node->mount->read_only || node->filesystem->read_only)
         ? 1 : 0; /* Linux ST_RDONLY */
+    if(node->mount->private_restrictions&NAS_VFS_MOUNT_NOSUID)result.flags|=2; /* ST_NOSUID */
+    if(node->mount->private_restrictions&NAS_VFS_MOUNT_NODEV)result.flags|=4; /* ST_NODEV */
     return nas_user_write_bytes(destination,(const uint8_t *)&result,
                                 sizeof(result)) ? 0:(uint64_t)-EFAULT;
 }

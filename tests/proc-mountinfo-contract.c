@@ -22,14 +22,15 @@ int nas_vfs_mount_view_snapshot(const struct nas_vfs_mount_view *view,
         /* Include a name with whitespace and 12-bit major/20-bit minor. */
         *out=(struct nas_vfs_mount_snapshot){.source="sandbox~tmp",.fstype="tmpfs",
             .target="/run/p a\\th",.mount_id=43,.parent_id=8,
-            .device=0x120029U,.read_only=true,.super_read_only=true};
+            .device=0x120029U,.read_only=true,.super_read_only=true,
+            .private_restrictions=NAS_VFS_MOUNT_NOSUID|NAS_VFS_MOUNT_NODEV};
     } else return -ENOENT;
     return 0;
 }
 int main(void) {
     static const char root[]="8 8 0:8 / / rw - ext4 disk rw\n";
     static const char all[]="8 8 0:8 / / rw - ext4 disk rw\n"
-        "43 8 512:297 / /run/p\\040a\\134th ro - tmpfs sandbox~tmp ro\n";
+        "43 8 512:297 / /run/p\\040a\\134th ro,nosuid,nodev - tmpfs sandbox~tmp ro\n";
     uint8_t output[256]={0};
     unsigned total=0;
     for(;;) {
@@ -49,6 +50,11 @@ int main(void) {
     static const char mounts[]="disk / ext4 rw 0 0\n";
     n=proc_task_mount_table_read(NAS_PROC_MOUNTS,&thread,0,output,sizeof(output));
     assert(n==sizeof(mounts)-1U && !memcmp(output,mounts,(size_t)n));
+    static const char mounts_all[]="disk / ext4 rw 0 0\n"
+        "sandbox~tmp /run/p\\040a\\134th tmpfs ro,nosuid,nodev 0 0\n";
+    n=proc_task_mount_table_read(NAS_PROC_MOUNTS,&leader,0,output,sizeof(output));
+    assert(n==sizeof(mounts_all)-1U && !memcmp(output,mounts_all,(size_t)n));
+
     thread.state=NAS_TASK_ZOMBIE;
     assert(proc_task_mount_table_read(NAS_PROC_PID_MOUNTINFO,&thread,0,
                                       output,sizeof(output))==-ENOENT);

@@ -43,6 +43,14 @@ case "$bootstrap_defaults" in
          { echo "vendor-default bootstrap is only an explicit Alpine diagnostic" >&2; exit 2; } ;;
     *) exit 2 ;;
 esac
+stream_burst=${NAS_EXPERIMENT_READY_STREAM_BURST:-0}
+case "$stream_burst" in
+    0) ;;
+    1) test "$stream_latency" = 1 && test "$bootstrap_defaults" = 0 &&
+         { test "$xfwm_wait" = 1 && test "$xfwm_compositor" = stock; } ||
+         { echo "stream burst requires opt-in original unseeded Alpine with stream sampling" >&2; exit 2; } ;;
+    *) exit 2 ;;
+esac
 root="$work/root"
 mkdir -p "$work"
 version=3.23.7
@@ -236,6 +244,7 @@ e2fsck -fn "$disk"
 if [ "$arch" = x86_64 ]; then
     out="$work/kernel"
     make ARCH=x86_64 OUT="$out" NAS_ENABLE_LWEXT4=1 NAS_ENABLE_VIRTIO_BLK=1 \
+        NAS_EXPERIMENT_READY_STREAM_BURST="$stream_burst" \
         NAS_EXPERIMENT_READY_STREAM_LATENCY="$stream_latency" \
         NAS_DIAG_ALPINE_XFWM_WAIT="$xfwm_wait" \
         NAS_ENABLE_M191_ALPINE_ROOT=1 NAS_ENABLE_VIRTIO_GPU=1 NAS_ENABLE_VIRTIO_INPUT=1 \
@@ -251,6 +260,15 @@ if [ "$arch" = x86_64 ]; then
             { echo "requested stream scheduling missing from the real boot kernel" >&2; exit 2; }
     elif grep -Eq '[[:space:]]nas_sched_stream_pick$' "$out/stream-latency-symbols.txt"; then
         echo "unexpected stream policy in the control boot kernel" >&2
+        exit 2
+    fi
+    strings "$out/kernel.elf" > "$out/stream-burst-strings.txt"
+    burst_marker='[SCHED STREAM BURST] consecutive expedited native handoff pid='
+    if [ "$stream_burst" = 1 ]; then
+        grep -Fq "$burst_marker" "$out/stream-burst-strings.txt" ||
+            { echo "requested bounded stream burst missing from the real boot kernel" >&2; exit 2; }
+    elif grep -Fq "$burst_marker" "$out/stream-burst-strings.txt"; then
+        echo "unexpected stream burst marker in nonburst boot kernel" >&2
         exit 2
     fi
     cp "$work/rescue.cpio" "$out/iso/boot/rootfs.cpio"
