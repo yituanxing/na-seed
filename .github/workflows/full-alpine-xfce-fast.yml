@@ -66,7 +66,9 @@ jobs:
           sh -n tests/full-alpine-rootfs.sh
           sh -n tests/full-alpine-install.sh
           python3 -m py_compile tests/full-alpine-boot.py tests/full-alpine-x11-pixel-probe.py \
-            tests/full-alpine-xfwm-preference.py tests/full-alpine-xfce-bus-probe.py
+            tests/full-alpine-xfwm-preference.py tests/full-alpine-xfce-bus-probe.py \
+            tests/full-alpine-qmp-frame.py
+          python3 tests/full-alpine-host-scanout-contract.py
           python3 tests/full-alpine-xfce-bus-probe-contract.py
           python3 tests/full-alpine-xfwm-bootstrap-defaults-contract.py
           timeout 12 python3 tests/full-alpine-stream-rtt.py
@@ -122,6 +124,7 @@ jobs:
       - name: Boot genuine Alpine LightDM/Xorg/Xfce with VirGL and open Thunar
         env:
           NAS_ALPINE_X86_ACCEL: kvm
+          NAS_DIAG_ALPINE_HOST_SCANOUT: ${{ (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-host-scanout-observer]')) && '1' || '0' }}
           NAS_ALPINE_BURST_COMPOSITOR_AB: ${{ (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-burst-compositor-ab]')) && '1' || '0' }}
           NAS_ALPINE_XFWM_COMPOSITOR: ${{ matrix.xfwm_compositor }}
           NAS_EXPERIMENT_READY_STREAM_LATENCY: ${{ matrix.stream_latency }}
@@ -151,4 +154,5 @@ jobs:
             build/full-alpine-xfce/x86_64/apk-world.txt
             build/full-alpine-xfce/x86_64/*-serial.log
             build/full-alpine-xfce/x86_64/*.xwd
+            build/full-alpine-xfce/x86_64/*-qmp-*.ppm
           if-no-files-found: ignore

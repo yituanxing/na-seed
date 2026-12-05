@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Boot a normally installed distro root; no application-specific guest shim."""
 import os
+from importlib import import_module
+from tempfile import TemporaryDirectory
 from pathlib import Path
 import sys
 import time
@@ -59,6 +61,32 @@ else:
              "-device", "virtio-keyboard-device", "-device", "virtio-mouse-device"]
     if arch == "aarch64":
         args += ["-semihosting-config", "enable=on,target=native"]
+
+# Independent host console observation only. Never used as a desktop PASS.
+qmp_dir = None
+if fast_desktop and os.environ.get("NAS_DIAG_ALPINE_HOST_SCANOUT") == "1":
+    qmp_dir = TemporaryDirectory(prefix="na-qmp-", dir="/tmp")
+    qmp_address = Path(qmp_dir.name) / "monitor"
+    args += ["-qmp", f"unix:{qmp_address},server=on,wait=off"]
+
+def host_scanout_samples(stage):
+    if qmp_dir is None:
+        return
+    observer = import_module("full-alpine-qmp-frame")
+    samples = [
+        ("SDL_WINDOW", work / f"{phase}-sdl-{stage}.xwd", observer.capture_sdl_window),
+        ("QMP_FRAME", work / f"{phase}-qmp-{stage}.ppm",
+         lambda path: observer.capture(qmp_address, path)),
+    ]
+    for source, path, capture in samples:
+        try:
+            width, height, colors, nonblack = capture(path)
+            print(f"ALPINE_{source} stage={stage} width={width} height={height} "
+                  f"colors={colors} sampled_nonblack={nonblack}", flush=True)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            path.unlink(missing_ok=True)
+            print(f"ALPINE_{source} stage={stage} unavailable={exc}", flush=True)
+
 
 def observe_serial(guest, seconds):
     """Keep QEMU's stdio PTY flowing without sending guest commands."""
@@ -391,6 +419,7 @@ with log.open("w") as output:
                 else:
                     print(f"X11_HOST_SCANOUT colors={colors} changed={changed} "
                           f"serial_chars={serial_chars}", flush=True)
+                    host_scanout_samples("failed-sdl-gate")
                     # Observe the shared session path before the many separate
                     # X11 probes; this does not launch a new bus/activate a service.
                     if fast_desktop:
@@ -454,7 +483,9 @@ with log.open("w") as output:
                                   flush=True)
                         except (OSError, subprocess.SubprocessError, AssertionError) as exc:
                             print(f"X11_HOST_LATE_DIAGNOSTIC unavailable={exc}", flush=True)
+                        host_scanout_samples("late-sdl-diagnostic")
                     raise RuntimeError("stock Xfce did not produce real VirtIO-GPU host pixels")
+                host_scanout_samples("passed-sdl-gate")
                 run(wm_check, "STOCK_XFCE_WINDOW_MANAGER", 45)
                 if stream_rtt:
                     run(stream_rtt_probe, "ALPINE_STREAM_RTT_AFTER_PIXELS", 22, required=False)
@@ -563,6 +594,8 @@ with log.open("w") as output:
         if guest.isalive():
             guest.terminate(force=True)
         guest.close()
+        if qmp_dir is not None:
+            qmp_dir.cleanup()
 serial = log.read_text(errors="replace")
 assert "[M191 ROOT] original Alpine PID1 from mounted ext4: /sbin/init" in serial
 assert "[FAIL]" not in serial
