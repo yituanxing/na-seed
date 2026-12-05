@@ -397,6 +397,17 @@ int nas_vfs_open_path_at(const struct nas_vfs_path *start,
                          const struct nas_vfs_open_options *options,
                          struct nas_fs_node *owned,
                          struct nas_vfs_path *owned_path);
+/* Kernel-only read-only open for a captured view: the File must keep BOTH
+ * returned owners (inode pin and Path/view), and release both on final close.
+ * An explicit view permits O_PATH or existing regular/directory O_RDONLY;
+ * a capture alone is not a mutable or security-isolated mount namespace. */
+int nas_vfs_open_path_in_view(struct nas_vfs_mount_view *view,
+                              const struct nas_vfs_path *start,
+                              const struct nas_vfs_path *root_clamp,
+                              const char *path,
+                              const struct nas_vfs_open_options *options,
+                              struct nas_fs_node *owned,
+                              struct nas_vfs_path *owned_path);
 int nas_vfs_create_child(const struct nas_vfs_path *parent,
                          const char *leaf,uint64_t mode);
 /* Atomic special-inode publication under an owned parent Path. Initially

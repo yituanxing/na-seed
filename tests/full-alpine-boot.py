@@ -282,10 +282,45 @@ with log.open("w") as output:
                         "/home/desktop/.xsession-errors 2>/dev/null; true",
                         "STOCK_XFCE_DIAG", 100, required=False)
                     if fast_desktop:
-                        # LightDM has already authenticated and launched its
-                        # original session wrapper. Capture the REAL user
-                        # session error and wrapper script as-is. Do not
-                        # substitute a fake session or suppress failure.
+                        # Stock LightDM skips a logind seat when CanGraphical
+                        # is false. Query the existing owner and real seat,
+                        # then compare the DRM sysfs node with udev's on-disk
+                        # record and tag index. Do not re-trigger or fake it.
+                        run(
+                            "call() { timeout 6 dbus-send --system --print-reply "
+                            "--reply-timeout=3500 \"$@\"; }; "
+                            "bus=/org/freedesktop/DBus; login=/org/freedesktop/login1; "
+                            "owner() { call --dest=org.freedesktop.DBus \"$bus\" "
+                            "org.freedesktop.DBus.GetNameOwner \"string:$1\" | "
+                            "sed -n 's/^[[:space:]]*string \"\\(:[0-9.]*\\)\"$/\\1/p'; }; "
+                            "ld=$(owner org.freedesktop.login1); "
+                            "dm=$(owner org.freedesktop.DisplayManager); "
+                            "printf 'ALPINE_LOGIN_BUS_OWNERS login1=%s lightdm=%s\\n' \"$ld\" \"$dm\"; "
+                            "for name in \"$ld\" \"$dm\"; do "
+                            "[ -z \"$name\" ] || call --dest=org.freedesktop.DBus \"$bus\" "
+                            "org.freedesktop.DBus.GetConnectionUnixProcessID \"string:$name\"; "
+                            "done; if [ -n \"$ld\" ]; then echo ALPINE_LOGIN_LIST_SEATS; "
+                            "call --dest=\"$ld\" \"$login\" org.freedesktop.login1.Manager.ListSeats; "
+                            "echo ALPINE_LOGIN_SEAT0_PROPERTIES; "
+                            "call --dest=\"$ld\" \"$login/seat/seat0\" "
+                            "org.freedesktop.DBus.Properties.GetAll string:org.freedesktop.login1.Seat; "
+                            "fi; if [ -n \"$dm\" ]; then echo ALPINE_DISPLAY_MANAGER_SEATS; "
+                            "call --dest=\"$dm\" /org/freedesktop/DisplayManager "
+                            "org.freedesktop.DBus.Properties.Get "
+                            "string:org.freedesktop.DisplayManager string:Seats; fi; "
+                            "echo ALPINE_SEAT_DRM_UDEV; "
+                            "ls -l /sys/class/drm/card0 /sys/class/drm/card0/device /sys/dev/char/226:0 "
+                            "/dev/dri/card0 /sys/class/tty/tty0/active /run/udev/tags/seat "
+                            "/run/udev/tags/master-of-seat /run/udev/tags/master-of-seat/c226:0; "
+                            "readlink -f /sys/class/drm/card0; "
+                            "grep -n master-of-seat /etc/udev/rules.d/*seat*.rules "
+                            "/usr/lib/udev/rules.d/*seat*.rules /lib/udev/rules.d/*seat*.rules 2>/dev/null; "
+                            "cat /sys/class/drm/card0/uevent /run/udev/data/c226:0; "
+                            "timeout 6 udevadm info --query=all --name=/dev/dri/card0; "
+                            "echo ALPINE_LOGIN_SEAT_DIAG_END; true",
+                            "ALPINE_LOGIN_SEAT_DIAG", 65, required=False)
+                        # Collect original wrapper and real session logs if the
+                        # vendor session reached that stage; don't start one.
                         run(
                             "echo XFCE_DEBUG_ACCOUNT; getent passwd desktop; "
                             "echo XFCE_DEBUG_LOGIN_DAEMONS; "

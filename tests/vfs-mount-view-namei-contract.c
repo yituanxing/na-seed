@@ -24,6 +24,14 @@ static int child_lookup(const struct nas_fs_node *node,const char *leaf,
             .is_symlink=true,.mode=0120777};
         return 0;
     }
+    if(!strcmp(leaf,"regular")) {
+        *out=(struct nas_fs_node){.ino=23,.mode=0100644,.size=1};
+        return 0;
+    }
+    if(!strcmp(leaf,"fifo")) {
+        *out=(struct nas_fs_node){.ino=24,.mode=0010644};
+        return 0;
+    }
     if(strcmp(leaf,"child"))return -ENOENT;
     *out=(struct nas_fs_node){.ino=12,.is_dir=true,.mode=0040755};
     return 0;
@@ -50,8 +58,15 @@ static int follow_jump(const struct nas_fs_node *node,struct nas_vfs_path *out) 
     if(node->ino!=22)return -EOPNOTSUPP;
     return nas_vfs_path_get(&magic_target,out);
 }
+static int64_t read_regular(const struct nas_fs_node *node,uint64_t offset,
+                             uint8_t *dst,uint64_t length) {
+    assert(node && node->ino==23);
+    if(offset || !length)return 0;
+    *dst=0x5a;
+    return 1;
+}
 static const struct nas_vfs_type type={.name="fixture",.linux_fstype="testfs",
-    .root=root,.lookup_child=child_lookup,.read_dir=children,
+    .root=root,.lookup_child=child_lookup,.read_dir=children,.read_at=read_regular,
     .readlink=read_jump,.follow_magic=follow_jump};
 static const struct nas_vfs_mount alpha={.type=&type,.mountpoint="/a"};
 static const struct nas_vfs_mount bravo={.type=&type,.mountpoint="/b"};
@@ -76,6 +91,20 @@ bool nas_heap_free(void *ptr) {assert(ptr);free(ptr);++freed;return true;}
 void nas_inotify_erase_mount(const void *mnt,uint64_t id) {
     assert(mnt && id);
     ++erased;
+}
+void nas_inotify_emit_node(const struct nas_fs_node *node,uint32_t mask) {
+    assert(node && mask);
+}
+void nas_inotify_emit_child(const struct nas_fs_node *parent,const char *name,
+                             uint32_t mask,uint32_t cookie,bool is_directory) {
+    (void)cookie;
+    (void)is_directory;
+    assert(parent && name && mask);
+}
+void nas_vm_invalidate_file(const struct nas_fs_node *node,uint64_t new_size) {
+    (void)node;
+    (void)new_size;
+    assert(0); /* captured view never truncates */
 }
 static struct mount_slot *fixture(unsigned index,uint64_t id,
                                  const struct nas_vfs_mount *registration) {
@@ -156,7 +185,42 @@ int main(void) {
     assert(nas_fs_lookup_path_at(NULL,NULL,"/",true,&q)==0 && !q.view);
     assert(q.mount_id==13 && nas_vfs_path_put(&q)==0);
 
-    nas_vfs_mount_view_put(one); /* both Paths still own it */
+    /* Actual read-only open transfers independent inode and Path owners.
+     * A File can pin the whole selected topology even after all other
+     * anchors and the external view owner disappear. */
+    const struct nas_vfs_open_options rd={.follow_final=true};
+    struct nas_open_file dir={0}, regular={0};
+    unsigned file_prior=a->open_refs;
+    unsigned view_prior=one->refs;
+    assert(nas_vfs_open_path_in_view(one,NULL,NULL,"/a",&rd,&dir.vnode,NULL)
+           ==-EINVAL);
+    struct nas_vfs_open_options denied=rd;
+    denied.create=true;
+    assert(nas_vfs_open_path_in_view(one,&p,NULL,"missing",&denied,
+                                     &dir.vnode,&dir.vpath)==-EROFS);
+    denied=rd; denied.truncate=true;
+    assert(nas_vfs_open_path_in_view(one,&p,NULL,"regular",&denied,
+                                     &dir.vnode,&dir.vpath)==-EROFS);
+    denied=rd; denied.access=1;
+    assert(nas_vfs_open_path_in_view(one,&p,NULL,"regular",&denied,
+                                     &dir.vnode,&dir.vpath)==-EROFS);
+    assert(nas_vfs_open_path_in_view(one,&p,NULL,"fifo",&rd,
+                                     &dir.vnode,&dir.vpath)==-EOPNOTSUPP);
+    assert(!dir.vnode.mount && !dir.vpath.dentry && a->open_refs==file_prior &&
+           one->refs==view_prior);
+    assert(nas_vfs_open_path_in_view(one,NULL,NULL,"/a",&rd,
+                                     &dir.vnode,&dir.vpath)==0);
+    assert(dir.vnode.is_dir && dir.vnode.mount_id==8 && dir.vpath.view==one &&
+           a->open_refs==file_prior+1 && one->refs==view_prior+1);
+    assert(nas_vfs_open_path_in_view(one,&dir.vpath,NULL,"regular",&rd,
+                                     &regular.vnode,&regular.vpath)==0);
+    assert(regular.vnode.ino==23 && regular.vpath.view==one);
+    uint8_t byte=0;
+    assert(nas_vfs_read_at(&regular.vnode,0,&byte,1)==1 && byte==0x5a);
+    assert(nas_vfs_path_put(&regular.vpath)==0 &&
+           nas_vfs_node_unpin(&regular.vnode)==0);
+
+    nas_vfs_mount_view_put(one); /* retained by already-open File too */
     assert(nas_vfs_unregister_mount(&bravo)==-EBUSY && !erased);
     assert(nas_fs_lookup_path_in_view(p.view,&p,NULL,"child",true,&q)==0);
     assert(q.mount_id==8 && q.view==p.view);
@@ -164,6 +228,17 @@ int main(void) {
     assert(nas_vfs_path_put(&p)==0);
     assert(nas_vfs_unregister_mount(&bravo)==-EBUSY);
     assert(nas_vfs_path_put(&forked)==0);
+    assert(nas_vfs_unregister_mount(&bravo)==-EBUSY && !erased);
+    assert(nas_vfs_path_read_dir(&dir.vpath,0,rows,4)==3 && rows[2].ino==12);
+    assert(nas_fs_lookup_path_at(&dir.vpath,NULL,"child",true,&q)==-EXDEV);
+    struct nas_vfs_path cwd={0};
+    assert(nas_vfs_path_get(&dir.vpath,&cwd)==0);
+    assert(nas_vfs_path_put(&dir.vpath)==0 &&
+           nas_vfs_node_unpin(&dir.vnode)==0);
+    assert(nas_vfs_unregister_mount(&bravo)==-EBUSY && !erased);
+    assert(nas_fs_lookup_path_in_view(cwd.view,&cwd,NULL,"child",true,&q)==0);
+    assert(q.mount_id==8 && q.view==cwd.view);
+    assert(nas_vfs_path_put(&q)==0 && nas_vfs_path_put(&cwd)==0);
     assert(nas_vfs_unregister_mount(&bravo)==0 && erased==1);
     puts("VFS_MOUNT_VIEW_NAMEI_CONTRACT_PASS");
     return 0;

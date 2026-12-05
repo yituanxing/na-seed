@@ -193,8 +193,11 @@ static int64_t broker_worker_op(void *payload) {
         } else if(p->op==UBO_GETDENTS) {
             if(!node->is_dir)answer=-ENOTDIR;
             else {
-                int count=nas_vfs_read_dir(node,file->position,p->dirents,
-                                           M180_DIRENT_BATCH);
+                int count=file->vpath.view ?
+                    nas_vfs_path_read_dir(&file->vpath,file->position,
+                                          p->dirents,M180_DIRENT_BATCH) :
+                    nas_vfs_read_dir(node,file->position,p->dirents,
+                                      M180_DIRENT_BATCH);
                 if(count>=0)p->dirent_count=(unsigned)count;
                 answer=count;
             }

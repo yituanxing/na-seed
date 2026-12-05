@@ -2112,16 +2112,31 @@ int nas_vfs_open_path_at(const struct nas_vfs_path *start,
                          const struct nas_vfs_open_options *options,
                          struct nas_fs_node *owned,
                          struct nas_vfs_path *owned_path) {
-    if(!path || !options || !owned ||
+    return nas_vfs_open_path_in_view(NULL,start,root_clamp,path,options,
+                                     owned,owned_path);
+}
+int nas_vfs_open_path_in_view(struct nas_vfs_mount_view *view,
+                              const struct nas_vfs_path *start,
+                              const struct nas_vfs_path *root_clamp,
+                              const char *path,
+                              const struct nas_vfs_open_options *options,
+                              struct nas_fs_node *owned,
+                              struct nas_vfs_path *owned_path) {
+    if(!path || !options || !owned || (view && !owned_path) ||
        (owned_path && (owned_path==start || owned_path==root_clamp)))
         return -EINVAL;
     *owned=(struct nas_fs_node){0};
     if(owned_path)*owned_path=(struct nas_vfs_path){0};
     if(options->access>2)return -EINVAL;
+    /* A captured topology is not a writable mount namespace. Reject
+     * these before namei, including the legacy negative-final path. */
+    if(view && (options->access || options->create || options->truncate))
+        return -EROFS;
     bool follow=options->follow_final &&
                 !(options->create && options->exclusive);
     struct nas_vfs_path target_path={0};
-    int rc=nas_fs_lookup_path_at(start,root_clamp,path,follow,&target_path);
+    int rc=nas_fs_lookup_path_in_view(view,start,root_clamp,path,follow,
+                                      &target_path);
     bool created=false;
     if(rc==-ENOENT && options->create) {
         if(options->directory_only)return -ENOTDIR;
@@ -2182,6 +2197,8 @@ int nas_vfs_open_path_at(const struct nas_vfs_path *start,
     struct nas_fs_node node={0};
     if(!rc)rc=nas_vfs_path_node(&target_path,&node);
     if(!rc && options->directory_only && !node.is_dir)rc=-ENOTDIR;
+    if(!rc && view && !options->path_only && !node.is_dir &&
+       !node.is_symlink && (node.mode&0170000U)!=0100000U)rc=-EOPNOTSUPP;
     if(!rc && node.is_symlink && !follow && !options->path_only)rc=-ELOOP;
     if(!rc && (node.mode&0170000U)==0140000U && !options->path_only)
         rc=-ENXIO;
