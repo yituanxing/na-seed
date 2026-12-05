@@ -24,6 +24,9 @@ int nas_netlink_generic_set_sndbuf(unsigned slot,uint32_t requested);
 int nas_netlink_generic_get_sndbuf(unsigned slot,uint32_t *bytes);
 int nas_netlink_generic_set_rcvbuf(unsigned slot,uint32_t requested);
 int nas_netlink_generic_get_rcvbuf(unsigned slot,uint32_t *bytes);
+int nas_netlink_generic_set_passcred(unsigned slot,bool enabled);
+int nas_netlink_generic_get_passcred(unsigned slot,bool *enabled);
+int nas_netlink_generic_add_membership(unsigned slot,uint32_t group);
 int64_t nas_netlink_generic_sendto(unsigned slot,const uint8_t *bytes,
                                   unsigned length,const uint8_t *destination,
                                   unsigned destination_length);

@@ -76,6 +76,47 @@ void nas_arm_full_trap_c(struct nas_arm_trap_frame *frame) {
         if(outcome.action==NAS_EXC_RETRY)return; /* unchanged faulting ELR */
         if(outcome.action==NAS_EXC_SIGNAL) {
             struct nas_task *tracee=nas_current_task;
+            /* Root-cause evidence for real AArch64 distro daemons: a Linux
+             * SIGILL from an EL0 exception must preserve the exact trapping
+             * PC, ESR and instruction. Never reclassify, skip, or suppress
+             * the exception to make desktop acceptance appear green.
+             *
+             * Read an already-mapped instruction through the established
+             * user-to-kernel alias; do NOT fault-in user pages or execute
+             * user accesses recursively from the exception handler.  The
+             * count is bounded to keep a service restart storm readable. */
+            if(exception.kind==NAS_EXC_ILLEGAL && outcome.signo==4U) {
+                static uint64_t illegal_count;
+                ++illegal_count;
+                if(illegal_count<=24U ||
+                   (illegal_count<=4096U &&
+                    (illegal_count & (illegal_count-1U))==0U)) {
+                    const uint64_t pc=frame->elr_el1;
+                    const uint8_t *bytes=pc<USER_LIMIT &&
+                       (pc&3U)==0U ? nas_mmu_user_byte(pc) : 0;
+                    nas_print("[ARM64 SIGILL ROOTCAUSE] event=");
+                    nas_dec(illegal_count);
+                    nas_print(" pid=");nas_dec(tracee->pid);
+                    nas_print(" comm=");nas_print(tracee->comm);
+                    nas_print(" esr=");nas_hex(esr);
+                    nas_print(" pc=");nas_hex(pc);
+                    nas_print(" sp=");nas_hex(frame->sp_el0);
+                    nas_print(" handler=");
+                    nas_hex(tracee->sighand->actions[NAS_SIGILL][0]);
+                    nas_print(" blocked=");
+                    nas_dec(!!(tracee->blocked_signals &
+                              (1ULL<<(NAS_SIGILL-1U))));
+                    nas_print(" frame_active=");
+                    nas_dec(tracee->signal_frame_active);
+                    nas_print(" insn=");
+                    if(bytes) {
+                        uint32_t opcode=0;
+                        memcpy(&opcode,bytes,sizeof(opcode));
+                        nas_hex(opcode);
+                    } else nas_print("not-present");
+                    nas_print("\n");
+                }
+            }
             live=frame;
             nas_arch_save_user_frame(tracee,0);
             nas_arch_save_fpu(tracee);

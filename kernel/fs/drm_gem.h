@@ -2,6 +2,12 @@
 #define NASEED_DRM_GEM_H
 #include <stdint.h>
 #include <stdbool.h>
+/* Keep the original VirGL resource-handle namespace consistent across
+ * the C drm GEM/chrdev adapters. The Rust transport independently asserts
+ * the matching per-File table bound (4096, within 16-bit resource IDs). */
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+#define NAS_TGOS_MAX_RENDER_BOS 4096U
+#endif
 struct nas_vm_device;
 struct nas_drm_gem_created {
     uint32_t handle,pitch;

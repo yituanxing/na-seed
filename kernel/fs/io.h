@@ -99,5 +99,20 @@ int nas_fs_poll_arm(uint64_t pollfds,uint64_t nfds);
 uint64_t nas_fs_poll_resume(const struct nas_task *task);
 uint64_t nas_fs_pselect_resume(const struct nas_task *task);
 void nas_fs_poll_snapshot_release(struct nas_poll_snapshot *snapshot);
+#if defined(NAS_DIAG_VOID_XFWM_WAIT) || defined(NAS_DIAG_ALPINE_XFWM_WAIT)
+/* Borrow immutable provider state from the task's live parked request. */
+struct nas_wait_watch_diag { unsigned slot; uint8_t kind; uint16_t events; };
+unsigned nas_fs_diag_poll_watches(const struct nas_poll_snapshot *snapshot,
+                                struct nas_wait_watch_diag *out,unsigned cap);
+unsigned nas_fs_diag_io_slot(const struct nas_pending_io *pending);
+#endif
+#ifdef NAS_DIAG_ALPINE_XFWM_WAIT
+/* Sample a kernel-owned poll episode without changing its interest set. */
+void nas_fs_diag_alpine_poll_sample(struct nas_poll_snapshot *snapshot);
+#endif
+#ifdef NAS_EXPERIMENT_READY_STREAM_LATENCY
+bool nas_fs_poll_stream_rx_ready(const struct nas_task *task);
+bool nas_fs_io_stream_rx_ready(const struct nas_pending_io *pending);
+#endif
 bool nas_fs_poll_ready(const struct nas_task *task);
 #endif

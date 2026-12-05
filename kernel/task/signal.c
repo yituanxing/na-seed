@@ -151,6 +151,14 @@ void nas_signal_fill_siginfo(const struct nas_task *task,unsigned signo,
     else if(task->signal_group && (task->signal_group->pending&bit))
         sender=&task->signal_group->origin[signo];
     wire[0]=signo;
+    if(task->signal_sync_info_valid && task->signal_sync_signo==signo) {
+        /* Linux LP64 _sigfault: si_code@8, si_addr@16. Non-fault
+         * SI_USER/SI_TKILL sender-pid unions remain unchanged. */
+        wire[2]=(uint32_t)task->signal_sync_code;
+        wire[4]=(uint32_t)task->signal_sync_address;
+        wire[5]=(uint32_t)(task->signal_sync_address>>32);
+        return;
+    }
     if(sender) {
         wire[2]=(uint32_t)sender->code;
         wire[4]=sender->pid;
@@ -928,6 +936,43 @@ bool nas_signal_user_pending(const struct nas_task *task) {
         if((bits & (1ULL<<(sig-1))) && task->sighand->actions[sig][0]>1)
             return true;
     return false;
+}
+
+/* Linux synchronous faults with an installed handler are not fatal.
+ * OpenSSL's native AArch64 CPU feature probes deliberately run unsupported
+ * instructions inside sigsetjmp + SIGILL/siglongjmp. Terminating the process
+ * before installing the signal frame caused runit to restart OpenSSL users
+ * (sshd, ssh-keygen and NetworkManager) indefinitely.
+ *
+ * siglongjmp may bypass rt_sigreturn by design. Its restored original
+ * stack pointer is above the previously allocated downward-growing signal
+ * frame. Reconcile only at the NEXT synchronous trap; the siglongjmp caller
+ * must restore its own signal mask (sigsetjmp(...,1)).
+ */
+bool nas_signal_deliver_sync(struct nas_task *task,unsigned signo,int32_t code,
+                             uint64_t address,uint64_t *trap_frame,
+                             uint64_t interrupted_sp) {
+    if(!task || task!=nas_current_task || !task->sighand ||
+       !trap_frame || signo<1 || signo>64)return false;
+    if(task->signal_frame_active && interrupted_sp>task->signal_frame_sp) {
+        task->signal_frame_active=false;
+        task->signal_frame_sp=0;
+    }
+    if(task->signal_frame_active ||
+       (task->blocked_signals & (1ULL<<(signo-1))))return false;
+    uint64_t action[4];
+    for(unsigned i=0;i<4;i++)action[i]=task->sighand->actions[signo][i];
+    if(action[0]<=1)return false; /* SIG_DFL / SIG_IGN: synchronous fatal */
+    task->signal_sync_info_valid=true;
+    task->signal_sync_signo=signo;
+    task->signal_sync_code=code;
+    task->signal_sync_address=address;
+    bool installed=nas_arch_signal_install_handler(trap_frame,signo,action);
+    task->signal_sync_info_valid=false;
+    task->signal_sync_signo=0;
+    task->signal_sync_address=0;
+    task->signal_sync_code=0;
+    return installed;
 }
 
 void nas_signal_user_return(uint64_t *frame) {

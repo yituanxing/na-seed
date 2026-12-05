@@ -8,6 +8,18 @@
  * Netlink socket. Kernel uevents may be delivered only for actual device
  * transitions; monitor installation itself never synthesizes a hotplug. */
 struct nas_file_ops;
+/* Native classic socket program ABI (not eBPF or seccomp). */
+#define NAS_KOBJECT_FILTER_LIMIT 512U
+struct nas_kobject_filter_insn {
+    uint16_t code;
+    uint8_t jt,jf;
+    uint32_t k;
+};
+_Static_assert(sizeof(struct nas_kobject_filter_insn)==8,"sock_filter ABI");
+/* On success only, the provider takes ownership of the heap copy. */
+int nas_netlink_kobject_attach_filter(unsigned slot,
+    struct nas_kobject_filter_insn *program,unsigned count);
+int nas_netlink_kobject_detach_filter(unsigned slot);
 const struct nas_file_ops *nas_netlink_kobject_ops(void);
 bool nas_netlink_kobject_is_slot(unsigned slot);
 int nas_netlink_kobject_open(unsigned slot,uint32_t owner_pid);
@@ -32,4 +44,8 @@ int64_t nas_netlink_kobject_recvmsg(unsigned slot,uint8_t *destination,
  * this publisher: the live input core identity is checked by the owner. */
 int nas_netlink_kobject_emit_input(unsigned index,bool event_node,
                                   const char *action);
+/* Re-announce a verified, live DRM sysfs device through trusted kernel
+ * multicast group 1; the sysfs provider supplies its real bus DEVPATH. */
+int nas_netlink_kobject_emit_drm(const char *devpath,bool render,
+                                const char *action);
 #endif

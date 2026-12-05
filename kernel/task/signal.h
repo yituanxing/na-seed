@@ -5,6 +5,7 @@
 struct nas_task;
 #define NAS_SIGHUP 1U
 #define NAS_SIGINT 2U
+#define NAS_SIGILL 4U
 #define NAS_SIGTRAP 5U
 #define NAS_SIGABRT 6U
 #define NAS_SIGSEGV 11U
@@ -48,6 +49,12 @@ uint64_t nas_signal_procmask(uint64_t how, uint64_t set,
 /* Always run with the chosen Task's userspace MMU active and a complete
  * user-return trap image; never deliver by switching to a foreign task. */
 void nas_signal_user_return(uint64_t *frame);
+/* Synchronous EL0 instruction faults are delivered to a real installed
+ * Linux handler (including SIGILL feature probes) before default termination.
+ * The native live trap frame/SP are required; ptrace retains first refusal. */
+bool nas_signal_deliver_sync(struct nas_task *task,unsigned signo,int32_t code,
+                             uint64_t address,uint64_t *trap_frame,
+                             uint64_t interrupted_sp);
 uint64_t nas_signal_sigreturn(uint64_t *frame);
 /* Install native RX restorer into each new user address space, before exec. */
 bool nas_signal_install_trampoline(void);

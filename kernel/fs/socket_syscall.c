@@ -16,6 +16,7 @@
 #include "../mm/usercopy.h"
 #include "../mm/heap.h"
 #include "../panic.h"
+#include "../drivers/serial.h"
 #include "io.h"
 #include "file_ops.h"
 #include "unix_socket.h"
@@ -27,6 +28,8 @@
 #include "../../ports/lwip/network_boot.h"
 #include "netlink_core.h"
 #include "netlink_kobject.h"
+#include "netlink_generic.h"
+#include "netlink_route.h"
 #include "packet_socket.h"
 #define TASK (*nas_current_task)
 
@@ -338,6 +341,10 @@ static uint64_t sys_ipv4_bind(uint64_t fd,uint64_t addr,uint64_t len) {
         struct nas_ipv4_endpoint ep;
         int rc=ipv4_endpoint(addr,len,&ep);
         if(rc)return (uint64_t)(int64_t)rc;
+        /* Enforce Linux CAP_NET_BIND_SERVICE on privileged TCP/UDP ports. */
+        if(ep.port && ep.port<1024 &&
+           !nas_credentials_can_bind_service(&TASK.credentials))
+            return (uint64_t)-EACCES;
         return lwip_control_result(nas_lwip_socket_bind(
             TASK.fds->entries[fd].slot,lwip_address(ep)));
     }
@@ -1077,6 +1084,22 @@ struct nas_netlink_rx_snapshot {
     struct nas_fs_io_vectors vectors; /* single kernel-owned import */
     uint32_t source_capacity;
 };
+/* AF_NETLINK protocol-specific SO_PASSCRED: only real providers may
+ * expose kernel-origin SCM_CREDENTIALS, never synthetic userspace identity. */
+static int netlink_passcred_get(unsigned slot,bool *enabled) {
+    int proto=nas_netlink_core_protocol(slot);
+    if(proto==15)return nas_netlink_kobject_get_passcred(slot,enabled);
+    if(proto==16)return nas_netlink_generic_get_passcred(slot,enabled);
+    if(proto==0)return nas_netlink_route_get_passcred(slot,enabled);
+    return -ENOPROTOOPT;
+}
+static int netlink_passcred_set(unsigned slot,bool enabled) {
+    int proto=nas_netlink_core_protocol(slot);
+    if(proto==15)return nas_netlink_kobject_set_passcred(slot,enabled);
+    if(proto==16)return nas_netlink_generic_set_passcred(slot,enabled);
+    if(proto==0)return nas_netlink_route_set_passcred(slot,enabled);
+    return -ENOPROTOOPT;
+}
 static uint64_t netlink_rx_import(struct nas_netlink_rx_snapshot *p,
                                   enum nas_syscall_op op,const uint64_t *args) {
     uint64_t fd=args[1],flags=args[op==NAS_SC_recvmsg?3:4];
@@ -1114,15 +1137,13 @@ static uint64_t netlink_rx_import(struct nas_netlink_rx_snapshot *p,
             nas_fs_io_vectors_release(&p->vectors);
             return (uint64_t)-EFAULT;
         }
-        /* A subscribed KOBJECT listener can receive genuine kernel
-         * uevent credentials as Linux SCM_CREDENTIALS. Preflight the
-         * ancillary destination BEFORE dequeueing its real netlink record.
-         * Non-kobject netlink owners never advertise this ancillary ABI. */
-        if(nas_netlink_core_protocol(p->slot)==15 &&
+        /* Preflight genuine kernel Netlink ancillary credentials before
+         * dequeuing the record. KOBJECT and GENERIC have real providers. */
+        int proto=nas_netlink_core_protocol(p->slot);
+        if((proto==0 || proto==15 || proto==16) &&
            p->msg.control && p->msg.controllen>=32U) {
             bool subscribed=false;
-            int credential_rc=nas_netlink_kobject_get_passcred(
-                p->slot,&subscribed);
+            int credential_rc=netlink_passcred_get(p->slot,&subscribed);
             if(credential_rc || (subscribed &&
                !nas_user_prepare_write(p->msg.control,32U))) {
                 nas_fs_io_vectors_release(&p->vectors);
@@ -1179,6 +1200,32 @@ static uint64_t netlink_rx_execute(const struct nas_netlink_rx_snapshot *p) {
          * by sockaddr_nl pid=0/group=1. Only those genuine records carry
          * ucred(pid=0,uid=0,gid=0); no userspace NETLINK_ROUTE record may
          * acquire kernel credentials by opting into a socket option. */
+        int rx_protocol=nas_netlink_core_protocol(p->slot);
+        if((rx_protocol==0 || rx_protocol==16) &&
+           source_length>=NAS_NETLINK_SOCKADDR_SIZE) {
+            /* Only the actual kernel nlctrl provider generates GENERIC
+             * reply records: authenticated source port/group must be zero. */
+            bool subscribed=false;
+            int rc=netlink_passcred_get(p->slot,&subscribed);
+            if(rc)return (uint64_t)(int64_t)rc;
+            uint32_t source_pid=UINT32_MAX,source_group=UINT32_MAX;
+            memcpy(&source_pid,source+4,4);
+            memcpy(&source_group,source+8,4);
+            if(subscribed && source_pid==0 &&
+               (rx_protocol==0 || source_group==0)) {
+                if(p->msg.control && p->msg.controllen>=32U) {
+                    uint8_t cmsg[32]={0};
+                    const uint64_t cmsg_len=28ULL;
+                    const uint32_t level=1U,kind=2U;
+                    memcpy(cmsg,&cmsg_len,8);
+                    memcpy(cmsg+8,&level,4);
+                    memcpy(cmsg+12,&kind,4);
+                    if(!nas_user_write_bytes(p->msg.control,cmsg,sizeof(cmsg)))
+                        return (uint64_t)-EFAULT;
+                    msg.controllen=sizeof(cmsg);
+                } else msg.flags|=0x8U;
+            }
+        }
         if(nas_netlink_core_protocol(p->slot)==15 &&
            source_length>=NAS_NETLINK_SOCKADDR_SIZE) {
             bool subscribed=false;
@@ -1274,6 +1321,23 @@ void nas_fs_netlink_receive_start(enum nas_syscall_op op,const uint64_t *args,
         out->result=(uint64_t)-EBADF;return;
     }
     rc=netlink_rx_execute(&current);
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+    /* Report actual recv-before-park semantics for original Void iproute2.
+     * No replay, synthetic reply, errno rewriting or changed acceptance. */
+    static unsigned void_route_recv_trace;
+    if(nas_netlink_core_protocol(current.slot)==0 &&
+       void_route_recv_trace++<96U) {
+        nas_print("[VOID ROUTE RECV] pid=");
+        nas_dec(TASK.pid);
+        nas_print(" slot=");nas_dec(current.slot);
+        nas_print(" errno_or_bytes=");
+        if((int64_t)rc<0) {
+            nas_print("-");nas_dec((uint64_t)(-(int64_t)rc));
+        } else nas_dec(rc);
+        nas_print(" blocking=");nas_dec(!current.nonblocking);
+        nas_print("\n");
+    }
+#endif
     if((int64_t)rc==-EAGAIN && !current.nonblocking) {
         struct nas_netlink_rx_snapshot *owned=nas_heap_alloc(sizeof(*owned));
         if(owned) {
@@ -1324,11 +1388,8 @@ static uint64_t sys_netlink_getsockopt(uint64_t fd,uint64_t level,
     }
     case 39:answer=16;break;/* SO_DOMAIN: AF_NETLINK */
     case 16: { /* SO_PASSCRED: credential ancillary-data subscription */
-        if(nas_netlink_core_protocol(TASK.fds->entries[fd].slot)!=15)
-            return (uint64_t)-ENOPROTOOPT;
         bool enabled=false;
-        int rc=nas_netlink_kobject_get_passcred(TASK.fds->entries[fd].slot,
-                                                 &enabled);
+        int rc=netlink_passcred_get(TASK.fds->entries[fd].slot,&enabled);
         if(rc)return (uint64_t)(int64_t)rc;
         answer=enabled?1U:0U;
         break;
@@ -1346,13 +1407,48 @@ static uint64_t sys_netlink_getsockopt(uint64_t fd,uint64_t level,
            nas_user_write_bytes(length_ptr,(const uint8_t *)&actual,4) ?
            0:(uint64_t)-EFAULT;
 }
+/* Linux LP64 sock_fprog: 16-bit count at offset 0, 64-bit pointer
+ * at offset 8. All supported native architectures use this layout.
+ * Import once into an owned heap snapshot; provider rejects unsafe code
+ * without replacing the prior filter. */
+static int import_kobject_filter(unsigned slot,uint64_t value,uint64_t length) {
+    struct {uint16_t count; uint8_t padding[6]; uint64_t program;} opt;
+    _Static_assert(sizeof(opt)==16 && offsetof(__typeof__(opt),program)==8,
+                   "native sock_fprog ABI");
+    if(length!=sizeof(opt))return -EINVAL;
+    if(!value || !nas_user_read_bytes(value,(uint8_t *)&opt,sizeof(opt)))
+        return -EFAULT;
+    if(!opt.count || opt.count>NAS_KOBJECT_FILTER_LIMIT)return -EINVAL;
+    if(!opt.program)return -EFAULT;
+    size_t bytes=(size_t)opt.count*sizeof(struct nas_kobject_filter_insn);
+    struct nas_kobject_filter_insn *copy=nas_heap_alloc(bytes);
+    if(!copy)return -ENOMEM;
+    int rc=nas_user_read_bytes(opt.program,(uint8_t *)copy,bytes)?
+        nas_netlink_kobject_attach_filter(slot,copy,opt.count):-EFAULT;
+    if(rc)(void)nas_heap_free(copy);
+    return rc;
+}
 static uint64_t sys_netlink_setsockopt(uint64_t fd,uint64_t level,
                                       uint64_t option,uint64_t value,
                                       uint64_t length) {
     if(!netlink_fd(fd))return (uint64_t)-EBADF;
-    if(level!=1 || (option!=7 && option!=8 && option!=16))
-        return (uint64_t)-ENOPROTOOPT;
-    if(option==16 && nas_netlink_core_protocol(TASK.fds->entries[fd].slot)!=15)
+    const unsigned slot=TASK.fds->entries[fd].slot;
+    if(level==1U && (option==26U || option==27U)) {
+        if(nas_netlink_core_protocol(slot)!=15)return (uint64_t)-ENOPROTOOPT;
+        if(option==26U)
+            return (uint64_t)(int64_t)import_kobject_filter(slot,value,length);
+        /* SO_DETACH_FILTER uses the normal SOL_SOCKET int optval
+         * validation even though its value is not used. */
+        uint8_t ignored[4];
+        if(length<sizeof(ignored))return (uint64_t)-EINVAL;
+        if(!value || !nas_user_read_bytes(value,ignored,sizeof(ignored)))
+            return (uint64_t)-EFAULT;
+        return (uint64_t)(int64_t)nas_netlink_kobject_detach_filter(slot);
+    }
+    /* NETLINK_ADD_MEMBERSHIP=1 at SOL_NETLINK=270 is distinct
+     * from SOL_SOCKET. The nlctrl group has real per-socket membership. */
+    bool membership=level==270U && option==1U;
+    if(!membership && (level!=1 || (option!=7 && option!=8 && option!=16)))
         return (uint64_t)-ENOPROTOOPT;
     if(length<4)return (uint64_t)-EINVAL;
     if(!value)return (uint64_t)-EFAULT;
@@ -1360,10 +1456,17 @@ static uint64_t sys_netlink_setsockopt(uint64_t fd,uint64_t level,
     if(!nas_user_read_bytes(value,(uint8_t *)&requested,4))
         return (uint64_t)-EFAULT;
     if(requested<0)return (uint64_t)-EINVAL;
-    unsigned slot=TASK.fds->entries[fd].slot;
+    if(membership) {
+        int proto=nas_netlink_core_protocol(slot);
+        if(proto==16)return (uint64_t)(int64_t)nas_netlink_generic_add_membership(
+            slot,(uint32_t)requested);
+        if(proto==0)return (uint64_t)(int64_t)nas_netlink_route_add_membership(
+            slot,(uint32_t)requested);
+        return (uint64_t)-ENOPROTOOPT;
+    }
     int rc=option==7 ? nas_netlink_core_set_sndbuf(slot,(uint32_t)requested) :
            option==8 ? nas_netlink_core_set_rcvbuf(slot,(uint32_t)requested) :
-                       nas_netlink_kobject_set_passcred(slot,requested!=0);
+                       netlink_passcred_set(slot,requested!=0);
     return (uint64_t)(int64_t)rc;
 }
 /* Linux LP64 cmsghdr (16 bytes) + struct in_pktinfo (12 bytes).
@@ -1441,7 +1544,8 @@ static uint64_t sys_unix_sendmsg(uint64_t fd,uint64_t address,uint64_t flags) {
         return (uint64_t)-EFAULT;
     if(msg.name)return (uint64_t)-EISCONN;
     if(msg.iovlen>32)return (uint64_t)-EMSGSIZE;
-    uint8_t kinds[NAS_UNIX_MAX_RIGHTS],slots[NAS_UNIX_MAX_RIGHTS];
+    uint8_t kinds[NAS_UNIX_MAX_RIGHTS];
+        uint16_t slots[NAS_UNIX_MAX_RIGHTS];
     unsigned rights_count=0;
     if(msg.controllen) {
         uint8_t control[16+NAS_UNIX_MAX_RIGHTS*4];
@@ -1539,7 +1643,8 @@ static uint64_t unix_recvmsg_pinned(uint64_t fd,uint64_t address,
     unsigned installed[NAS_UNIX_MAX_RIGHTS];
     unsigned installed_count=0;
     if(deliver && received) {
-        uint8_t kinds[NAS_UNIX_MAX_RIGHTS],slots[NAS_UNIX_MAX_RIGHTS];
+        uint8_t kinds[NAS_UNIX_MAX_RIGHTS];
+        uint16_t slots[NAS_UNIX_MAX_RIGHTS];
         unsigned count=nas_unix_rights_receive(receiver_slot,kinds,slots,deliver);
         uint8_t control[16+NAS_UNIX_MAX_RIGHTS*4]={0};
         uint64_t clen=16+(uint64_t)count*4;

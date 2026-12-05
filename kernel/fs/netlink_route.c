@@ -12,6 +12,7 @@
 #include "file_ops.h"
 #include "../fd.h"
 #include "../task.h"
+#include "../drivers/serial.h"
 #include "../errno.h"
 #include "../lib/string.h"
 #include "../../ports/lwip/network_boot.h"
@@ -82,7 +83,7 @@ struct netlink_reply {
 };
 struct netlink_socket {
     struct nas_nl_endpoint ep;
-    bool overrun;
+    bool overrun,passcred;
     uint8_t protocol;
     uint32_t groups;
     struct netlink_reply replies[NETLINK_REPLY_QUEUE];
@@ -147,6 +148,36 @@ int nas_netlink_route_set_rcvbuf(unsigned slot,uint32_t requested) {
 int nas_netlink_route_get_rcvbuf(unsigned slot,uint32_t *bytes) {
     struct netlink_socket *s=live(slot);
     return nas_nl_get_quota(s?&s->ep:NULL,true,bytes);
+}
+int nas_netlink_route_set_passcred(unsigned slot,bool enabled) {
+    struct netlink_socket *s=live(slot);
+    if(!s)return -EBADF;
+    if(s->protocol!=NETLINK_ROUTE_LINUX)return -ENOPROTOOPT;
+    s->passcred=enabled;
+    return 0;
+}
+int nas_netlink_route_get_passcred(unsigned slot,bool *enabled) {
+    struct netlink_socket *s=live(slot);
+    if(!s)return -EBADF;
+    if(s->protocol!=NETLINK_ROUTE_LINUX)return -ENOPROTOOPT;
+    if(!enabled)return -EINVAL;
+    *enabled=s->passcred;
+    return 0;
+}
+int nas_netlink_route_add_membership(unsigned slot,uint32_t group) {
+    struct netlink_socket *s=live(slot);
+    if(!s)return -EBADF;
+    if(s->protocol!=NETLINK_ROUTE_LINUX)return -ENOPROTOOPT;
+    /* Linux rtnetlink groups used by original NetworkManager. Only
+     * genuine lwIP link/IPv4 address changes currently have producers.
+     * An absent IPv6/routing/TC subsystem cannot generate messages:
+     * retaining its subscription changes no kernel state or fake events. */
+    switch(group) {
+    case 1: case 4: case 5: case 7: case 8: case 9: case 11: case 19:
+        s->groups|=UINT32_C(1)<<(group-1U);
+        return 0;
+    default:return -ENOENT;
+    }
 }
 
 static bool port_used(uint32_t pid,unsigned protocol) {
@@ -466,6 +497,21 @@ int64_t nas_netlink_route_sendto(unsigned slot,const uint8_t *bytes,
     const uint32_t msg_len=nas_nl_rd32(bytes);
     const uint16_t type=nas_nl_rd16(bytes+4),flags=nas_nl_rd16(bytes+6);
     const uint32_t seq=nas_nl_rd32(bytes+8);
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+    /* Bounded read-only diagnosis of an original Void glibc iproute2
+     * stage-1 stall. Capture actual request types and owner PIDs without
+     * modifying route state, Netlink reply semantics or the vendor image. */
+    static unsigned void_route_trace;
+    if(s->protocol==NETLINK_ROUTE_LINUX && void_route_trace++<96U) {
+        nas_print("[VOID ROUTE REQUEST] pid=");
+        nas_dec(s->ep.owner_pid);
+        nas_print(" type=");nas_dec(type);
+        nas_print(" flags=");nas_dec(flags);
+        nas_print(" seq=");nas_dec(seq);
+        nas_print(" length=");nas_dec(msg_len);
+        nas_print("\n");
+    }
+#endif
     if(msg_len<17 || msg_len>length)return -EINVAL;
     if(s->protocol==NETLINK_SOCK_DIAG_LINUX)
         return send_diag(s,bytes,length,seq);
@@ -502,8 +548,17 @@ int64_t nas_netlink_route_sendto(unsigned slot,const uint8_t *bytes,
         return length;
     }
     if((type!=RTM_GETADDR_LINUX && type!=RTM_GETLINK_LINUX) ||
-       !(flags&NLM_F_REQUEST_LINUX))
+       !(flags&NLM_F_REQUEST_LINUX)) {
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+        if(type==RTM_NEWLINK_LINUX) {
+            nas_print("[VOID ROUTE NEWLINK UNSUPPORTED] pid=");
+            nas_dec(s->ep.owner_pid);
+            nas_print(" seq=");nas_dec(seq);
+            nas_print("\n");
+        }
+#endif
         return -EOPNOTSUPP;
+    }
     if(type==RTM_GETADDR_LINUX && msg_len<20)return -EINVAL;
     if(type==RTM_GETLINK_LINUX && msg_len<32) {
         /* musl getifaddrs() sends the valid 20-byte rtgenmsg form of
@@ -545,6 +600,67 @@ int64_t nas_netlink_route_sendto(unsigned slot,const uint8_t *bytes,
                 int put_rc=nas_netdev_put(dev);
                 if(read_rc || put_rc)return read_rc ? read_rc:put_rc;
             }
+        }
+        /*
+         * Linux RTM_GETLINK without NLM_F_DUMP is a *single-interface*
+         * lookup, not an enumeration. Original Void glibc's iproute2 issues
+         * NLM_F_REQUEST-only requests (observed length=48, flags=1).
+         * A multipart RTM_NEWLINK + NLMSG_DONE incorrectly keeps its
+         * synchronous one-object query waiting for a different completion.
+         *
+         * Match a real kernel-known ifindex or a bounded IFLA_IFNAME. Ignore
+         * unknown well-formed attributes as Linux does, but never create a
+         * fictitious interface or mutate any NIC state.
+         */
+        if((flags&NLM_F_DUMP_LINUX)!=NLM_F_DUMP_LINUX) {
+            if(flags!=NLM_F_REQUEST_LINUX || msg_len<32U)
+                return -EOPNOTSUPP;
+            const uint32_t requested_index=nas_nl_rd32(bytes+20);
+            const char *requested_name=NULL;
+            unsigned requested_name_len=0;
+            for(unsigned off=32U;off<msg_len;) {
+                if(msg_len-off<4U)return -EINVAL;
+                const unsigned attr_len=nas_nl_rd16(bytes+off);
+                const unsigned attr_type=nas_nl_rd16(bytes+off+2U)&0x3fffU;
+                if(attr_len<4U || attr_len>msg_len-off)return -EINVAL;
+                if(attr_type==IFLA_IFNAME_LINUX) {
+                    if(requested_name)return -EINVAL;
+                    requested_name_len=attr_len-4U;
+                    if(!requested_name_len ||
+                       requested_name_len>NAS_LWIP_DEVICE_NAME_MAX ||
+                       bytes[off+attr_len-1U]!=0)
+                        return -EINVAL;
+                    requested_name=(const char *)(bytes+off+4U);
+                }
+                const unsigned aligned=(attr_len+3U)&~3U;
+                if(aligned>msg_len-off)return -EINVAL;
+                off+=aligned;
+            }
+            if(!requested_index && !requested_name)return -EINVAL;
+            unsigned selected=count;
+            for(unsigned i=0;i<count;i++) {
+                if(requested_index && links[i].ifindex!=requested_index)
+                    continue;
+                if(requested_name &&
+                   ((unsigned)strnlen(links[i].name,
+                                     NAS_LWIP_DEVICE_NAME_MAX)+1U!=
+                    requested_name_len ||
+                    strcmp(links[i].name,requested_name)))
+                    continue;
+                selected=i;
+                break;
+            }
+            if(selected==count)return -ENODEV;
+            if(!can_enqueue(s,1U))return -EAGAIN;
+            if(!s->ep.bound) {
+                rc=allocate_port(s,0);
+                if(rc)return rc;
+            }
+            enqueue_link(s,seq,&links[selected],
+                         links[selected].loopback ? NULL:&stats[selected]);
+            /* A singleton reply must NOT claim NLM_F_MULTI or append DONE. */
+            nas_nl_wr16(newest_reply(s)->bytes+6U,0U);
+            return length;
         }
         if(!can_enqueue(s,count+1U))return -EAGAIN;
         if(!s->ep.bound) {
@@ -597,9 +713,43 @@ int64_t nas_netlink_route_recvmsg(unsigned slot,uint8_t *destination,
     struct netlink_socket *s=live(slot);
     if(!s)return -EBADF;
     struct netlink_reply *r=&s->replies[s->ep.head];
-    return nas_nl_receive_checked(&s->ep,NETLINK_REPLY_QUEUE,
+    const unsigned pending=s->ep.count;
+    const uint32_t reply_pid=pending ? nas_nl_rd32(r->bytes+12U):0U;
+    const uint32_t reply_seq=pending ? nas_nl_rd32(r->bytes+8U):0U;
+    const uint16_t reply_type=pending ? nas_nl_rd16(r->bytes+4U):0U;
+    const uint16_t reply_flags=pending ? nas_nl_rd16(r->bytes+6U):0U;
+    int64_t got=nas_nl_receive_checked(&s->ep,NETLINK_REPLY_QUEUE,
         destination,capacity,r->bytes,r->length,flags,source,
         r->source_groups,source_length,msg_flags,&s->overrun);
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+    /* Read-only, bounded Linux UAPI diagnostic. Distinguish:
+     * (1) peek/consume socket behavior, (2) true rtnetlink header PID
+     * and sequence, (3) the local port retrieved by getsockname(2).
+     * A valid-looking RTM_NEWLINK payload rejected by original iproute2
+     * otherwise produces an unexplained third blocking recvmsg().
+     * No socket, network, or user-request state is changed here. */
+    static unsigned void_reply_trace;
+    if(s->protocol==NETLINK_ROUTE_LINUX && void_reply_trace++<96U) {
+        nas_print("[VOID ROUTE REPLY] pid=");nas_dec(s->ep.owner_pid);
+        nas_print(" local_port=");nas_dec(s->ep.port_id);
+        nas_print(" bound=");nas_dec(s->ep.bound);
+        nas_print(" recv_flags=");nas_dec(flags);
+        nas_print(" before=");nas_dec(pending);
+        nas_print(" after=");nas_dec(s->ep.count);
+        nas_print(" type=");nas_dec(reply_type);
+        nas_print(" hdr_flags=");nas_dec(reply_flags);
+        nas_print(" hdr_seq=");nas_dec(reply_seq);
+        nas_print(" hdr_pid=");nas_dec(reply_pid);
+        nas_print(" result=");
+        if(got<0){nas_print("-");nas_dec((uint64_t)(-got));}
+        else nas_dec((uint64_t)got);
+        nas_print("\n");
+    }
+#else
+    (void)pending;(void)reply_pid;(void)reply_seq;
+    (void)reply_type;(void)reply_flags;
+#endif
+    return got;
 }
 
 static uint64_t read_plan(unsigned slot,uint64_t requested) {

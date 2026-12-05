@@ -1,6 +1,8 @@
-/* Read-only process information filesystem: no copied task snapshot and no
- * userspace-address access. All three LP64 ports use the same provider. */
+/* Process information filesystem: generated task entries are read-only;
+ * Linux's /proc/sys/kernel/hostname is a real privileged UTS sysctl.
+ * All three LP64 ports use the same provider. */
 #include "procfs.h"
+#include "cgroup2.h"
 #include "../task.h"
 #include "../mm/frame.h"
 #include "../arch/arch.h"
@@ -9,12 +11,15 @@
 #include "../mm/vm.h"
 #include "../arch/user_pt.h"
 #include "vfs.h"
+#include "unix_socket.h"
 #include "../lib/string.h"
 #include "../mm/heap.h"
 #include "../errno.h"
 #include "../uts.h"
 #include "../ipc/sysv.h"
 #include "../drivers/core/irq.h"
+#include "../drivers/core/chrdev.h"
+#include "../block/device.h"
 #ifdef NAS_ENABLE_LWIP
 #include "../../ports/lwip/network_boot.h"
 #include "../drivers/port/net.h"
@@ -73,6 +78,9 @@ bool nas_proc_lookup(const char *path,struct nas_proc_node *out) {
     if(!strcmp(path,"/proc/vmstat")) {out->kind=NAS_PROC_VMSTAT;return true;}
     if(!strcmp(path,"/proc/mounts")) {out->kind=NAS_PROC_MOUNTS;return true;}
     if(!strcmp(path,"/proc/filesystems")) {out->kind=NAS_PROC_FILESYSTEMS;return true;}
+    if(!strcmp(path,"/proc/cmdline")) {out->kind=NAS_PROC_CMDLINE;return true;}
+    if(!strcmp(path,"/proc/devices")) {out->kind=NAS_PROC_DEVICES;return true;}
+    if(!strcmp(path,"/proc/partitions")) {out->kind=NAS_PROC_PARTITIONS;return true;}
     if(!strcmp(path,"/proc/locks")) {out->kind=NAS_PROC_LOCKS;return true;}
     if(!strcmp(path,"/proc/slabinfo")) {out->kind=NAS_PROC_SLABINFO;return true;}
     if(!strcmp(path,"/proc/sysvipc")) {out->kind=NAS_PROC_SYSVIPC_DIR;return true;}
@@ -85,6 +93,9 @@ bool nas_proc_lookup(const char *path,struct nas_proc_node *out) {
     }
     if(!strcmp(path,"/proc/net/dev")) {
         out->kind=NAS_PROC_NET_DEV;return true;
+    }
+    if(!strcmp(path,"/proc/net/unix")) {
+        out->kind=NAS_PROC_NET_UNIX;return true;
     }
     if(!strcmp(path,"/proc/net/stat")) {
         out->kind=NAS_PROC_NET_STAT_DIR;return true;
@@ -154,9 +165,11 @@ bool nas_proc_lookup(const char *path,struct nas_proc_node *out) {
     else if(!strcmp(p,"/cmdline"))out->kind=NAS_PROC_PID_CMDLINE;
     else if(!strcmp(p,"/statm"))out->kind=NAS_PROC_PID_STATM;
     else if(!strcmp(p,"/maps"))out->kind=NAS_PROC_PID_MAPS;
+    else if(!strcmp(p,"/cgroup"))out->kind=NAS_PROC_PID_CGROUP;
     else if(!strcmp(p,"/cwd") && !living(pid)->is_thread)
         out->kind=NAS_PROC_PID_CWD_LINK;
     else if(!strcmp(p,"/mounts"))out->kind=NAS_PROC_MOUNTS;
+    else if(!strcmp(p,"/mountinfo"))out->kind=NAS_PROC_PID_MOUNTINFO;
     else return false;
     return true;
 }
@@ -169,7 +182,8 @@ bool nas_proc_node_from_ino(uint64_t ino,struct nas_proc_node *out) {
         case NAS_PROC_ROOT:case NAS_PROC_MEMINFO:case NAS_PROC_UPTIME:
         case NAS_PROC_VERSION:case NAS_PROC_CPUINFO:case NAS_PROC_STAT:
         case NAS_PROC_LOADAVG:case NAS_PROC_VMSTAT:case NAS_PROC_MOUNTS:
-        case NAS_PROC_FILESYSTEMS:
+        case NAS_PROC_FILESYSTEMS:case NAS_PROC_CMDLINE:
+        case NAS_PROC_DEVICES:case NAS_PROC_PARTITIONS:
         case NAS_PROC_SYS_DIR:case NAS_PROC_SYS_KERNEL_DIR:
         case NAS_PROC_SYS_HOSTNAME:case NAS_PROC_LOCKS:case NAS_PROC_SLABINFO:
         case NAS_PROC_SYSVIPC_DIR:case NAS_PROC_SYSVIPC_SHM:
@@ -177,6 +191,7 @@ bool nas_proc_node_from_ino(uint64_t ino,struct nas_proc_node *out) {
         case NAS_PROC_NET_DIR:case NAS_PROC_NET_RESOLV:
         case NAS_PROC_NET_DEV:case NAS_PROC_NET_STAT_DIR:
         case NAS_PROC_NET_STAT_RT_CACHE:case NAS_PROC_NET_STAT_NASEED_LINK:
+        case NAS_PROC_NET_UNIX:
             node.kind=(uint8_t)kind;break;
         default:return false;
         }
@@ -206,7 +221,8 @@ bool nas_proc_node_from_ino(uint64_t ino,struct nas_proc_node *out) {
             case NAS_PROC_TID_DIR:
             case NAS_PROC_PID_STAT:case NAS_PROC_PID_STATUS:
             case NAS_PROC_PID_COMM:case NAS_PROC_PID_CMDLINE:
-            case NAS_PROC_PID_STATM:
+            case NAS_PROC_PID_STATM:case NAS_PROC_PID_CGROUP:
+            case NAS_PROC_PID_MOUNTINFO:
                 node.kind=(uint8_t)kind;node.tgid=task->tgid;break;
             default:return false;
             }
@@ -218,6 +234,7 @@ bool nas_proc_node_from_ino(uint64_t ino,struct nas_proc_node *out) {
             case NAS_PROC_TASK_DIR:case NAS_PROC_FD_DIR:
             case NAS_PROC_FDINFO_DIR:case NAS_PROC_PID_MAPS:
             case NAS_PROC_MOUNTS:case NAS_PROC_PID_CWD_LINK:
+            case NAS_PROC_PID_CGROUP:case NAS_PROC_PID_MOUNTINFO:
                 node.kind=(uint8_t)tag;break;
             default:return false;
             }
@@ -316,6 +333,7 @@ bool nas_proc_is_dir(struct nas_proc_node node) {
 uint32_t nas_proc_mode(struct nas_proc_node node) {
     if(node.kind==NAS_PROC_FD_LINK || node.kind==NAS_PROC_PID_CWD_LINK)
         return 0120777U;
+    if(node.kind==NAS_PROC_SYS_HOSTNAME)return 0100644U;
     return nas_proc_is_dir(node) ? 0040555U : 0100444U;
 }
 uint64_t nas_proc_ino(struct nas_proc_node node) {
@@ -328,8 +346,9 @@ uint64_t nas_proc_ino(struct nas_proc_node node) {
 bool nas_proc_child(struct nas_proc_node directory,unsigned index,
                     char name[32],struct nas_proc_node *node) {
     static const char *const root[]={"self","meminfo","uptime","version","cpuinfo","stat","loadavg","vmstat",
-                                    "mounts","filesystems","sys","locks","slabinfo","sysvipc","net"};
-    static const char *const process[]={"stat","status","comm","cmdline","statm","task","fd","fdinfo","maps","mounts","cwd"};
+                                    "mounts","filesystems","cmdline","devices",
+                                    "partitions","sys","locks","slabinfo","sysvipc","net"};
+    static const char *const process[]={"stat","status","comm","cmdline","statm","task","fd","fdinfo","maps","mounts","cwd","cgroup","mountinfo"};
     if(!name || !node)return false;
     if(directory.kind==NAS_PROC_ROOT) {
         if(index<sizeof(root)/sizeof(root[0])) {
@@ -369,13 +388,14 @@ bool nas_proc_child(struct nas_proc_node directory,unsigned index,
         return true;
     }
     if(directory.kind==NAS_PROC_NET_DIR) {
-        if(index>=3)return false;
+        if(index>=4)return false;
         const char *s=index==0?"naseed-resolv.conf":
-                      index==1?"dev":"stat";
+                      index==1?"dev":index==2?"stat":"unix";
         unsigned i=0;do{name[i]=s[i];}while(s[i++]);
         *node=(struct nas_proc_node){
             index==0?NAS_PROC_NET_RESOLV:
-            index==1?NAS_PROC_NET_DEV:NAS_PROC_NET_STAT_DIR,0,0,0};
+            index==1?NAS_PROC_NET_DEV:
+            index==2?NAS_PROC_NET_STAT_DIR:NAS_PROC_NET_UNIX,0,0,0};
         return true;
     }
     if(directory.kind==NAS_PROC_NET_STAT_DIR) {
@@ -427,6 +447,14 @@ bool nas_proc_child(struct nas_proc_node directory,unsigned index,
     unsigned count=directory.kind==NAS_PROC_PID_DIR ?
         sizeof(process)/sizeof(process[0]) :
         5U; /* TID-local stat/status/comm/cmdline/statm only */
+    if(directory.kind==NAS_PROC_TID_DIR && (index==count || index==count+1U)) {
+        bool mountinfo=index!=count;
+        memcpy(name,mountinfo?"mountinfo":"cgroup",mountinfo?10U:7U);
+        *node=(struct nas_proc_node){mountinfo?NAS_PROC_PID_MOUNTINFO:
+                                    NAS_PROC_PID_CGROUP,directory.pid,
+                                    directory.tgid,0};
+        return true;
+    }
     if(index>=count)return false;
     const char *s=process[index];unsigned i=0;
     do{name[i]=s[i];}while(s[i++]);
@@ -435,7 +463,8 @@ bool nas_proc_child(struct nas_proc_node directory,unsigned index,
                     NAS_PROC_PID_STATM,NAS_PROC_TASK_DIR,
                     NAS_PROC_FD_DIR,NAS_PROC_FDINFO_DIR,
                     NAS_PROC_PID_MAPS,NAS_PROC_MOUNTS,
-                    NAS_PROC_PID_CWD_LINK};
+                    NAS_PROC_PID_CWD_LINK,NAS_PROC_PID_CGROUP,
+                    NAS_PROC_PID_MOUNTINFO};
     *node=(struct nas_proc_node){kind[index],directory.pid,
         directory.kind==NAS_PROC_TID_DIR?directory.tgid:
         (kind[index]==NAS_PROC_TASK_DIR?directory.pid:0),0};
@@ -666,20 +695,30 @@ static void mount_field(struct nas_mount_stream *s,const char *field) {
         }
     }
 }
-static int64_t proc_mounts_read(uint64_t offset,uint8_t *output,unsigned size) {
+/* Per-attachment restrictions precede the mountinfo separator. They do
+ * not appear in the shared superblock option field. */
+static void mount_attachment_options(struct nas_mount_stream *s,
+                                     const struct nas_vfs_mount_snapshot *mount) {
+    mount_word(s,mount->read_only?" ro":" rw");
+    if(mount->private_restrictions&NAS_VFS_MOUNT_NOSUID)mount_word(s,",nosuid");
+    if(mount->private_restrictions&NAS_VFS_MOUNT_NODEV)mount_word(s,",nodev");
+}
+static int64_t proc_mounts_read(const struct nas_vfs_mount_view *view,
+                                uint64_t offset,uint8_t *output,unsigned size) {
     if(!size)return 0;
     struct nas_mount_stream stream={
         .skip=offset,.output=output,.capacity=size
     };
     for(unsigned ordinal=0;;ordinal++) {
         struct nas_vfs_mount_snapshot mount;
-        int rc=nas_vfs_mount_snapshot(ordinal,&mount);
+        int rc=nas_vfs_mount_view_snapshot(view,ordinal,&mount);
         if(rc==-ENOENT)return (int64_t)stream.produced;
         if(rc)return stream.produced ? (int64_t)stream.produced : rc;
         mount_field(&stream,mount.source);mount_ch(&stream,' ');
         mount_field(&stream,mount.target);mount_ch(&stream,' ');
         mount_field(&stream,mount.fstype);
-        mount_word(&stream,mount.read_only?" ro 0 0\n":" rw 0 0\n");
+        mount_attachment_options(&stream,&mount);
+        mount_word(&stream," 0 0\n");
         if(stream.produced==size)return (int64_t)size;
     }
 }
@@ -688,6 +727,91 @@ static void mount_decimal(struct nas_mount_stream *s,uint64_t n) {
     do {digits[count++]=(char)('0'+n%10U);n/=10U;}
     while(n && count<sizeof(digits));
     while(count)mount_ch(s,digits[--count]);
+}
+/* A mountinfo line describes one actual attachment in the selected view.
+ * The snapshot owns a provider-relative root and the visible target.
+ * Shared/slave tags are absent, never synthesized. */
+static int64_t proc_mountinfo_read(const struct nas_vfs_mount_view *view,
+                                    uint64_t offset,uint8_t *output,unsigned size) {
+    if(!size)return 0;
+    struct nas_mount_stream s={.skip=offset,.output=output,.capacity=size};
+    for(unsigned ordinal=0;;ordinal++) {
+        struct nas_vfs_mount_snapshot mount;
+        int rc=nas_vfs_mount_view_snapshot(view,ordinal,&mount);
+        if(rc==-ENOENT)return (int64_t)s.produced;
+        if(rc)return s.produced ? (int64_t)s.produced : rc;
+        mount_decimal(&s,mount.mount_id);mount_ch(&s,' ');
+        mount_decimal(&s,mount.parent_id);mount_ch(&s,' ');
+        mount_decimal(&s,((mount.device>>8)&0xfffU)|((mount.device>>32)&~0xfffULL));
+        mount_ch(&s,':');
+        mount_decimal(&s,(mount.device&0xffU)|((mount.device>>12)&~0xffULL));
+        mount_ch(&s,' ');
+        mount_field(&s,mount.root);mount_ch(&s,' ');
+        mount_field(&s,mount.target);
+        mount_attachment_options(&s,&mount);
+        mount_word(&s," - ");
+        mount_field(&s,mount.fstype);mount_ch(&s,' ');
+        mount_field(&s,mount.source);
+        mount_word(&s,mount.super_read_only?" ro\n":" rw\n");
+        if(s.produced==size)return (int64_t)size;
+    }
+}
+/* The kernel device registries are authoritative for /proc/devices and
+ * /proc/partitions. No static Linux major-number fiction: only registered,
+ * currently present character and block devices are published. Stream
+ * by byte offset so arbitrary procfs read sizes cannot truncate results. */
+static int64_t proc_devices_read(uint64_t offset,uint8_t *output,unsigned size) {
+    struct nas_mount_stream s={.skip=offset,.output=output,.capacity=size};
+    if(!size)return 0;
+    mount_word(&s,"Character devices:\n");
+    for(unsigned i=0;;i++) {
+        const struct nas_chrdev_node *node=nas_chrdev_node_at(i);
+        if(!node)break;
+        uint64_t major=node->info.rdev>>8;
+        bool duplicate=false;
+        for(unsigned prev=0;prev<i;prev++) {
+            const struct nas_chrdev_node *old=nas_chrdev_node_at(prev);
+            if(old && (old->info.rdev>>8)==major) {duplicate=true;break;}
+        }
+        if(duplicate)continue;
+        mount_decimal(&s,major);mount_ch(&s,' ');
+        const char *name=node->provider && node->provider->name ?
+                          node->provider->name : node->path;
+        const char *leaf=strrchr(name,'/');
+        mount_word(&s,leaf?leaf+1:name);mount_ch(&s,'\n');
+    }
+    mount_word(&s,"\nBlock devices:\n");
+    for(unsigned i=0;;i++) {
+        const struct nas_block_device *block=nas_block_at(i);
+        if(!block)break;
+        uint64_t major=block->rdev>>8;
+        bool duplicate=false;
+        for(unsigned prev=0;prev<i;prev++) {
+            const struct nas_block_device *old=nas_block_at(prev);
+            if(old && (old->rdev>>8)==major) {duplicate=true;break;}
+        }
+        if(duplicate)continue;
+        mount_decimal(&s,major);mount_ch(&s,' ');
+        mount_word(&s,block->name);mount_ch(&s,'\n');
+    }
+    return (int64_t)s.produced;
+}
+static int64_t proc_partitions_read(uint64_t offset,uint8_t *output,unsigned size) {
+    struct nas_mount_stream s={.skip=offset,.output=output,.capacity=size};
+    if(!size)return 0;
+    mount_word(&s,"   major minor  #blocks  name\n\n");
+    for(unsigned i=0;;i++) {
+        const struct nas_block_device *b=nas_block_at(i);
+        if(!b)break;
+        uint64_t blocks=(b->sectors/1024U)*b->sector_bytes+
+                        ((b->sectors%1024U)*b->sector_bytes)/1024U;
+        mount_word(&s,"   ");
+        mount_decimal(&s,b->rdev>>8);mount_ch(&s,' ');
+        mount_decimal(&s,b->rdev&255U);mount_ch(&s,' ');
+        mount_decimal(&s,blocks);mount_ch(&s,' ');
+        mount_word(&s,b->name);mount_ch(&s,'\n');
+    }
+    return (int64_t)s.produced;
 }
 static void mount_hex_counter(struct nas_mount_stream *s,uint64_t value) {
     static const char hex[]="0123456789abcdef";
@@ -780,6 +904,52 @@ static int64_t proc_netdev_read(uint64_t offset,uint8_t *output,unsigned size) {
 #endif
     return (int64_t)s.produced;
 }
+/* Linux /proc/net/unix is a live AF_UNIX socket view, not a sign that a
+ * fictional module was loaded. Read directly from the File-owned stream
+ * socket registry. Stream by byte offset: active endpoints may exceed the
+ * small scalar procfs buffer.  Num is a stable non-pointer File identity
+ * corresponding to the existing /proc/<pid>/fd socket:[inode] label. */
+static void mount_hex_width(struct nas_mount_stream *s,uint64_t v,
+                            unsigned digits) {
+    const char chars[]="0123456789abcdef";
+    for(unsigned i=digits;i>0;i--)
+        mount_ch(s,chars[(unsigned)((v>>((i-1U)*4U))&15U)]);
+}
+static int64_t proc_unix_read(uint64_t offset,uint8_t *output,unsigned size) {
+    if(!size)return 0;
+    struct nas_mount_stream s={.skip=offset,.output=output,.capacity=size};
+    mount_word(&s,"Num       RefCount Protocol Flags    Type St Inode Path\n");
+    if(s.produced==size)return (int64_t)size;
+    for(unsigned slot=0;slot<NAS_OPEN_FILE_LIMIT;slot++) {
+        struct nas_unix_proc_record entry;
+        if(!nas_unix_socket_proc_snapshot(slot,&entry))continue;
+        mount_hex_width(&s,entry.inode,16);mount_word(&s,": ");
+        mount_hex_width(&s,entry.references,8);
+        mount_word(&s," 00000000 ");
+        mount_hex_width(&s,entry.flags,8);
+        mount_ch(&s,' ');
+        mount_hex_width(&s,entry.type,4);mount_ch(&s,' ');
+        mount_hex_width(&s,entry.state,2);mount_ch(&s,' ');
+        mount_decimal(&s,entry.inode);
+        if(entry.name_length) {
+            mount_ch(&s,' ');
+            for(unsigned i=0;i<entry.name_length;i++) {
+                unsigned c=entry.name[i];
+                if(!c && ((entry.abstract && i==0) ||
+                          (i==entry.name_length-1 && !entry.abstract))) {
+                    if(entry.abstract)mount_ch(&s,'@');
+                    continue;
+                }
+                /* Preserve ordinary pathname bytes; binary abstract name
+                 * bytes with control chars get a safe printable escape. */
+                mount_ch(&s,c>=32U && c<=126U?(char)c:'?');
+            }
+        }
+        mount_ch(&s,'\n');
+        if(s.produced==size)return (int64_t)size;
+    }
+    return (int64_t)s.produced;
+}
 static uint64_t lock_owner_pid(const void *owner) {
     if(!owner)return 0;
     for(unsigned i=0;i<NAS_TASK_LIMIT;i++) {
@@ -815,6 +985,36 @@ static int64_t proc_locks_read(uint64_t offset,uint8_t *output,unsigned size) {
         if(s.produced==size)return (int64_t)size;
     }
 }
+/* True Linux /proc/sys/kernel/hostname: one privileged UTS owner shared
+ * with sethostname(2), uname(2) and the procfs read generator. No per-app
+ * pretend hostname and no writes to unrelated procfs diagnostics. */
+int64_t nas_proc_write(struct nas_proc_node node,uint64_t offset,
+                       const uint8_t *source,uint64_t length) {
+    if(node.kind!=NAS_PROC_SYS_HOSTNAME)return -EROFS;
+    if(!source && length)return -EFAULT;
+    if(offset)return -EINVAL;
+    if(!length)return 0;
+    if(length>NAS_UTS_NODENAME_MAX+1U)return -EINVAL;
+    uint64_t n=length;
+    if(source[n-1]=='\n')--n; /* echo(1) supplies one trailing newline */
+    if(!n || n>NAS_UTS_NODENAME_MAX)return -EINVAL;
+    for(uint64_t i=0;i<n;i++)
+        if(!source[i] || source[i]=='\n')return -EINVAL;
+    if(!nas_uts_set_hostname((const char *)source,(size_t)n))return -EINVAL;
+    return (int64_t)length;
+}
+static int64_t proc_task_mount_table_read(enum nas_proc_kind kind,
+                                          const struct nas_task *target,
+                                          uint64_t offset,uint8_t *output,
+                                          unsigned size) {
+    /* Once final exit released its resources, there is no Task mount
+     * table. A deferred leader still has one until its last peer exits. */
+    if(target && target->state==NAS_TASK_ZOMBIE && !target->group_exit_pending)
+        return -ENOENT;
+    const struct nas_vfs_mount_view *view=target ? target->mount_view : NULL;
+    return kind==NAS_PROC_MOUNTS ? proc_mounts_read(view,offset,output,size) :
+                                 proc_mountinfo_read(view,offset,output,size);
+}
 int64_t nas_proc_read(struct nas_proc_node node,uint64_t offset,
                       uint8_t *output,unsigned size) {
     if(nas_proc_is_dir(node))return -EISDIR;
@@ -824,12 +1024,29 @@ int64_t nas_proc_read(struct nas_proc_node node,uint64_t offset,
     if(node.tgid && (!t || t->tgid!=node.tgid))return -ENOENT;
     if(node.kind==NAS_PROC_PID_MAPS)
         return proc_maps_read(t,offset,output,size);
-    if(node.kind==NAS_PROC_MOUNTS)
-        return proc_mounts_read(offset,output,size);
+    if(node.kind==NAS_PROC_MOUNTS || node.kind==NAS_PROC_PID_MOUNTINFO)
+        return proc_task_mount_table_read(node.kind,node.pid ? t : nas_current_task,
+                                          offset,output,size);
+    if(node.kind==NAS_PROC_PID_CGROUP) {
+        char path[512];
+        int rc=nas_cgroup2_task_path(t,path,sizeof(path));
+        if(rc)return rc;
+        struct nas_mount_stream stream={.skip=offset,.output=output,.capacity=size};
+        mount_word(&stream,"0::");
+        mount_word(&stream,path);
+        mount_ch(&stream,'\n');
+        return (int64_t)stream.produced;
+    }
+    if(node.kind==NAS_PROC_DEVICES)
+        return proc_devices_read(offset,output,size);
+    if(node.kind==NAS_PROC_PARTITIONS)
+        return proc_partitions_read(offset,output,size);
     if(node.kind==NAS_PROC_LOCKS)
         return proc_locks_read(offset,output,size);
     if(node.kind==NAS_PROC_NET_DEV)
         return proc_netdev_read(offset,output,size);
+    if(node.kind==NAS_PROC_NET_UNIX)
+        return proc_unix_read(offset,output,size);
     if(node.kind==NAS_PROC_NET_STAT_RT_CACHE)
         return proc_rt_cache_read(offset,output,size);
     if(node.kind==NAS_PROC_NET_STAT_NASEED_LINK)
@@ -854,6 +1071,13 @@ int64_t nas_proc_read(struct nas_proc_node node,uint64_t offset,
         goto done;
     }
     switch(node.kind) {
+    case NAS_PROC_CMDLINE: {
+        extern const char *nas_cmdline(void);
+        const char *cmdline=nas_cmdline();
+        if(cmdline)word(&w,cmdline);
+        ch(&w,'\n');
+        break;
+    }
     case NAS_PROC_SYSVIPC_SHM: ipc_columns(&w,NAS_SYSVIPC_SHM);break;
     case NAS_PROC_SYSVIPC_SEM: ipc_columns(&w,NAS_SYSVIPC_SEM);break;
     case NAS_PROC_SYSVIPC_MSG: ipc_columns(&w,NAS_SYSVIPC_MSG);break;
@@ -880,7 +1104,7 @@ int64_t nas_proc_read(struct nas_proc_node node,uint64_t offset,
         /* Filesystem types are real registered providers. Only advertise
          * ext4 in kernel builds that link its external-root implementation. */
         word(&w,"nodev\tproc\nnodev\tsysfs\nnodev\ttmpfs\n");
-        word(&w,"nodev\tdevfs\nnodev\tdevtmpfs\n");
+        word(&w,"nodev\tdevfs\nnodev\tdevtmpfs\nnodev\tcgroup2\n");
 #ifdef NAS_ENABLE_LWEXT4
         word(&w,"\text4\n");
 #endif
@@ -988,7 +1212,24 @@ int64_t nas_proc_read(struct nas_proc_node node,uint64_t offset,
         word(&w,"\nTgid:\t");decimal(&w,t->tgid);
         word(&w,"\nPid:\t");decimal(&w,t->pid);
         word(&w,"\nPPid:\t");decimal(&w,t->ppid);
-        word(&w,"\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n");
+        /* /proc/<pid>/status is the task's REAL Linux identity ABI.
+         * Hard-coding root here breaks ps, session supervision and
+         * nonroot desktop policy even after setresuid/setresgid succeeds.
+         * A legacy zero-credential Task still reports root naturally. */
+        const struct nas_credentials *cred=&t->credentials;
+        word(&w,"\nUid:\t");decimal(&w,cred->ruid);
+        ch(&w,'\t');decimal(&w,cred->euid);
+        ch(&w,'\t');decimal(&w,cred->suid);
+        ch(&w,'\t');decimal(&w,cred->fsuid);
+        word(&w,"\nGid:\t");decimal(&w,cred->rgid);
+        ch(&w,'\t');decimal(&w,cred->egid);
+        ch(&w,'\t');decimal(&w,cred->sgid);
+        ch(&w,'\t');decimal(&w,cred->fsgid);
+        word(&w,"\nGroups:");
+        for(unsigned g=0;g<cred->group_count && g<NAS_CREDENTIAL_GROUP_LIMIT;g++){
+            ch(&w,'\t');decimal(&w,cred->groups[g]);
+        }
+        ch(&w,'\n');
         unsigned threads=0;
         for(unsigned i=0;i<NAS_TASK_LIMIT;i++) {
             const struct nas_task *other=nas_task_at(i);

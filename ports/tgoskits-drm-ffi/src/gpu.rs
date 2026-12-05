@@ -14,7 +14,7 @@ use virtio_drivers::{
     transport::{DeviceStatus, DeviceType, InterruptStatus, Transport},
 };
 use zerocopy::{FromBytes, Immutable, IntoBytes};
-use virtio_gpu::{BlobMemory, GpuBox, ResourceCreate3d, Transfer3d, VirtIoGpu};
+use virtio_gpu::{BlobMemory, GpuBox, Rect, ResourceCreate3d, Transfer3d, VirtIoGpu};
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
 unsafe extern "C" {
@@ -34,6 +34,8 @@ unsafe extern "C" {
     fn nas_tgos_gpu_vt_write(t: *const c_void, off: u32, src: *const c_void, len: u32) -> i32;
     fn nas_tgos_gpu_vt_irq_ack(t: *const c_void) -> u32;
     fn nas_arch_monotonic_ns() -> u64;
+    fn nas_print(message: *const core::ffi::c_char);
+    fn nas_dec(value: u64);
     // Existing NaSeed GEM supplies reference-counted PMM pages and VMA pins.
     // The Rust GPU owner must retire host DMA BEFORE the GEM handle is dropped.
     fn nas_drm_gem_tgos_backing_create(slot: u32, handle: u32, bytes: u32) -> i32;
@@ -52,6 +54,9 @@ unsafe extern "C" {
 // without returning it from wait_idle()/wait_fence(). This experiment MUST
 // observe those logs or it would falsely call host-rejected 3D commands PASS.
 static GPU_ASYNC_ERRORS: AtomicU32 = AtomicU32::new(0);
+// Bounded read-only audits for the repeatable Xfce RGB-channel rotation.
+static GPU_TEXTURE_LAYOUT_AUDITS: AtomicU32 = AtomicU32::new(0);
+static GPU_TRANSFER_REJECT_AUDITS: AtomicU32 = AtomicU32::new(0);
 struct GpuAuditLogger;
 static GPU_AUDIT_LOGGER: GpuAuditLogger = GpuAuditLogger;
 impl Log for GpuAuditLogger {
@@ -297,25 +302,53 @@ pub extern "C" fn nas_tgos_original_gpu_scanout_present() -> i32 {
 // in NaSeed's shared OpenFile slot; this mirrors upstream axdrm's per-DrmFile
 // context but intentionally does not pretend that GEM/BO/Fence FD exist.
 // The context's kernel-owned ID is disjoint from the probe's temporary ID.
-const RENDER_SLOTS: usize = 128;
+// NaSeed's shared OpenFile table has 2048 slots. Every one is a valid
+// DRM File identity; refusing slots >=512 broke stock Void after its global
+// File table grew. Only a small subset are simultaneously GPU Files.
+// Keep the large per-BO ledger in a separate, atomically allocated bank,
+// so supporting all Files does NOT quadruple the kernel's permanent .bss.
+const RENDER_SLOTS: usize = 2048;
+const RENDER_BANKS: usize = 512;
 static RENDER_CONTEXTS: [AtomicBool; RENDER_SLOTS] =
     [const { AtomicBool::new(false) }; RENDER_SLOTS];
+// 0 means no bank, otherwise bank+1. Owners are u32::MAX when unclaimed.
+static RENDER_FILE_BANK: [AtomicU32; RENDER_SLOTS] =
+    [const { AtomicU32::new(0) }; RENDER_SLOTS];
+static RENDER_BANK_OWNER: [AtomicU32; RENDER_BANKS] =
+    [const { AtomicU32::new(u32::MAX) }; RENDER_BANKS];
 // This is a bounded *transitional* NaSeed File -> original GPU resource
 // adapter. Original axdrm GEM/refcount/VM ownership is still required for
 // arbitrary Mesa BO allocation and mapping. No copied GPU command engine.
 // Experimental profile only: original Alpine GTK/VTE clients can require
 // more than 16 concurrent resources. Keep this bounded; each resource retains
 // its original per-File ownership, GEM/VMA refs and host fence teardown.
-const BO_PER_FILE: usize = 64;
-const _: () = assert!(BO_PER_FILE < 256);
-static RENDER_BO_SIZE: [AtomicU32; RENDER_SLOTS * BO_PER_FILE] =
-    [const { AtomicU32::new(0) }; RENDER_SLOTS * BO_PER_FILE];
+// Real full-Void Xfce subsequently exhausted 512 live BOs on one File;
+ // 4096 bound prevents glyph and icon allocations returning ENOSPC.
+// Resource identity must cover all 2048 global File slots, not the bank.
+// Keep the original (File << 16) layout for 0..511: upstream host CI
+// diagnostics inspect those real Xorg resources by this established ID.
+// Files 512..2047 use a disjoint 0x52 namespace with 12 handle bits;
+// the two ranges cannot alias. A bank is recycled only
+// after the original GPU context and all host resources are retired.
+const BO_PER_FILE: usize = 4096;
+const _: () = assert!(RENDER_SLOTS <= 2048 && BO_PER_FILE <= 4096);
+static RENDER_BO_SIZE: [AtomicU32; RENDER_BANKS * BO_PER_FILE] =
+    [const { AtomicU32::new(0) }; RENDER_BANKS * BO_PER_FILE];
 // Keep shape facts for validating guest-supplied 3D transfers before
 // allowing the host to DMA into a pinned user-mappable GEM allocation.
-static RENDER_BO_WIDTH: [AtomicU32; RENDER_SLOTS * BO_PER_FILE] =
-    [const { AtomicU32::new(0) }; RENDER_SLOTS * BO_PER_FILE];
-static RENDER_BO_HEIGHT: [AtomicU32; RENDER_SLOTS * BO_PER_FILE] =
-    [const { AtomicU32::new(0) }; RENDER_SLOTS * BO_PER_FILE];
+static RENDER_BO_WIDTH: [AtomicU32; RENDER_BANKS * BO_PER_FILE] =
+    [const { AtomicU32::new(0) }; RENDER_BANKS * BO_PER_FILE];
+static RENDER_BO_HEIGHT: [AtomicU32; RENDER_BANKS * BO_PER_FILE] =
+    [const { AtomicU32::new(0) }; RENDER_BANKS * BO_PER_FILE];
+/* A full per-File handle table is distinct from ENOSPC returned by the
+ * global GEM object pool. Record which one is actually exhausted before
+ * adjusting resource lifetime/size; never silently recycle host BO IDs. */
+static BO_FULL_REPORTS: AtomicU32 = AtomicU32::new(0);
+/* Original VirtIoGpu::set_scanout owns this real output. A C KMS FB pin
+ * keeps the associated VirGL resource alive until we restore the driver's
+ * original 2D display scanout. Host resource IDs are never guessed. */
+static ACTIVE_3D_SCANOUT: AtomicU32 = AtomicU32::new(0);
+static ACTIVE_3D_FILE: AtomicU32 = AtomicU32::new(u32::MAX);
 #[repr(C)]
 pub struct GuestResource3d {
     target: u32, format: u32, bind: u32, width: u32, height: u32,
@@ -341,10 +374,27 @@ fn bo_index(file: usize, handle: u32) -> Result<usize, i32> {
     if file >= RENDER_SLOTS || handle == 0 || handle > BO_PER_FILE as u32 {
         return Err(-2); // ENOENT; never resolve other files' BOs
     }
-    Ok(file * BO_PER_FILE + (handle as usize - 1))
+    let encoded = RENDER_FILE_BANK[file].load(Ordering::Acquire);
+    if encoded == 0 || encoded as usize > RENDER_BANKS {
+        return Err(-2);
+    }
+    let bank = (encoded - 1) as usize;
+    if RENDER_BANK_OWNER[bank].load(Ordering::Acquire) != file as u32 {
+        return Err(-2); // A retired bank cannot resolve a different File.
+    }
+    Ok(bank * BO_PER_FILE + (handle as usize - 1))
 }
 fn bo_resource_id(file: usize, handle: u32) -> u32 {
-    0x5000_0000 | ((file as u32) << 8) | handle
+    debug_assert!(file < RENDER_SLOTS && handle > 0 && handle <= BO_PER_FILE as u32);
+    // Preserve established host-resource IDs for existing Files. This is
+    // necessary for live host VirGL probes, not just log formatting.
+    if file < RENDER_BANKS {
+        0x5000_0000 | ((file as u32) << 16) | handle
+    } else {
+        // 1536 additional File slots x 4096 BOs occupy 0x52000000..0x525fffff.
+        // handle-1 fits exactly in the independent 12-bit low segment.
+        0x5200_0000 | (((file - RENDER_BANKS) as u32) << 12) | (handle - 1)
+    }
 }
 
 // Physical pages come from NaSeed's EXISTING refcounted GEM implementation.
@@ -383,6 +433,19 @@ pub extern "C" fn nas_tgos_original_gpu_render_open(slot: u32) -> i32 {
     if RENDER_CONTEXTS[index].swap(true, Ordering::AcqRel) {
         return -16;
     }
+    // A global File slot is NOT a GPU ledger index. Reserve one sparse bank
+    // before issuing CTX_CREATE, then publish it for all BO operations.
+    // Compare-exchange prevents two concurrent DRM opens sharing a bank.
+    let bank = RENDER_BANK_OWNER.iter().position(|owner|
+        owner.compare_exchange(
+            u32::MAX, slot, Ordering::AcqRel, Ordering::Acquire
+        ).is_ok()
+    );
+    let Some(bank) = bank else {
+        RENDER_CONTEXTS[index].store(false, Ordering::Release);
+        return -24; // ENFILE: all GPU banks genuinely occupied.
+    };
+    RENDER_FILE_BANK[index].store((bank + 1) as u32, Ordering::Release);
     let result = with_device(|gpu| {
         if !gpu.has_virgl() { return Err(-95); }
         gpu.ctx_create(render_ctx_id(index), "naseed-alpine-render", 0)
@@ -397,6 +460,8 @@ pub extern "C" fn nas_tgos_original_gpu_render_open(slot: u32) -> i32 {
         // don't let a reused File slot alias the same GPU context ID.
         // The experimental driver fails closed until a device reset.
         if e != -5 {
+            RENDER_FILE_BANK[index].store(0, Ordering::Release);
+            RENDER_BANK_OWNER[bank].store(u32::MAX, Ordering::Release);
             RENDER_CONTEXTS[index].store(false, Ordering::Release);
         }
         return e;
@@ -444,11 +509,42 @@ pub extern "C" fn nas_tgos_original_gpu_render_close(slot: u32) -> i32 {
     });
     match result {
         Ok(()) => {
+            // Host UNREF and CTX_DESTROY fences have completed. Only now is
+            // it safe for a different global File to reuse the BO bank.
+            let encoded = RENDER_FILE_BANK[index].swap(0, Ordering::AcqRel);
+            if encoded == 0 || encoded as usize > RENDER_BANKS {
+                return -5;
+            }
+            RENDER_BANK_OWNER[(encoded - 1) as usize]
+                .store(u32::MAX, Ordering::Release);
             RENDER_CONTEXTS[index].store(false, Ordering::Release);
             0
         }
-        // A failed retirement must NOT release the context ID for reuse.
+        // A failed retirement must NOT release the context ID or BO bank.
         Err(e) => e,
+    }
+}
+
+/* A real, uncompressed single-plane VirGL image may have padded allocation
+ * bytes even when the transfer's logical row stride is width*4. This shared
+ * validator is used at BOTH RESOURCE_CREATE and TRANSFER_{TO,FROM}_HOST_3D;
+ * otherwise accepting ARM64's page-backed KMS BO while rejecting its genuine
+ * host DMA with EOPNOTSUPP leaves the visible scanout black. No other format
+ * may become a scanout image merely because it has spare bytes. */
+fn checked_image_pitch(width: u32, height: u32, stride: u32, bytes: u32)
+    -> Option<u32> {
+    let minimum = width.checked_mul(4)?;
+    let pitch = if stride == 0 { minimum } else { stride };
+    let maximum = minimum.checked_add(255).map(|v| v & !255)?;
+    let needed = pitch.checked_mul(height)?.checked_add(4095)? & !4095;
+    let maximum_bytes = maximum.checked_mul(height)?
+        .checked_add(4095)? & !4095;
+    if width != 0 && height != 0 &&
+        pitch >= minimum && pitch <= maximum && pitch % 4 == 0 &&
+        bytes >= needed && bytes <= maximum_bytes && bytes % 4096 == 0 {
+        Some(pitch)
+    } else {
+        None
     }
 }
 
@@ -499,20 +595,46 @@ pub extern "C" fn nas_tgos_original_gpu_render_resource_create(
                 RENDER_BO_SIZE[idx].store(0, Ordering::Release);
                 return Err(rc);
             }
-            /* Only truly allocated, uncompressed BGRA 2D textures may be
-             * exposed to KMS, never a generic VBO, blob or dummy scanout.
-             * Physical backing is rounded; logical rows remain packed. */
-            let image_bytes = req.width.checked_mul(req.height)
-                .and_then(|v| v.checked_mul(4));
+            /* KMS only accepts real, single-plane BGRA textures. Mesa may
+             * allocate a 256-byte-aligned row stride, not width * 4: the
+             * original ARM64 Void image uses 1,998,848 allocated bytes for
+             * 800x600 rather than the packed 1,921,024 bytes on x86_64.
+             * Preserve the UAPI stride when supplied and bound every row
+             * and allocation to real page-rounded image storage. Extra
+             * size never turns a VBO, mipmapped image or other format into
+             * a display framebuffer. */
+            let image_pitch = checked_image_pitch(
+                req.width, req.height, req.stride, req.size
+            );
             let render_image = req.target == 2 &&
                 (req.format == 1 || req.format == 2) &&
                 req.depth == 1 && req.array_size == 1 &&
                 req.last_level == 0 && req.nr_samples == 0 &&
-                image_bytes.is_some_and(|n| n > 0 &&
-                    n.checked_add(4095).map(|v| v & !4095) == Some(req.size));
+                image_pitch.is_some();
+            if req.target == 2 &&
+                GPU_TEXTURE_LAYOUT_AUDITS.fetch_add(1, Ordering::Relaxed) < 96 {
+                unsafe {
+                    nas_print(b"[TGOS TEXTURE LAYOUT] fmt=\0".as_ptr().cast());
+                    nas_dec(req.format as u64);
+                    nas_print(b" width=\0".as_ptr().cast());
+                    nas_dec(req.width as u64);
+                    nas_print(b" height=\0".as_ptr().cast());
+                    nas_dec(req.height as u64);
+                    nas_print(b" stride=\0".as_ptr().cast());
+                    nas_dec(req.stride as u64);
+                    nas_print(b" bytes=\0".as_ptr().cast());
+                    nas_dec(req.size as u64);
+                    nas_print(b" four_byte_pitch=\0".as_ptr().cast());
+                    nas_dec(req.width.checked_mul(4).unwrap_or(0) as u64);
+                    nas_print(b" transferable=\0".as_ptr().cast());
+                    nas_dec(render_image as u64);
+                    nas_print(b"\n\0".as_ptr().cast());
+                }
+            }
             if render_image {
                 let rc = unsafe { nas_drm_gem_tgos_image_layout(
-                    slot, handle, req.width, req.height, req.width * 4
+                    slot, handle, req.width, req.height,
+                    image_pitch.expect("validated image pitch")
                 ) };
                 if rc != 0 {
                     let _ = unsafe { nas_drm_gem_destroy(slot, handle) };
@@ -560,7 +682,16 @@ pub extern "C" fn nas_tgos_original_gpu_render_resource_create(
             }
             return Ok(());
         }
-        Err(-28) // ENOSPC
+        if BO_FULL_REPORTS.fetch_add(1, Ordering::Relaxed) < 12 {
+            unsafe {
+                nas_print(b"[TGOS FILE BO FULL] slot=\0".as_ptr().cast());
+                nas_dec(slot as u64);
+                nas_print(b" limit=\0".as_ptr().cast());
+                nas_dec(BO_PER_FILE as u64);
+                nas_print(b"\n\0".as_ptr().cast());
+            }
+        }
+        Err(-28) // per-file handle table genuinely full; no ID aliasing
     }) {
         Ok(()) => 0,
         Err(e) => e,
@@ -620,6 +751,74 @@ pub extern "C" fn nas_tgos_original_gpu_render_resource_close(
     }
 }
 
+/* Bind the exact front KMS VirGL image to QEMU's real scanout rather
+ * than copying its GPU texture through a CPU-owned 2D staging resource.
+ * All hardware operations are original TGOSKits VirtIoGpu methods. The
+ * caller's existing pinned KMS framebuffer owns the resource lifetime.
+ * Every accepted command drains the real device queue and async error sink.
+ */
+#[unsafe(no_mangle)]
+pub extern "C" fn nas_tgos_original_gpu_render_present_scanout(
+    slot: u32, handle: u32, width: u32, height: u32,
+) -> i32 {
+    if width != DESKTOP_WIDTH || height != DESKTOP_HEIGHT { return -22; }
+    let file = slot as usize;
+    let idx = match bo_index(file, handle) {
+        Ok(idx) => idx,
+        Err(e) => return e,
+    };
+    if !RENDER_CONTEXTS[file].load(Ordering::Acquire) ||
+       RENDER_BO_SIZE[idx].load(Ordering::Acquire) == 0 ||
+       RENDER_BO_WIDTH[idx].load(Ordering::Acquire) != width ||
+       RENDER_BO_HEIGHT[idx].load(Ordering::Acquire) != height {
+        return -22;
+    }
+    let id = bo_resource_id(file, handle);
+    let rect = Rect { x: 0, y: 0, width, height };
+    match with_device(|gpu| {
+        if !gpu_async_ok() { return Err(-5); }
+        if ACTIVE_3D_SCANOUT.load(Ordering::Acquire) != id {
+            gpu.set_scanout(rect, 0, id).map_err(|_| -5)?;
+            gpu.ctrl_notify();
+            gpu.wait_idle().map_err(|_| -5)?;
+            if !gpu_async_ok() { return Err(-5); }
+            ACTIVE_3D_FILE.store(slot, Ordering::Release);
+            ACTIVE_3D_SCANOUT.store(id, Ordering::Release);
+        }
+        gpu.resource_flush(rect, id).map_err(|_| -5)?;
+        gpu.ctrl_notify();
+        gpu.wait_idle().map_err(|_| -5)?;
+        if !gpu_async_ok() { return Err(-5); }
+        Ok(())
+    }) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/* Only unbind the original 3D resource AFTER the host has acknowledged
+ * reverting to the owner's permanent 2D framebuffer. This allows a
+ * subsequent GEM close/CTX_DESTROY to retire host DMA without scanout UAF.
+ */
+#[unsafe(no_mangle)]
+pub extern "C" fn nas_tgos_original_gpu_render_restore_scanout() -> i32 {
+    match with_device(|gpu| {
+        if ACTIVE_3D_SCANOUT.load(Ordering::Acquire) == 0 {
+            return Ok(());
+        }
+        gpu.restore_framebuffer_scanout().map_err(|_| -5)?;
+        gpu.ctrl_notify();
+        gpu.wait_idle().map_err(|_| -5)?;
+        if !gpu_async_ok() { return Err(-5); }
+        ACTIVE_3D_SCANOUT.store(0, Ordering::Release);
+        ACTIVE_3D_FILE.store(u32::MAX, Ordering::Release);
+        Ok(())
+    }) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
 // Transfer is a REAL host-DMA operation, implemented by the pinned ORIGINAL
 // upstream VirtIoGpu routines. This early gate allows a full-layer RGBA/BGRA
 // upload/readback only; partial boxes, compressed formats and arbitrary Mesa
@@ -642,11 +841,16 @@ pub extern "C" fn nas_tgos_original_gpu_render_transfer(
         if width == 0 || height == 0 || size == 0 { return Err(-95); }
         let row = width.checked_mul(4).ok_or(-22)?;
         let logical = row.checked_mul(height).ok_or(-22)?;
-        let rounded = logical.checked_add(4095).ok_or(-22)? & !4095;
+        /* Host-GPU image DMA uses the logical tightly packed transfer
+         * rectangle. Its pinned physical GEM allocation can be larger
+         * (Mesa's 256-byte maximum row alignment, rounded to pages).
+         * Apply the same strict backing validator as RESOURCE_CREATE;
+         * keep rejecting partial boxes, different levels, offset and
+         * nonpacked TRANSFER parameters until supported upstream. */
         if req.box_ != [0, 0, 0, width, height, 1] ||
             req.level != 0 || req.offset != 0 ||
             req.stride != row || req.layer_stride != logical ||
-            size != rounded {
+            checked_image_pitch(width, height, row, size).is_none() {
             return Err(-95);
         }
         if !gpu_async_ok() { return Err(-5); }
@@ -681,7 +885,24 @@ pub extern "C" fn nas_tgos_original_gpu_render_transfer(
         if !gpu_async_ok() { return Err(-5); }
         Ok(())
     });
-    match outcome { Ok(()) => 0, Err(e) => e }
+    let rc = match outcome { Ok(()) => 0, Err(e) => e };
+    if rc != 0 &&
+       GPU_TRANSFER_REJECT_AUDITS.fetch_add(1, Ordering::Relaxed) < 24 {
+        unsafe {
+            nas_print(b"[TGOS TEXTURE TRANSFER REJECT] errno=\0".as_ptr().cast());
+            nas_dec((-rc) as u64);
+            nas_print(b" handle=\0".as_ptr().cast());
+            nas_dec(req.bo_handle as u64);
+            nas_print(b" to_host=\0".as_ptr().cast());
+            nas_dec(to_host as u64);
+            nas_print(b" stride=\0".as_ptr().cast());
+            nas_dec(req.stride as u64);
+            nas_print(b" layer_stride=\0".as_ptr().cast());
+            nas_dec(req.layer_stride as u64);
+            nas_print(b"\n\0".as_ptr().cast());
+        }
+    }
+    rc
 }
 
 /* Synchronous, fenced original-upstream GPU readback for an already

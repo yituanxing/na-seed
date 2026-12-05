@@ -15,12 +15,19 @@
  * syscall boundary; each task retains its own user CPU/VM state.
  * Process slots are finite; exhaustion returns Linux EAGAIN from fork.
  * The bounded registry accommodates genuine concurrent GTK/VTE desktop
- * processes and threads plus independent 16 KiB syscall stacks. Exhaustion
- * is reported rather than silently discarding a fork/clone request.
- * Scheduler/exit/futex/group-signal loops follow this shared limit;
- * open-file-description pool has its own independent capacity.
+ * processes and threads plus independent 16 KiB syscall stacks. Original
+ * Void ARM64/Xfce and x86-64/glibc each saturated 192/192 live slots
+ * (at most two zombies), preventing real udev workers and GTK children
+ * from being created. Reserve measured headroom for original concurrent
+ * GTK/GVfs/DBus/network-service threads instead of disabling services.
+ * The increased bound adds 192 owned 16-KiB entry stacks plus 8-KiB
+ * bootstrap stacks and Task records; all scheduling, exit, futex and
+ * signal loops retain the single shared limit. Exhaustion still returns
+ * EAGAIN rather than fabricating fork/clone success.
+ * This is a capacity experiment, not proof that abnormal thread creation
+ * or slow worker completion has been fixed.
  */
-#define NAS_TASK_LIMIT 96
+#define NAS_TASK_LIMIT 384
 #define NAS_POSIX_TIMERS 8
 struct nas_posix_timer {
     uint64_t deadline_ns,interval_ns,thread_tid;
@@ -242,6 +249,12 @@ struct nas_task {
      * remain pending until that frame returns. */
     bool signal_frame_active;
     uint64_t signal_frame_sp, signal_saved_mask;
+    /* Only populated while building a native synchronous fault handler's
+     * siginfo_t. This transient record is never a pending async signal. */
+    bool signal_sync_info_valid;
+    uint32_t signal_sync_signo;
+    int32_t signal_sync_code;
+    uint64_t signal_sync_address;
     /* Linux sigaltstack belongs to the calling THREAD, not shared sighand.
      * Fork inherits it, CLONE_VM threads begin disabled, exec clears it.
      * Unlike a copied signal disposition, this range is an MM address. */
@@ -255,8 +268,13 @@ struct nas_task {
     uint64_t signal_force_deliver;
     struct nas_arch_context signal_saved_arch;
     struct nas_fs_context *fs; /* CLONE_FS shares this owner */
+    /* Independent Task lease; NULL selects the legacy live default. */
+    struct nas_vfs_mount_view *mount_view;
     struct nas_files *files; /* CLONE_FILES owns or shares this resource */
     struct nas_fd_table *fds; /* borrowed compatibility view */
+    /* Zero denotes the unified root. Fork/clone inherit the Task field;
+     * exec preserves the current Task's membership. */
+    uint64_t cgroup_id;
 
 };
 
@@ -278,6 +296,10 @@ bool nas_task_kernel_stack_ok(const struct nas_task *task);
 struct nas_task *nas_task_current(void);
 struct nas_task *nas_task_fork_slot(void);
 void nas_task_release(struct nas_task *task);
+/* Take a new reference before dropping the previous view. NULL restores
+ * the default. Internal resource plumbing, not an isolation syscall. */
+int nas_task_replace_mount_view(struct nas_task *,struct nas_vfs_mount_view *);
+void nas_task_drop_mount_view(struct nas_task *);
 /* Linux orphan semantics: children of an exiting non-init task are adopted
  * by PID 1 (which is responsible for eventually wait4-reaping zombies). */
 void nas_task_adopt_orphans(uint64_t exiting_pid);

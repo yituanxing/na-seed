@@ -11,6 +11,7 @@
 #include "../mm/device_backing.h"
 #include "../mm/frame.h"
 #include "../mm/heap.h"
+#include "../drivers/serial.h"
 #include "../lib/string.h"
 #include "../errno.h"
 #include "../fd.h"
@@ -25,12 +26,22 @@
 /* The existing 2D driver keeps its 32-slot quota; only the experimental
  * original TGOSKits VirGL multi-application profile uses a larger pool. */
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
-#define GEM_MAX_OBJECTS 128U
+/* Full original Xfce starts multiple independent Mesa DRM Files, with
+ * hundreds of live, individually refcounted GEM BOs. The old 128-object
+ * pool returned ENOSPC for real 4 KiB glyph textures. A complete original
+ * Void Xfce session hit 512/512 on a single DRM File, with zero closed-but-
+ * pinned objects, followed by >2,500 failed creates and corrupt glyphs.
+ * Preserve all per-object pages/VMA ownership; grow only the object ledger. */
+#define GEM_MAX_OBJECTS 4096U
 #else
 #define GEM_MAX_OBJECTS 32U
 #endif
 #define GEM_MAX_BYTES (32ULL*1024ULL*1024ULL)
 #define GEM_PAGE 4096ULL
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+_Static_assert(GEM_MAX_OBJECTS>=NAS_TGOS_MAX_RENDER_BOS,
+               "GEM pool must cover one fully populated VirGL File");
+#endif
 /* Nonzero Linux DRM fake mmap offset; this is not a physical address. */
 #define GEM_FIRST_OFFSET UINT64_C(0x10000000)
 struct gem_object {
@@ -63,12 +74,11 @@ static struct gem_import *find_import(unsigned slot,uint32_t handle) {
     return NULL;
 }
 #endif
-/* In the opt-in TGOS GPU owner, original VirGL's per-file BO slots
- * occupy handles 1..64. Reserve that range before allocating dumb GEM
- * objects on card0 so Mesa GBM and KMS can share one file without two
- * independent allocators accidentally assigning the same handle. */
+/* Keep original VirGL's per-File BO handles 1..4096 disjoint from
+ * dumb GEM handles for the same DRM File. The shared limit is declared
+ * in drm_gem.h and is not an independently chosen magic number. */
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
-static uint32_t next_handle=65U;
+static uint32_t next_handle=NAS_TGOS_MAX_RENDER_BOS+1U;
 #else
 static uint32_t next_handle=1U;
 #endif
@@ -149,7 +159,25 @@ int nas_drm_gem_create(unsigned slot,uint32_t width,uint32_t height,
     struct gem_object *o=NULL;
     for(unsigned i=0;i<GEM_MAX_OBJECTS;i++)
         if(!objects[i].refs) {o=&objects[i];break;}
-    if(!o)return -ENOSPC;
+    if(!o) {
+        /* Distinguish exhaustion of the GLOBAL real GEM object ledger from
+         * the per-File VirGL handle limit. Never enlarge either blindly:
+         * the correct fix may be delayed teardown or missing GEM_CLOSE. */
+        static unsigned full_reports;
+        if(full_reports++<12U) {
+            nas_print("[GEM POOL FULL] requester_slot=");nas_dec(slot);
+            nas_print(" objects=");nas_dec(GEM_MAX_OBJECTS);
+            unsigned live_on_slot=0,held_by_vma=0;
+            for(unsigned i=0;i<GEM_MAX_OBJECTS;i++) {
+                if(objects[i].owner_slot==slot)live_on_slot++;
+                if(objects[i].refs && !objects[i].handle_live)held_by_vma++;
+            }
+            nas_print(" requester_objects=");nas_dec(live_on_slot);
+            nas_print(" handle_closed_but_pinned=");nas_dec(held_by_vma);
+            nas_print("\n");
+        }
+        return -ENOSPC;
+    }
     uint64_t *frames=nas_heap_calloc(pages,sizeof(*frames));
     if(!frames)return -ENOMEM;
     unsigned allocated=0;
@@ -207,8 +235,13 @@ int nas_drm_gem_tgos_image_layout(unsigned slot,uint32_t handle,
                                   uint32_t width,uint32_t height,
                                   uint32_t pitch) {
     struct gem_object *o=find_handle(slot,handle);
+    /* Real VirGL BOs can have a padded source row stride. Rust's
+     * RESOURCE_CREATE owner already checked image format, one-plane
+     * geometry, alignment and the bounded page-rounded backing; do not
+     * overwrite that physical stride with width*4 here. Ordinary dumb GEM
+     * buffers remain unchanged. */
     if(!o || o->tgos_image || !width || !height || !pitch ||
-       width>UINT32_MAX/4U || pitch!=width*4U ||
+       width>UINT32_MAX/4U || pitch<width*4U || (pitch&3U) ||
        (uint64_t)pitch*height>o->size)return -EINVAL;
     o->pitch=pitch;
     o->image_width=width;
@@ -252,7 +285,8 @@ int nas_drm_gem_dmabuf_export(unsigned source_slot,uint32_t handle,
                               unsigned dmabuf_slot) {
     if(!is_dmabuf_slot(dmabuf_slot))return -EBADF;
     struct gem_object *o=find_handle(source_slot,handle);
-    if(!o || !o->tgos_image || !handle || handle>16U)return -EINVAL;
+    if(!o || !o->tgos_image || !handle ||
+       handle>NAS_TGOS_MAX_RENDER_BOS)return -EINVAL;
     if(nas_open_files[dmabuf_slot].private.provider)return -EBUSY;
     if(!nas_fd_hold_description(source_slot))return -EBUSY;
     if(!o->vm.get(o)) {

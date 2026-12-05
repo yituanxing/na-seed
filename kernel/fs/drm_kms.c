@@ -33,6 +33,9 @@
 extern int nas_tgos_original_gpu_render_readback_fb(uint32_t slot,
                   uint32_t handle,uint32_t width,uint32_t height,
                   uint32_t pitch);
+extern int nas_tgos_original_gpu_render_present_scanout(uint32_t slot,
+                  uint32_t handle,uint32_t width,uint32_t height);
+extern int nas_tgos_original_gpu_render_restore_scanout(void);
 #endif
 #define KMS_CRTC 42U
 #define KMS_ENCODER 43U
@@ -68,6 +71,10 @@ extern int nas_tgos_original_gpu_render_readback_fb(uint32_t slot,
 #define KMS_OBJ_CRTC UINT32_C(0xcccccccc)
 #define KMS_OBJ_CONNECTOR UINT32_C(0xc0c0c0c0)
 #define KMS_OBJ_PLANE UINT32_C(0xeeeeeeee)
+/* DRM core authenticates a DRI2 client's primary File only after the
+ * active KMS master presents that File's per-open magic cookie. */
+#define KMS_IOCTL_GET_MAGIC UINT32_C(0x80046402)
+#define KMS_IOCTL_AUTH_MAGIC UINT32_C(0x40046411)
 #define KMS_IOCTL_SET_MASTER UINT32_C(0x641e)
 #define KMS_IOCTL_DROP_MASTER UINT32_C(0x641f)
 struct kms_modeinfo {
@@ -164,8 +171,18 @@ struct kms_framebuffer {
 static struct kms_framebuffer fbs[KMS_FB_MAX];
 static uint32_t next_fb_id=64U;
 static unsigned master_slot=KMS_INVALID_SLOT;
+/* Primary DRM authentication is attached to the kernel OpenFile identity,
+ * never the process FD: dup, fork and SCM_RIGHTS preserve it, while final
+ * release revokes the cookie before the File slot can be reused. */
+static uint32_t file_magic[NAS_OPEN_FILE_LIMIT];
+static bool file_authenticated[NAS_OPEN_FILE_LIMIT];
+static uint32_t magic_sequence;
 static uint32_t current_fb;
 static bool crtc_enabled,universal_planes[NAS_OPEN_FILE_LIMIT];
+/* A change of true VirGL command state should trigger one KMS refresh;
+ * idle frames are also sampled at a slower watchdog interval to preserve
+ * userspace CPU-mapped front buffers without explicit DIRTYFB. */
+static uint64_t gpu_submit_epoch,gpu_presented_epoch;
 /* Linux event records belong to a shared OpenFile, so dup/fork receive the
  * same queue. The scheduler owns completion; usercopy happens only in read. */
 struct kms_event_fifo {
@@ -227,26 +244,156 @@ static int copyin(void *dest,uint64_t src,size_t count) {
 }
 static int scanout_copy(struct kms_framebuffer *fb) {
     if(!kms_available() || !fb || !fb->backing)return -ENODEV;
+    /* A direct VirGL scanout is already presented by the original GPU
+     * owner. TRANSFER_FROM_HOST_3D is a full-image DMA write INTO the
+     * user's mapped GEM pages, not a read-only observation. Performing it
+     * on every 10 Hz refresh can destroy in-flight CPU image updates and
+     * needlessly serialize thousands of 1.9 MiB GPU transfers. Only
+     * sample the actual host pixels for the sparse, fail-closed CI audit;
+     * never skip a real scanout flush or a software KMS framebuffer copy. */
+    static unsigned audited_frames;
+    const bool audit=audited_frames<12U || (audited_frames%64U)==0U;
+    audited_frames++;
+    bool direct_gpu=false;
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
     if(fb->gpu_bo_handle) {
-        /* A real, fenced GPU-to-GEM transfer. KMS then uses the existing
-         * proven asynchronous 2D output path, not an unproven 3D scanout. */
+#if defined(NAS_EXPERIMENT_ALPINE_VIRGL_COPY_SCANOUT)
+        /* Isolation control only: render normally via VirGL, but do not
+         * bind its front image directly as a host plane. Acquire the exact
+         * File-owned image through the existing full-image fenced transfer.
+         * Its GEM and render File stay pinned by fb until after real present.
+         * The normal live refresh pacing still applies; this path is more
+         * expensive than direct scanout and is not a general driver fallback. */
         int rc=nas_tgos_original_gpu_render_readback_fb(
             fb->gpu_source_slot,fb->gpu_source_handle,
             KMS_WIDTH,KMS_HEIGHT,KMS_PITCH);
         if(rc)return rc;
+#else
+        /* Direct host scanout of the actual original VirGL resource.
+         * The KMS framebuffer independently pins its GEM and source File;
+         * no CPU-built stand-in image is allowed to overwrite the 3D plane.
+         * Original TGOSKits waits for SET_SCANOUT/RESOURCE_FLUSH completion. */
+        int rc=nas_tgos_original_gpu_render_present_scanout(
+            fb->gpu_source_slot,fb->gpu_source_handle,
+            KMS_WIDTH,KMS_HEIGHT);
+        if(rc)return rc;
+        direct_gpu=true;
+        /* No CPU readback/copy is required to display this GPU plane.
+         * Keep the original host RESOURCE_FLUSH above on every refresh;
+         * audit frames still transfer genuine host pixels into GEM. */
+        if(!audit)return 0;
+        /* Before TRANSFER_FROM_HOST_3D writes into the same mapped GEM,
+         * sample the real guest-side pixels. This distinguishes an Xorg
+         * CPU-written front buffer from an offscreen-only GPU render; the
+         * sample changes no data and does not create acceptance pixels. */
+        {
+            uint8_t sample[KMS_PAGE];
+            unsigned cpu_nonblack=0,cpu_samples=0;
+            for(uint64_t at=0;at<(uint64_t)KMS_PITCH*KMS_HEIGHT;
+                at+=(uint64_t)KMS_PAGE*8U) {
+                uint64_t n=(uint64_t)KMS_PITCH*KMS_HEIGHT-at;
+                if(n>KMS_PAGE)n=KMS_PAGE;
+                int sr=nas_drm_gem_copy_from(fb->backing,at,sample,n);
+                if(sr)return sr;
+                for(unsigned i=0;i+3U<n;i+=31U*4U) {
+                    if(sample[i] || sample[i+1U] || sample[i+2U])
+                        cpu_nonblack++;
+                    cpu_samples++;
+                }
+            }
+            nas_print("[KMS PRE-READBACK CPU PIXELS] fb=");
+            nas_dec(fb->id);
+            nas_print(" samples=");nas_dec(cpu_samples);
+            nas_print(" nonblack=");nas_dec(cpu_nonblack);
+            nas_print("\n");
+        }
+        /* Retain sampled evidence of genuine host pixels.
+         * This diagnostic copy is NOT the display presentation, and a
+         * readback limitation must not turn a successful host plane bind
+         * into a fake KMS failure. */
+        rc=nas_tgos_original_gpu_render_readback_fb(
+            fb->gpu_source_slot,fb->gpu_source_handle,
+            KMS_WIDTH,KMS_HEIGHT,KMS_PITCH);
+        if(rc) {
+            static unsigned readback_failures;
+            if(readback_failures++<8U) {
+                nas_print("[KMS 3D READBACK UNAVAILABLE] errno=");
+                nas_dec((unsigned)(-rc));nas_print("\n");
+            }
+            return 0;
+        }
+#endif
+    } else {
+        /* A CPU dumb BO must see the original stable 2D scanout, not a
+         * previous GPU image whose host resource may subsequently retire. */
+        int rc=nas_tgos_original_gpu_render_restore_scanout();
+        if(rc)return rc;
     }
 #endif
     uint8_t scratch[KMS_PAGE];
+    /* Original Xfce uses GL scanouts that QEMU HMP cannot dump (no pixman
+     * surface), while host X11 XGetImage also returns black. Sample only
+     * genuine bytes copied from its GPU-backed KMS framebuffer, BEFORE
+     * submitting them to the original VirtIO-GPU driver. No fake pixels,
+     * acceptance shortcuts, display modifications or application hooks. */
+    /* Keep sparse evidence after Xfce starts; modeset's first black frame
+     * is expected, while the actual desktop paints many seconds later.
+     * Full upstream Xfce may render after thousands of refresh turns; the
+     * sparse real GPU readback above remains enabled throughout runtime. */
+    uint8_t seen[256]={0};
+    unsigned colors=0,nonblack=0,samples=0;
+    uint64_t checksum=UINT64_C(1469598103934665603);
     for(uint64_t pos=0;pos<(uint64_t)KMS_PITCH*KMS_HEIGHT;) {
         uint64_t bytes=(uint64_t)KMS_PITCH*KMS_HEIGHT-pos;
         if(bytes>KMS_PAGE)bytes=KMS_PAGE;
         int rc=nas_drm_gem_copy_from(fb->backing,pos,scratch,bytes);
         if(rc)return rc;
-        if(nas_display_write_at(pos,scratch,bytes)!=bytes)return -EIO;
+        if(audit)for(unsigned i=0;i+3U<bytes;i+=37U*4U) {
+            const unsigned b=scratch[i],g=scratch[i+1],r=scratch[i+2];
+            const unsigned bucket=(17U*b+73U*g+131U*r)&255U;
+            if(!seen[bucket]){seen[bucket]=1;colors++;}
+            if(b || g || r)nonblack++;
+            checksum^=(uint64_t)(b|(g<<8)|(r<<16));
+            checksum*=UINT64_C(1099511628211);
+            samples++;
+        }
+        if(!direct_gpu && nas_display_write_at(pos,scratch,bytes)!=bytes)
+            return -EIO;
         pos+=bytes;
     }
-    return nas_display_present();
+    /* The direct plane was already FLUSHed by original TGOSKits; a
+     * subsequent 2D present would incorrectly replace its live pixels. */
+#if defined(NAS_EXPERIMENT_ALPINE_VIRGL_COPY_SCANOUT)
+    if(fb->gpu_bo_handle) {
+        /* Stage every byte before changing the host plane, and wait for the
+         * old binding to retire before using the original 2D present path.
+         * In this opt-in build no 3D plane is normally bound in the first place. */
+        int rc=nas_tgos_original_gpu_render_restore_scanout();
+        if(rc)return rc;
+    }
+#endif
+    int present_rc=direct_gpu?0:nas_display_present();
+#if defined(NAS_EXPERIMENT_ALPINE_VIRGL_COPY_SCANOUT)
+    if(fb->gpu_bo_handle && !present_rc && audit) {
+        nas_print("[KMS VIRGL COPY SCANOUT] real framebuffer presented fb=");
+        nas_dec(fb->id);
+        nas_print(" source_slot=");nas_dec(fb->gpu_source_slot);
+        nas_print(" source_bo=");nas_dec(fb->gpu_source_handle);
+        nas_print("\n");
+    }
+#endif
+    if(audit) {
+        nas_print("[KMS ACTUAL FRAME] fb=");nas_dec(fb->id);
+        nas_print(" samples=");nas_dec(samples);
+        nas_print(" colors=");nas_dec(colors);
+        nas_print(" nonblack=");nas_dec(nonblack);
+        nas_print(" checksum=");nas_dec(checksum);
+        nas_print(" present_ok=");nas_dec(present_rc==0?1U:0U);
+        nas_print(" source_slot=");nas_dec(fb->gpu_source_slot);
+        nas_print(" source_bo=");nas_dec(fb->gpu_source_handle);
+        nas_print("\n");
+    }
+    return present_rc;
 }
 static uint64_t resources(unsigned slot,uint64_t arg) {
     struct kms_res r;int rc=copyin(&r,arg,sizeof(r));if(rc)return (uint64_t)(int64_t)rc;
@@ -442,7 +589,24 @@ static uint64_t add_fb(unsigned slot,uint64_t arg,bool modern) {
         nas_print("[KMS ADDFB GEM] source_pitch=");nas_dec(true_pitch);
         nas_print(" backing_bytes=");nas_dec(bytes);nas_print("\n");
     }
-    if(true_pitch!=pitch || bytes<(uint64_t)KMS_PITCH*KMS_HEIGHT) {
+    /* CPU dumb KMS buffers must keep the exact advertised packed pitch.
+     * An authenticated TGOSKits VirGL resource is different: the Xorg
+     * single-plane XRGB8888 KMS UAPI pitch describes its visible 800x600
+     * pixels, while Mesa's host-backed GEM allocation may have padded
+     * physical rows. The original GPU owner performs SET_SCANOUT by real
+     * resource ID, never by pretending the padded BO is CPU-packed RAM. */
+    bool layout_ok=true_pitch==pitch &&
+                   bytes>=(uint64_t)KMS_PITCH*KMS_HEIGHT;
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+    uint32_t image_width=0,image_height=0;
+    bool gpu_image=nas_drm_gem_tgos_image_info(slot,handle,
+                                              &image_width,&image_height)==0;
+    if(gpu_image) {
+        layout_ok=true_pitch>=pitch && !(true_pitch&3U) &&
+                  bytes>=(uint64_t)true_pitch*KMS_HEIGHT;
+    }
+#endif
+    if(!layout_ok) {
         if(trace)nas_print("[KMS ADDFB REJECT] GEM layout incompatible\n");
         backing->put(backing->context);
         return (uint64_t)-EINVAL;
@@ -451,9 +615,7 @@ static uint64_t add_fb(unsigned slot,uint64_t arg,bool modern) {
     uint32_t gpu_source_slot=(uint32_t)slot,gpu_source_handle=0;
     bool gpu_source_held=false;
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
-    uint32_t image_width=0,image_height=0;
-    if(nas_drm_gem_tgos_image_info(slot,handle,
-                                    &image_width,&image_height)==0) {
+    if(gpu_image) {
         /* DRM_MODE_ADDFB is a legitimate Linux X11 modesetting path for
          * single-plane 32bpp/24depth XRGB8888, not only ADDFB2.  The legacy
          * branch above already validates exact mode, pitch and bit depth.
@@ -524,7 +686,17 @@ bool nas_drm_kms_gpu_bo_pinned(unsigned slot,uint32_t handle) {
 }
 static int release_fb(struct kms_framebuffer *fb) {
     if(!fb || !fb->backing)return -ENOENT;
-    if(current_fb==fb->id) {current_fb=0;crtc_enabled=false;}
+    if(current_fb==fb->id) {
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+        /* Never let QEMU scan out a texture after its GEM/File pin drops.
+         * Rebind original 2D scanout and await real host completion first. */
+        if(fb->gpu_bo_handle) {
+            int rc=nas_tgos_original_gpu_render_restore_scanout();
+            if(rc)return rc;
+        }
+#endif
+        current_fb=0;crtc_enabled=false;
+    }
     struct nas_vm_device *backing=fb->backing;
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
     unsigned source=fb->gpu_source_slot;
@@ -550,24 +722,75 @@ static uint64_t rm_fb(unsigned slot,uint64_t arg) {
 static uint64_t set_crtc(unsigned slot,uint64_t arg) {
     struct kms_crtc c;int rc=copyin(&c,arg,sizeof(c));
     if(rc)return (uint64_t)(int64_t)rc;
-    if(c.crtc_id!=KMS_CRTC)return (uint64_t)-ENOENT;
-    if(master_slot!=slot)return (uint64_t)-EACCES;
-    if(flip.pending)return (uint64_t)-EBUSY;
+    /* Real Xorg may initialize the KMS device and reach xfce4-session
+     * without any pixels reaching the physical VirtIO scanout. Observe
+     * exactly where its real SETCRTC path stops; never forge success. */
+    static unsigned trace_count;
+    bool trace=trace_count++<24U;
+    if(trace) {
+        nas_print("[KMS SETCRTC] slot=");nas_dec(slot);
+        nas_print(" master=");nas_dec(master_slot);
+        nas_print(" fb=");nas_dec(c.fb_id);
+        nas_print(" conn=");nas_dec(c.count_connectors);
+        nas_print(" valid=");nas_dec(c.mode_valid);
+        nas_print(" size=");nas_dec(c.mode.hdisplay);
+        nas_print("x");nas_dec(c.mode.vdisplay);
+        nas_print("\n");
+    }
+    if(c.crtc_id!=KMS_CRTC) {
+        if(trace)nas_print("[KMS SETCRTC REJECT] invalid CRTC\n");
+        return (uint64_t)-ENOENT;
+    }
+    if(master_slot!=slot) {
+        if(trace)nas_print("[KMS SETCRTC REJECT] not master\n");
+        return (uint64_t)-EACCES;
+    }
+    if(flip.pending) {
+        if(trace)nas_print("[KMS SETCRTC REJECT] pending flip\n");
+        return (uint64_t)-EBUSY;
+    }
     if(!c.fb_id) {
         if(c.count_connectors || c.mode_valid)return (uint64_t)-EINVAL;
-        current_fb=0;crtc_enabled=false;return 0;
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+        /* A disabled CRTC may still own a previous GPU host scanout.
+         * Restore before Xorg closes or reuses its resource identity. */
+        int rc=nas_tgos_original_gpu_render_restore_scanout();
+        if(rc)return (uint64_t)(int64_t)rc;
+#endif
+        current_fb=0;crtc_enabled=false;
+        if(trace)nas_print("[KMS SETCRTC] disabled\n");
+        return 0;
     }
     if(c.x || c.y || c.count_connectors!=1U ||
-       !c.connectors || !c.mode_valid || !valid_mode(&c.mode))
+       !c.connectors || !c.mode_valid || !valid_mode(&c.mode)) {
+        if(trace)nas_print("[KMS SETCRTC REJECT] invalid mode/connector\n");
         return (uint64_t)-EINVAL;
+    }
     uint32_t connector=0;rc=copyin(&connector,c.connectors,sizeof(connector));
     if(rc)return (uint64_t)(int64_t)rc;
-    if(connector!=KMS_CONNECTOR)return (uint64_t)-EINVAL;
+    if(connector!=KMS_CONNECTOR) {
+        if(trace)nas_print("[KMS SETCRTC REJECT] wrong connector ID\n");
+        return (uint64_t)-EINVAL;
+    }
     struct kms_framebuffer *fb=find_fb(c.fb_id);
-    if(!fb || fb->owner_slot!=slot)return (uint64_t)-ENOENT;
+    if(!fb || fb->owner_slot!=slot) {
+        if(trace)nas_print("[KMS SETCRTC REJECT] missing/foreign framebuffer\n");
+        return (uint64_t)-ENOENT;
+    }
     rc=scanout_copy(fb);
-    if(rc)return (uint64_t)(int64_t)rc;
+    if(rc) {
+        if(trace) {
+            nas_print("[KMS SETCRTC REJECT] scanout rc=");
+            nas_dec((uint64_t)(unsigned)(-rc));
+            nas_print(" (negative)\n");
+        }
+        return (uint64_t)(int64_t)rc;
+    }
     current_fb=fb->id;crtc_enabled=true;
+    if(trace) {
+        nas_print("[KMS SETCRTC PASS] current_fb=");nas_dec(current_fb);
+        nas_print("\n");
+    }
     return 0;
 }
 static uint64_t dirty_fb(unsigned slot,uint64_t arg) {
@@ -621,6 +844,14 @@ static uint64_t page_flip(unsigned slot,uint64_t arg) {
     if(!fb || fb->owner_slot!=slot)return (uint64_t)-ENOENT;
     if((req.flags&KMS_PAGE_FLIP_EVENT) &&
        event_fifo[slot].count>=KMS_MAX_EVENTS)return (uint64_t)-EBUSY;
+    static unsigned flip_requests;
+    if(flip_requests++<24U) {
+        nas_print("[KMS PAGE FLIP REQUEST] slot=");nas_dec(slot);
+        nas_print(" fb=");nas_dec(req.fb_id);
+        nas_print(" gpu=");nas_dec(fb->gpu_bo_handle?1U:0U);
+        nas_print(" event=");nas_dec((req.flags&KMS_PAGE_FLIP_EVENT)?1U:0U);
+        nas_print("\n");
+    }
     /* Accept only one outstanding flip on the single real CRTC. The
      * staging copy and GPU submit are deferred until previous flushes
      * retire, never performed against an in-flight DMA transfer. */
@@ -650,8 +881,99 @@ static void emit_flip_event(unsigned slot,uint64_t user_data) {
     fifo->records[tail]=event;
     ++fifo->count;
 }
+/* The experimental GPU-backed KMS path copies pixels to the original
+ * TGOSKits VirtIO 2D scanout; unlike a real zero-copy KMS plane the displayed
+ * host resource does NOT alias the guest GEM/3D resource. Upstream Xorg's
+ * glamor front buffer can change without a subsequent DIRTYFB or PAGE_FLIP.
+ * Refresh on real completed Mesa GPU submissions from a safe scheduler
+ * boundary. Also retain a 1-second idle watchdog for direct CPU mappings.
+ * Never synthesize content, never bypass GEM/DRM ownership, and never run
+ * the 3D readback in an IRQ or userspace C continuation.
+ * This is deliberately limited to 3D-backed scanout, not ordinary dumb
+ * buffer KMS users which retain their event-driven presentation.
+ */
+void nas_drm_kms_note_gpu_submit(unsigned slot) {
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+    if(!crtc_enabled || !current_fb)return;
+    struct kms_framebuffer *fb=find_fb(current_fb);
+    if(fb && fb->gpu_bo_handle && fb->gpu_source_slot==slot)
+        ++gpu_submit_epoch;
+#else
+    (void)slot;
+#endif
+}
+static int kms_live_gpu_scanout_refresh(void) {
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+    static uint64_t next_refresh_ns,next_watchdog_ns;
+    static unsigned refresh_count;
+    if(!crtc_enabled || !current_fb || flip.pending) {
+        next_refresh_ns=0;
+        next_watchdog_ns=0;
+        return 0;
+    }
+    struct kms_framebuffer *fb=find_fb(current_fb);
+    if(!fb || !fb->gpu_bo_handle)return 0;
+    const uint64_t now=nas_arch_monotonic_ns();
+    if(now<next_refresh_ns)return 0;
+    /* Never synchronously flush and read back an idle 1.9 MiB front texture
+     * at 10 Hz. This was taking scheduler CPU from real Xorg/Xfce work
+     * while there had been no new Mesa submit or DRM damage/flip.
+     * The watchdog handles legitimate CPU-mapped updates with no submit. */
+    if(gpu_submit_epoch==gpu_presented_epoch && now<next_watchdog_ns)
+        return 0;
+    /* The GPU present service has just drained its previous command.
+     * A live File pin and settled KMS front buffer are verified by
+     * scanout_copy. No second display or non-original driver is created. */
+    next_refresh_ns=now+UINT64_C(100000000); /* <=10 real frames/s */
+    const uint64_t seen_epoch=gpu_submit_epoch;
+    int rc=scanout_copy(fb);
+    if(!rc) {
+        gpu_presented_epoch=seen_epoch;
+        next_watchdog_ns=now+UINT64_C(1000000000);
+    }
+    if(refresh_count++<16U) {
+        nas_print("[KMS LIVE REFRESH] fb=");nas_dec(fb->id);
+        nas_print(" rc=");nas_dec(rc==0?0U:(unsigned)(-rc));
+        nas_print(" refresh=");nas_dec(refresh_count);
+        nas_print(" submit_epoch=");nas_dec(seen_epoch);
+        nas_print("\n");
+    }
+    return rc;
+#else
+    return 0;
+#endif
+}
 int nas_drm_kms_deferred_step(void) {
-    if(!flip.pending)return 0;
+    if(!flip.pending)return kms_live_gpu_scanout_refresh();
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+    /* Original TGOSKits VirGL owns the host GPU when the target KMS FB is
+     * a real 3D resource. The old software VirtIO-2D driver has no pending
+     * epoch for this frame: checking its state.ready/dirty_serial here can
+     * permanently strand Linux PAGE_FLIP and starve Xorg's present loop.
+     * Retire a VirGL flip only after TGOSKits' real SET_SCANOUT/FLUSH fence.
+     * Preserve the 2D deferred serial protocol for dumb GEM framebuffers. */
+    struct kms_framebuffer *target=find_fb(flip.fb_id);
+    if(!target || target->owner_slot!=flip.owner_slot)return -EIO;
+    if(target->gpu_bo_handle) {
+        int rc=scanout_copy(target);
+        if(rc)return rc;
+        current_fb=flip.fb_id;
+        crtc_enabled=true;
+        const unsigned owner=flip.owner_slot;
+        const uint64_t data=flip.user_data;
+        const bool event=flip.want_event;
+        flip.pending=false;
+        flip.staged=false;
+        static unsigned gpu_flip_completions;
+        if(gpu_flip_completions++<24U) {
+            nas_print("[KMS VIRGL FLIP COMPLETE] fb=");nas_dec(current_fb);
+            nas_print(" event=");nas_dec(event?1U:0U);
+            nas_print("\n");
+        }
+        if(event)emit_flip_event(owner,data);
+        return 0;
+    }
+#endif
     struct nas_virtio_gpu_scanout_state state={0};
     nas_virtio_gpu_get_scanout_state(&state);
     if(!state.ready)return -ENODEV;
@@ -713,6 +1035,8 @@ uint16_t nas_drm_kms_poll(unsigned slot,uint16_t requested) {
 }
 int nas_drm_kms_open(unsigned slot) {
     if(slot>=NAS_OPEN_FILE_LIMIT)return -EINVAL;
+    file_magic[slot]=0;
+    file_authenticated[slot]=false;
     universal_planes[slot]=false;
     event_fifo[slot]=(struct kms_event_fifo){0};
     if(master_slot==KMS_INVALID_SLOT)master_slot=slot;
@@ -720,17 +1044,62 @@ int nas_drm_kms_open(unsigned slot) {
 }
 void nas_drm_kms_release(unsigned slot) {
     if(slot>=NAS_OPEN_FILE_LIMIT)return;
+    file_magic[slot]=0;
+    file_authenticated[slot]=false;
     if(flip.pending && flip.owner_slot==slot)flip.pending=false;
     event_fifo[slot]=(struct kms_event_fifo){0};
     for(unsigned i=0;i<KMS_FB_MAX;i++)
-        if(fbs[i].backing && fbs[i].owner_slot==slot)
-            (void)release_fb(&fbs[i]);
+        if(fbs[i].backing && fbs[i].owner_slot==slot) {
+            /* Final File close MUST NOT silently release a BO still under
+             * real host scanout if the mandatory restore fails. */
+            if(release_fb(&fbs[i])!=0) {
+                nas_print("[KMS FATAL] cannot detach GPU scanout before File close\n");
+                __builtin_trap();
+            }
+        }
     if(master_slot==slot)master_slot=KMS_INVALID_SLOT;
     universal_planes[slot]=false;
+}
+/* A cookie is stable for a live OpenFile and never shared with another live
+ * File. Reuse of an extinct integer is not an accepted authentication event. */
+static uint32_t new_magic(void) {
+    for(unsigned attempts=0;attempts<NAS_OPEN_FILE_LIMIT+1U;attempts++) {
+        ++magic_sequence;
+        if(!magic_sequence)++magic_sequence;
+        bool used=false;
+        for(unsigned slot=0;slot<NAS_OPEN_FILE_LIMIT;slot++) {
+            if(file_magic[slot]==magic_sequence){used=true;break;}
+        }
+        if(!used)return magic_sequence;
+    }
+    return 0;
 }
 uint64_t nas_drm_kms_ioctl(unsigned slot,uint32_t cmd,uint64_t arg) {
     if(!kms_available())return (uint64_t)-ENODEV;
     if(slot>=NAS_OPEN_FILE_LIMIT)return (uint64_t)-EBADF;
+    if(cmd==KMS_IOCTL_GET_MAGIC) {
+        uint32_t cookie=file_magic[slot];
+        if(!cookie) {
+            cookie=new_magic();
+            if(!cookie)return (uint64_t)-EOVERFLOW;
+            file_magic[slot]=cookie;
+        }
+        int rc=copyout(arg,&cookie,sizeof(cookie));
+        return rc?(uint64_t)(int64_t)rc:0;
+    }
+    if(cmd==KMS_IOCTL_AUTH_MAGIC) {
+        if(master_slot!=slot)return (uint64_t)-EACCES;
+        uint32_t cookie=0;
+        int rc=copyin(&cookie,arg,sizeof(cookie));
+        if(rc)return (uint64_t)(int64_t)rc;
+        for(unsigned peer=0;peer<NAS_OPEN_FILE_LIMIT;peer++) {
+            if(cookie && file_magic[peer]==cookie) {
+                file_authenticated[peer]=true;
+                return 0;
+            }
+        }
+        return (uint64_t)-EINVAL;
+    }
     if(cmd==KMS_IOCTL_SET_MASTER) {
         if(master_slot!=KMS_INVALID_SLOT && master_slot!=slot)
             return (uint64_t)-EBUSY;

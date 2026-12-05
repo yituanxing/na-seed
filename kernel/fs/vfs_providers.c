@@ -3,7 +3,10 @@
 #include "../bootfs.h"
 #include "../tmpfs.h"
 #include "procfs.h"
+#include "../task.h"
+#include "../fd.h"
 #include "devfs.h"
+#include "cgroup2.h"
 #include "netlink_kobject.h"
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
 #include "../../ports/tgoskits-drm-ffi/gpu_pci_identity.h"
@@ -128,7 +131,7 @@ static int boot_read_dir(const struct nas_fs_node *node,
 }
 
 static const struct nas_vfs_type boot_type={
-    .name="bootfs",.exec_source_label="CPIO",
+    .name="bootfs",.exec_source_label="CPIO",.immutable_directory_tree=true,
     .root=boot_root,.lookup_child=boot_child,
     .readlink=boot_readlink,
     .read_at=boot_read,.read_size_is_eof=true,
@@ -454,7 +457,7 @@ static int tmp_preallocate_node(const struct nas_fs_node *node,
                            offset,length,mode);
 }
 static const struct nas_vfs_type tmp_type={
-    .name="tmpfs",.exec_source_label="tmpfs",
+    .name="tmpfs",.exec_source_label="tmpfs",.coherent_readonly_alias_source=true,
     .root=tmp_root,.lookup_child=tmp_child,
     .last_inode_unpin=tmp_last_inode_unpin,.getattr=tmp_getattr,
     .statfs=tmp_statfs,
@@ -491,27 +494,42 @@ static struct runtime_tmpfs {
     char target[256];
     char source[64];
     struct nas_tmp_file *root;
-    bool used;
+    struct nas_vfs_mount_view *view; /* leased until exact VFS unregister */
+    uint64_t private_receipt;
+    bool used,pending;
 } runtime_tmpfs[NAS_RUNTIME_TMPFS_MAX];
 
 static int mount_tmpfs(const char *target,const char *source,
                         uint32_t mode,bool read_only,uint64_t max_pages,
                         uint64_t max_inodes,bool strict_atime,
-                        bool bootstrap) {
+                        bool bootstrap,uint32_t restrictions,
+                        struct nas_vfs_mount_view *view,
+                        const struct nas_vfs_path *covered,uint64_t *receipt) {
     if(!target || !source || !source[0] ||
        strlen(target)>=sizeof(runtime_tmpfs[0].target) ||
        strlen(source)>=sizeof(runtime_tmpfs[0].source) ||
-       (mode&~07777U) || !max_pages || !max_inodes)return -EINVAL;
+       (mode&~07777U) || !max_pages || !max_inodes ||
+       (restrictions&~NAS_VFS_MOUNT_PRIVATE_RESTRICTIONS) ||
+       (restrictions && !view))return -EINVAL;
     struct runtime_tmpfs *entry=NULL;
     for(unsigned i=0;i<NAS_RUNTIME_TMPFS_MAX;i++)
-        if(!runtime_tmpfs[i].used) {entry=&runtime_tmpfs[i];break;}
+        if(!runtime_tmpfs[i].used && !runtime_tmpfs[i].pending) {
+            entry=&runtime_tmpfs[i];break;
+        }
     if(!entry)return -ENOSPC;
+    /* Exact worker namei can park on IRQ after this allocation. Do not
+     * expose a half-attached mount, or let a native attach reuse its root,
+     * quota, and registration token while the worker is suspended. */
+    entry->pending=true;
     entry->quota=(struct nas_tmp_quota){
         .max_pages=max_pages,.max_inodes=max_inodes,
         .strict_atime=strict_atime
     };
     struct nas_tmp_file *root=tmp_inode_alloc_quota(true,mode,&entry->quota);
-    if(!root)return -ENOMEM;
+    if(!root) {
+        *entry=(struct runtime_tmpfs){0};
+        return -ENOMEM;
+    }
     root->is_mount_root=true;
     tmp_inode_link(root); /* superblock's reference until detach */
     memcpy(entry->target,target,strlen(target)+1);
@@ -520,16 +538,24 @@ static int mount_tmpfs(const char *target,const char *source,
     entry->mount=(struct nas_vfs_mount){
         .mountpoint=entry->target,.type=&tmp_type,
         .private_data=root,.source_label=entry->source,
-        .allow_missing_mountpoint=bootstrap,.read_only=read_only
+        .allow_missing_mountpoint=bootstrap,.read_only=read_only,
+        .private_restrictions=restrictions
     };
-    int rc=nas_vfs_register_mount(&entry->mount);
+    uint64_t id=0;
+    int rc=view ? nas_vfs_mount_view_register_private(
+                        view,covered,&entry->mount,&id) :
+                  nas_vfs_register_mount(&entry->mount);
     if(rc) {
         root->is_mount_root=false;
         tmp_inode_unlink(root);
-        entry->root=NULL;
+        *entry=(struct runtime_tmpfs){0};
         return rc;
     }
     entry->used=true;
+    entry->pending=false;
+    entry->view=view;
+    entry->private_receipt=id;
+    if(receipt)*receipt=id;
     return 0;
 }
 
@@ -537,19 +563,73 @@ int nas_vfs_mount_tmpfs(const char *target,const char *source,
                         uint32_t mode,bool read_only,uint64_t max_pages,
                         uint64_t max_inodes,bool strict_atime) {
     return mount_tmpfs(target,source,mode,read_only,max_pages,max_inodes,
-                       strict_atime,false);
+                       strict_atime,false,0,NULL,NULL,NULL);
+}
+int nas_vfs_mount_private_tmpfs(struct nas_vfs_mount_view *view,
+                 const struct nas_vfs_path *target,uint32_t mode,bool read_only,
+                 uint64_t max_pages,uint64_t max_inodes,uint64_t *receipt) {
+    return nas_vfs_mount_private_tmpfs_with_flags(view,target,mode,read_only,
+                        max_pages,max_inodes,0,receipt);
+}
+int nas_vfs_mount_private_tmpfs_with_flags(struct nas_vfs_mount_view *view,
+                 const struct nas_vfs_path *target,uint32_t mode,bool read_only,
+                 uint64_t max_pages,uint64_t max_inodes,uint32_t restrictions,
+                 uint64_t *receipt) {
+    if(!receipt)return -EINVAL;
+    *receipt=0;
+    if(!view || !target)return -EINVAL;
+    if(target->view!=view)return -EXDEV;
+    char path[256];
+    int rc=nas_vfs_path_string(target,path);
+    if(rc)return rc;
+    return mount_tmpfs(path,"tmpfs",mode,read_only,max_pages,max_inodes,
+                       false,false,restrictions,view,target,receipt);
+}
+static int detach_runtime_tmpfs(struct runtime_tmpfs *entry) {
+    int rc=nas_vfs_unregister_mount(&entry->mount);
+    if(rc)return rc;
+    rc=tmp_destroy_mount_root(entry->root);
+    if(rc)return rc; /* This would violate a VFS ownership invariant. */
+    *entry=(struct runtime_tmpfs){0};
+    return 0;
+}
+int nas_vfs_umount_private_tmpfs(uint64_t receipt) {
+    if(!receipt)return -EINVAL;
+    for(unsigned i=0;i<NAS_RUNTIME_TMPFS_MAX;i++) {
+        struct runtime_tmpfs *entry=&runtime_tmpfs[i];
+        if(!entry->used || entry->private_receipt!=receipt)
+            continue;
+        if(entry->view) {
+            int rc=nas_vfs_mount_view_unregister_private(
+                        entry->view,&entry->mount,receipt);
+            if(rc)return rc;
+            /* This may have released the final view owner. Keep the
+             * receipt/provider only; never dereference that view again,
+             * including on a later provider-destroy retry. */
+            entry->view=NULL;
+        }
+        /* The provider root/quota and possibly populated subtree are
+         * receipt-owned; all Path, File, VMA and child mounts are gone. */
+        int rc=tmp_destroy_mount_root(entry->root);
+        if(rc)return rc;
+        *entry=(struct runtime_tmpfs){0};
+        return 0;
+    }
+    return -ENOENT;
 }
 int nas_vfs_umount_tmpfs(const char *target) {
     if(!target)return -EINVAL;
+    struct nas_fs_node node;
+    char canonical[256];
+    int rc=nas_fs_lookup_node(target,true,&node,canonical);
+    if(rc)return rc;
+    const struct nas_vfs_mount *registered;
+    rc=nas_vfs_mount_root_registration(&node,&registered);
+    if(rc)return rc;
     for(unsigned i=0;i<NAS_RUNTIME_TMPFS_MAX;i++) {
         struct runtime_tmpfs *entry=&runtime_tmpfs[i];
-        if(!entry->used || strcmp(entry->target,target))continue;
-        int rc=nas_vfs_unregister_mount(&entry->mount);
-        if(rc)return rc;
-        rc=tmp_destroy_mount_root(entry->root);
-        if(rc)return rc; /* This would violate a VFS ownership invariant. */
-        *entry=(struct runtime_tmpfs){0};
-        return 0;
+        if(entry->used && !entry->private_receipt && registered==&entry->mount)
+            return detach_runtime_tmpfs(entry);
     }
     return -EINVAL;
 }
@@ -567,7 +647,7 @@ int nas_vfs_shutdown_runtime_tmpfs(void) {
         size_t deepest=0;
         for(unsigned i=0;i<NAS_RUNTIME_TMPFS_MAX;i++) {
             struct runtime_tmpfs *entry=&runtime_tmpfs[i];
-            if(!entry->used)continue;
+            if(!entry->used || entry->private_receipt)continue;
             size_t depth=strlen(entry->target);
             if(!selected || depth>deepest) {
                 selected=entry;
@@ -577,19 +657,21 @@ int nas_vfs_shutdown_runtime_tmpfs(void) {
         if(!selected)return 0;
         /* umount owns the VFS registration and actual tmpfs inode tree;
          * do not clear a slot or decrement parent pins behind its back. */
-        int rc=nas_vfs_umount_tmpfs(selected->target);
+        int rc=detach_runtime_tmpfs(selected);
         if(rc)return rc;
     }
     for(unsigned i=0;i<NAS_RUNTIME_TMPFS_MAX;i++)
-        if(runtime_tmpfs[i].used)return -EBUSY;
+        if(runtime_tmpfs[i].used && !runtime_tmpfs[i].private_receipt)return -EBUSY;
     return 0;
 }
 static void proc_fill(struct nas_proc_node p,struct nas_fs_node *out) {
     *out=(struct nas_fs_node){.ino=nas_proc_ino(p),
       .nlink=nas_proc_is_dir(p)?2:1,.mode=nas_proc_mode(p),
       .is_dir=nas_proc_is_dir(p),
-      /* procfd target text is intentionally not namei-followable yet. */
-      .is_symlink=p.kind==NAS_PROC_PID_CWD_LINK};
+      /* procfd is a genuine Linux magic symlink. The VFS follows its
+       * owner-pinned File Path, not the readlink() diagnostic text. */
+      .is_symlink=p.kind==NAS_PROC_PID_CWD_LINK ||
+                  p.kind==NAS_PROC_FD_LINK};
 }
 static int proc_root(const struct nas_vfs_mount *mount,
                      struct nas_fs_node *out) {
@@ -622,6 +704,28 @@ static int proc_readlink_node(const struct nas_fs_node *node,
     int64_t n=nas_proc_readlink(proc,target,256);
     if(n<0)return (int)n;
     return n>256 ? -ENAMETOOLONG : (int)n;
+}
+/* Follow the stable procfs PID/FD identity to a live, VFS-owned File
+ * Path, not to the printable readlink target (which may be pipe:[N], or
+ * a renamed/unlinked file). Ref acquisition precedes returning to namei.
+ * Unsupported non-filesystem FDs fail closed, never fake a pathname.
+ */
+static int proc_follow_magic(const struct nas_fs_node *node,
+                             struct nas_vfs_path *out) {
+    if(!node || !out)return -EINVAL;
+    *out=(struct nas_vfs_path){0};
+    struct nas_proc_node proc;
+    if(!nas_proc_fd_link_from_ino(node->ino,&proc))
+        return -EOPNOTSUPP; /* /proc/<pid>/cwd has ordinary link text */
+    const struct nas_task *owner=nas_task_by_pid(proc.pid);
+    if(!owner || owner->state==NAS_TASK_FREE || !owner->fds ||
+       proc.fd>=NAS_FD_LIMIT)return -ENOENT;
+    struct nas_fd_entry entry=owner->fds->entries[proc.fd];
+    if(entry.kind==FD_CLOSED || !nas_file_slot_live(entry.slot))
+        return -ENOENT;
+    const struct nas_open_file *file=&nas_open_files[entry.slot];
+    if(!file->vpath.dentry)return -ENXIO;
+    return nas_vfs_path_get(&file->vpath,out);
 }
 static int proc_read_dir(const struct nas_fs_node *node,
                          uint64_t cursor,struct nas_vfs_dirent *out,
@@ -662,11 +766,30 @@ static int64_t proc_read_inode(const struct nas_fs_node *node,uint64_t offset,
     if(length>UINT32_MAX)length=UINT32_MAX;
     return nas_proc_read(proc,offset,dst,(unsigned)length);
 }
+static int64_t proc_write_inode(const struct nas_fs_node *node,uint64_t offset,
+                                 const uint8_t *src,uint64_t length) {
+    if(!node)return -EINVAL;
+    struct nas_proc_node proc;
+    if(!nas_proc_node_from_ino(node->ino,&proc))return -ESTALE;
+    return nas_proc_write(proc,offset,src,length);
+}
+static int proc_resize_inode(const struct nas_fs_node *node,uint64_t size) {
+    if(!node)return -EINVAL;
+    struct nas_proc_node proc;
+    if(!nas_proc_node_from_ino(node->ino,&proc))return -ESTALE;
+    /* open(O_TRUNC) is legal for this live sysctl. Truncating its generated
+     * presentation must not clear the running kernel's hostname. */
+    return proc.kind==NAS_PROC_SYS_HOSTNAME && size==0 ? 0:-EROFS;
+}
 static const struct nas_vfs_type proc_type={
     .name="procfs",.exec_source_label="procfs",
     .root=proc_root,.lookup_child=proc_child,
-    .readlink=proc_readlink_node,.read_at=proc_read_inode,
-    .read_dir=proc_read_dir,.read_only=true
+    .readlink=proc_readlink_node,.follow_magic=proc_follow_magic,
+    .read_at=proc_read_inode,.write_at=proc_write_inode,
+    .resize=proc_resize_inode,
+    /* Linux mounts procfs writable; per-inode mode/provider callback
+     * restrict mutation to the actual root-owned hostname sysctl. */
+    .read_dir=proc_read_dir,.read_only=false
 };
 
 /* The current QEMU targets boot one logical CPU (-smp 1). Expose that
@@ -709,6 +832,7 @@ enum {
     /* Original libdrm follows /sys/dev/char/226:0/device/subsystem. */
     SYS_GPU_MMIO_DEVICE_SUBSYSTEM, SYS_GPU_MMIO_BUS_PLATFORM,
 #endif
+    SYS_FS, SYS_FS_CGROUP,
     SYS_NODE_COUNT
 };
 #define SYS_INO_BASE 900000ULL
@@ -729,6 +853,9 @@ struct sys_entry {
 };
 static const struct sys_entry sys_entries[SYS_NODE_COUNT]={
     [SYS_ROOT]={SYS_ROOT,"",0,SYS_DIR},
+    /* Covered sysfs directories, not a mounted cgroup hierarchy. */
+    [SYS_FS]={SYS_ROOT,"fs",0,SYS_DIR},
+    [SYS_FS_CGROUP]={SYS_FS,"cgroup",0,SYS_DIR},
     [SYS_DEVICES]={SYS_ROOT,"devices",0,SYS_DIR},
     [SYS_SYSTEM]={SYS_DEVICES,"system",0,SYS_DIR},
     [SYS_CPU]={SYS_SYSTEM,"cpu",0,SYS_DIR},
@@ -1233,6 +1360,36 @@ static int sys_gpu_mmio_name(char out[256]) {
        sys_append(out,&n,".virtio_mmio"))return -ENAMETOOLONG;
     return 0;
 }
+/* The uevent DEVPATH must name the SAME live sysfs node that
+ * libdrm/udev enumerate. Derive PCI BDF or platform MMIO from the
+ * existing physical owner instead of inventing a virtual device. */
+static int sys_gpu_drm_devpath(unsigned id,char out[256]) {
+    const bool render=id==SYS_GPU_RENDER_UEVENT ||
+                      id==SYS_GPU_MMIO_RENDER_UEVENT;
+    const bool mmio=id==SYS_GPU_MMIO_CARD_UEVENT ||
+                    id==SYS_GPU_MMIO_RENDER_UEVENT;
+    if(!render && id!=SYS_GPU_CARD_UEVENT &&
+       id!=SYS_GPU_MMIO_CARD_UEVENT)return -EINVAL;
+    unsigned n=0;out[0]=0;
+    if(mmio) {
+        char name[256];
+        if(sys_gpu_mmio_name(name) ||
+           sys_append(out,&n,"/devices/platform/") ||
+           sys_append(out,&n,name))return -ENAMETOOLONG;
+    } else {
+        char root[256],bdf[256];
+        if(sys_gpu_pci_name(SYS_GPU_PCI_ROOT,root) ||
+           sys_gpu_pci_name(SYS_GPU_PCI_DEVICE,bdf) ||
+           sys_append(out,&n,"/devices/") ||
+           sys_append(out,&n,root) ||
+           sys_append(out,&n,"/") ||
+           sys_append(out,&n,bdf))return -ENAMETOOLONG;
+    }
+    if(sys_append(out,&n,"/drm/") ||
+       sys_append(out,&n,render?"renderD128":"card0"))
+        return -ENAMETOOLONG;
+    return 0;
+}
 static int sys_gpu_link(unsigned id,char target[256]) {
     unsigned n=0;target[0]=0;
     if(sys_gpu_has_mmio_owner()) {
@@ -1525,9 +1682,18 @@ static int sys_id(const struct nas_fs_node *node) {
 static void sys_fill(unsigned id,struct nas_fs_node *out) {
     const struct sys_entry *entry=&sys_entries[id];
     bool link=sys_entry_link(id),dir=entry->type==SYS_DIR;
+    /* sysfs uevent files accept root-owned ACTION writes just like Linux.
+     * All unrelated attributes remain immutable. */
+    bool writable_uevent=id==SYS_DRM_UEVENT;
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+    writable_uevent=writable_uevent ||
+        id==SYS_GPU_CARD_UEVENT || id==SYS_GPU_RENDER_UEVENT ||
+        id==SYS_GPU_MMIO_CARD_UEVENT || id==SYS_GPU_MMIO_RENDER_UEVENT;
+#endif
     *out=(struct nas_fs_node){.ino=SYS_INO_BASE+id,
         .nlink=dir?2:1,
-        .mode=dir?0040555U:link?0120777U:0100444U,
+        .mode=dir?0040555U:link?0120777U:
+              writable_uevent?0100644U:0100444U,
         .size=entry->contents?strlen(entry->contents):0,
         .is_dir=dir,.is_symlink=link};
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
@@ -1854,30 +2020,73 @@ static int sys_readlink(const struct nas_fs_node *node,char target[256]) {
     if(sys_append(target,&n,dev->name))return -ENAMETOOLONG;
     return (int)n;
 }
-/* Real sysfs uevent control: write ACTION to an existing input device
- * inode. This is used by stock udevadm trigger to re-announce hardware
- * enumerated before eudevd subscribed. Reject unknown devices and all
- * unrelated sysfs writes rather than pretending sysfs is a writable disk. */
+/* Genuine sysfs uevent control, not a writable pretend filesystem.
+ * The original udevadm trigger re-announces registered input AND GPU nodes.
+ * A DRM event uses the exact physical PCI/MMIO devpath owned by sysfs. */
 static int64_t sys_write_inode(const struct nas_fs_node *node,uint64_t offset,
                                const uint8_t *source,uint64_t length) {
     if(!node || !source || offset)return -EINVAL;
-    unsigned index,kind;
-    if(!sys_input_decode(node,&index,&kind) ||
-       (kind!=SI_UEVENT && kind!=SI_DEVICE_UEVENT))return -EROFS;
+    unsigned index=0,kind=0;
+    bool input=sys_input_decode(node,&index,&kind) &&
+               (kind==SI_UEVENT || kind==SI_DEVICE_UEVENT);
+    int id=sys_id(node);
+    bool gpu=false;
+    if(id>=0 && sys_entry_visible((unsigned)id)) {
+        gpu=id==SYS_DRM_UEVENT;
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+        gpu=gpu || id==SYS_GPU_CARD_UEVENT ||
+            id==SYS_GPU_RENDER_UEVENT ||
+            id==SYS_GPU_MMIO_CARD_UEVENT ||
+            id==SYS_GPU_MMIO_RENDER_UEVENT;
+#endif
+    }
+    if(!input && !gpu)return -EROFS;
     if(!length || length>8U)return -EINVAL;
     char action[9];
     memcpy(action,source,(size_t)length);
     unsigned n=(unsigned)length;
     if(action[n-1]=='\n')--n;
     action[n]=0;
+    if(gpu) {
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+        if(id!=SYS_DRM_UEVENT) {
+            char devpath[256];
+            int rc=sys_gpu_drm_devpath((unsigned)id,devpath);
+            if(rc)return rc;
+            bool render=id==SYS_GPU_RENDER_UEVENT ||
+                        id==SYS_GPU_MMIO_RENDER_UEVENT;
+            rc=nas_netlink_kobject_emit_drm(devpath,render,action);
+            return rc?rc:(int64_t)length;
+        }
+#endif
+#ifdef NAS_ENABLE_VIRTIO_GPU
+        if(id==SYS_DRM_UEVENT && nas_virtio_gpu_count()) {
+            int rc=nas_netlink_kobject_emit_drm(
+                "/devices/virtual/drm/card0",false,action);
+            return rc?rc:(int64_t)length;
+        }
+#endif
+        return -ENODEV;
+    }
     int rc=nas_netlink_kobject_emit_input(index,kind==SI_UEVENT,action);
     return rc?rc:(int64_t)length;
+}
+/* Like Linux kernfs, sysfs exposes a kobject tree, not an allocator
+ * of disk blocks or inode capacity. This describes the resolved /sys
+ * provider, also when callers hold an O_PATH descriptor to a device. */
+static int sys_statfs(const struct nas_fs_node *node,struct nas_vfs_statfs *out) {
+    if(!node || !out)return -EINVAL;
+    *out=(struct nas_vfs_statfs){
+        .magic=0x62656572ULL, /* Linux SYSFS_MAGIC */
+        .block_size=4096,.fragment_size=4096,.name_max=255
+    };
+    return 0;
 }
 static const struct nas_vfs_type sys_type={
     .name="sysfs",.exec_source_label="sysfs",
     .root=sys_root,.lookup_child=sys_child,
     .readlink=sys_readlink,.read_at=sys_read_inode,
-    .write_at=sys_write_inode,.read_dir=sys_read_dir,
+    .write_at=sys_write_inode,.read_dir=sys_read_dir,.statfs=sys_statfs,
     .read_only=false
 };
 static const struct nas_vfs_mount defaults[]={
@@ -1922,7 +2131,8 @@ int nas_vfs_register_pseudo_mounts(void) {
      * The external root's /tmp is a normal sticky temporary directory. */
     uint64_t limit=nas_managed_frames()/2U;
     if(!limit)limit=1;
-    rc=mount_tmpfs("/tmp","tmpfs",01777U,false,limit,limit,false,true);
+    rc=mount_tmpfs("/tmp","tmpfs",01777U,false,limit,limit,false,
+                    true,0,NULL,NULL,NULL);
     if(rc)goto rollback;
     external_pseudos_mounted=true;
     return 0;
@@ -1943,23 +2153,40 @@ rollback:
     }
     return rc;
 }
+/* Propagate a real detach failure; only "provider not mounted" may
+ * be ignored by callers that explicitly support optional children. */
+static int external_pseudo_shutdown_error(const char *target,int rc) {
+#ifdef NAS_ENABLE_M191_ALPINE_ROOT
+    extern void nas_print(const char *);
+    extern void nas_dec(uint64_t);
+    nas_print("[M191 PSEUDO UNMOUNT ERROR] ");
+    nas_print(target);
+    nas_print(" errno=");nas_dec((uint64_t)(rc<0?-rc:rc));nas_print("\n");
+#else
+    (void)target;
+#endif
+    return rc;
+}
+
 int nas_vfs_shutdown_external_root_pseudos(void) {
     if(!external_pseudos_mounted)return -EINVAL;
+    /* Detach children through their real providers before the parent.
+     * A live cgroup2 attachment owns the sysfs ancestor Dentries even
+     * after every userspace Task has closed its FDs and cwd. Keep all
+     * VFS busy checks, and do not begin tearing down sibling mounts if
+     * cgroup2 is still busy. Runtime tmpfs is handled by the caller. */
+    int rc=nas_vfs_umount_cgroup2();
+    if(rc && rc!=-EINVAL)
+        return external_pseudo_shutdown_error("/sys/fs/cgroup",rc);
+    rc=nas_vfs_umount_devpts();
+    if(rc && rc!=-EINVAL)
+        return external_pseudo_shutdown_error("/dev/pts",rc);
     for(unsigned i=sizeof(external_pseudos)/sizeof(external_pseudos[0]);i>0;i--) {
-        /* /tmp was already released by runtime tmpfs shutdown. */
-        if(defaults[i].type==&tmp_type)continue;
-        int rc=nas_vfs_unregister_mount(&external_pseudos[i-1]);
-        if(rc) {
-#ifdef NAS_ENABLE_M191_ALPINE_ROOT
-            extern void nas_print(const char *);
-            extern void nas_dec(uint64_t);
-            nas_print("[M191 PSEUDO UNMOUNT ERROR] ");
-            nas_print(external_pseudos[i-1].mountpoint);
-            nas_print(" errno=");nas_dec((uint64_t)(rc<0?-rc:rc));
-            nas_print("\n");
-#endif
-            return rc;
-        }
+        struct nas_vfs_mount *entry=&external_pseudos[i-1];
+        /* /tmp uses the separate already-released runtime tmpfs. */
+        if(!entry->type)continue;
+        rc=nas_vfs_unregister_mount(entry);
+        if(rc)return external_pseudo_shutdown_error(entry->mountpoint,rc);
     }
     external_pseudos_mounted=false;
     return 0;

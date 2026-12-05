@@ -60,6 +60,60 @@ void nas_fd_report_exhaustion(const char *operation) {
     nas_print(" open="); nas_dec(occupied);
     nas_print(" capacity="); nas_dec(NAS_OPEN_FILE_LIMIT);
     nas_print("\n");
+
+    /* The first real ENFILE in original Xfce must distinguish workload
+     * pressure from leaked kernel-owned File references. Task-local FDs
+     * name shared OpenFiles; count each distinct CLONE_FILES table ONCE.
+     * Never change ownership, free a File or print an unbounded trace. */
+    static bool reported;
+    if(reported)return;
+    reported=true;
+    unsigned table_refs[NAS_OPEN_FILE_LIMIT]={0};
+    unsigned kinds[32]={0};
+    unsigned tables=0,fd_count=0;
+    for(unsigned i=0;i<NAS_TASK_LIMIT;i++) {
+        const struct nas_task *task=nas_task_at(i);
+        if(!task || task->state==NAS_TASK_FREE || !task->files ||
+           task->fds!=&task->files->table)continue;
+        bool visited=false;
+        for(unsigned j=0;j<i;j++) {
+            const struct nas_task *earlier=nas_task_at(j);
+            if(earlier && earlier->state!=NAS_TASK_FREE &&
+               earlier->files==task->files) {visited=true;break;}
+        }
+        if(visited)continue;
+        tables++;
+        for(unsigned fd=0;fd<NAS_FD_LIMIT;fd++) {
+            const struct nas_fd_entry *entry=&task->fds->entries[fd];
+            if(entry->kind==FD_CLOSED)continue;
+            fd_count++;
+            table_refs[entry->slot]++;
+            if(entry->kind<32U)
+                kinds[entry->kind]++;
+        }
+    }
+    unsigned without_fd=0,example_count=0;
+    for(unsigned slot=0;slot<NAS_OPEN_FILE_LIMIT;slot++) {
+        if(!nas_open_files[slot].refcount || table_refs[slot])continue;
+        without_fd++;
+        if(example_count++>=12U)continue;
+        nas_print("[FD CAP UNLINKED] slot=");nas_dec(slot);
+        nas_print(" refs=");nas_dec(nas_open_files[slot].refcount);
+        if(nas_open_files[slot].lease_token)nas_print(" lease");
+        if(nas_open_files[slot].origin_path) {
+            nas_print(" path=");nas_print(nas_open_files[slot].origin_path);
+        }
+        nas_print("\n");
+    }
+    nas_print("[FD CAP SUMMARY] tables=");nas_dec(tables);
+    nas_print(" fds=");nas_dec(fd_count);
+    nas_print(" unlinked=");nas_dec(without_fd);
+    nas_print("\n");
+    for(unsigned kind=1;kind<32U;kind++) {
+        if(!kinds[kind])continue;
+        nas_print("[FD CAP KIND] kind=");nas_dec(kind);
+        nas_print(" fds=");nas_dec(kinds[kind]);nas_print("\n");
+    }
 }
 
 
@@ -156,7 +210,7 @@ bool nas_fd_attach_owned(struct nas_task *task, unsigned fd, unsigned slot,
        !nas_open_files[slot].refcount ||
        nas_open_files[slot].lease_token) return false;
     task->fds->entries[fd]=(struct nas_fd_entry){
-        .kind=kind,.slot=(uint8_t)slot,.cloexec=cloexec ? 1U : 0U
+        .kind=kind,.slot=(uint16_t)slot,.cloexec=cloexec ? 1U : 0U
     };
     return true;
 }
@@ -187,11 +241,35 @@ unsigned nas_fd_close(struct nas_task *task, unsigned fd) {
     if (!task || !task->fds || fd>=NAS_FD_LIMIT ||
         !task->fds->entries[fd].kind) return NAS_OPEN_FILE_LIMIT;
     const unsigned slot=task->fds->entries[fd].slot;
-    if (slot>=NAS_OPEN_FILE_LIMIT || !nas_open_files[slot].refcount)
+    if (slot>=NAS_OPEN_FILE_LIMIT || !nas_open_files[slot].refcount) {
+        /* Fail closed, but retain the actual identity which caused a
+         * full Void Xfce crash after widening the global File table.
+         * A naked panic leaves no way to distinguish a stale FD mapping,
+         * a File lifetime bug, or a stale 8-bit downstream slot index. */
+        nas_print("[FD DANGLING CLOSE] pid=");nas_dec(task->pid);
+        nas_print(" tgid=");nas_dec(task->tgid);
+        nas_print(" fd=");nas_dec(fd);
+        nas_print(" slot=");nas_dec(slot);
+        nas_print(" kind=");nas_dec(task->fds->entries[fd].kind);
+        nas_print(" files_refs=");nas_dec(task->files ? task->files->refs : 0);
+        nas_print(" open_refs=");nas_dec(
+            slot<NAS_OPEN_FILE_LIMIT ? nas_open_files[slot].refcount : 0);
+        nas_print("\n");
         nas_fail("close of dangling open description");
+    }
+    /* Preserve the exact losing FD identity for the reproducible Void
+     * slot-0 premature finalization. No reference counts or close
+     * semantics are changed by this diagnostic. */
+    const uint8_t closing_kind=task->fds->entries[fd].kind;
     nas_open_files[slot].refcount--;
     bool last=nas_open_files[slot].refcount==0;
     task->fds->entries[fd]=(struct nas_fd_entry){0};
+    if(last && slot==0) {
+        nas_print("[FD SLOT0 USER LAST] pid=");nas_dec(task->pid);
+        nas_print(" fd=");nas_dec(fd);
+        nas_print(" kind=");nas_dec(closing_kind);
+        nas_print("\n");
+    }
     return last ? slot : NAS_OPEN_FILE_LIMIT;
 }
 

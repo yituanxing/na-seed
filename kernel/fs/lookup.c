@@ -58,7 +58,8 @@ int nas_fs_lookup_node(const char *path,bool follow_final,
  * heap scratch, but never grows the bounded 16 KiB kernel stack to PATH_MAX.
  * The optional negative-final mode returns a pinned parent and final name
  * only after following a dangling final symlink through the same walker. */
-static int walk_path_at(const struct nas_vfs_path *start,
+static int walk_path_at(struct nas_vfs_mount_view *view,
+                        const struct nas_vfs_path *start,
                         const struct nas_vfs_path *root_clamp,
                         const char *path,bool follow_final,bool negative_final,
                         struct nas_vfs_path *out,
@@ -70,6 +71,9 @@ static int walk_path_at(const struct nas_vfs_path *start,
        (missing_parent && (missing_parent==start ||
                            missing_parent==root_clamp)))return -EINVAL;
     if(out)*out=(struct nas_vfs_path){0};
+    if((start && start->dentry && start->view!=view) ||
+       (root_clamp && root_clamp->dentry && root_clamp->view!=view))
+        return -EXDEV;
     if(missing_parent)*missing_parent=(struct nas_vfs_path){0};
     size_t size=bounded_path_length(path);
     if(size>=NAS_VFS_WALK_PATH_LIMIT)return -ENAMETOOLONG;
@@ -89,7 +93,7 @@ static int walk_path_at(const struct nas_vfs_path *start,
     if(path[0]=='/') {
         rc=root_clamp && root_clamp->dentry ?
             nas_vfs_path_get(root_clamp,&current) :
-            nas_vfs_path_root(&current);
+            nas_vfs_path_root_in_view(view,&current);
         /* CPIO-less direct-ELF boot can enter '/mnt' through its first
          * component. Only a genuinely absent '/' permits that bootstrap. */
         if(rc && rc!=-ENOENT)goto done;
@@ -144,7 +148,7 @@ static int walk_path_at(const struct nas_vfs_path *start,
             continue;
         }
         struct nas_vfs_path next={0};
-        rc=nas_vfs_path_lookup_child(current.dentry?&current:NULL,
+        rc=nas_vfs_path_lookup_child_in_view(view,current.dentry?&current:NULL,
                                      name,&next);
         if(rc==-ENOENT && negative_final && final && !trailing_slash &&
            current.dentry) {
@@ -162,6 +166,36 @@ static int walk_path_at(const struct nas_vfs_path *start,
             if(++links>8) {
                 (void)nas_vfs_path_put(&next);
                 rc=-ELOOP;goto done;
+            }
+            if(node.filesystem && node.filesystem->follow_magic) {
+                struct nas_vfs_path magic={0};
+                int followed=node.filesystem->follow_magic(&node,&magic);
+                if(followed!=-EOPNOTSUPP) {
+                    int dropped=nas_vfs_path_put(&next);
+                    if(dropped) {
+                        if(magic.dentry)(void)nas_vfs_path_put(&magic);
+                        rc=dropped;goto done;
+                    }
+                    if(followed) {rc=followed;goto done;}
+                    if(!magic.dentry || magic.view!=view || (root_clamp && root_clamp->dentry &&
+                       !nas_vfs_path_beneath(&magic,root_clamp))) {
+                        if(magic.dentry)(void)nas_vfs_path_put(&magic);
+                        rc=-EXDEV;goto done;
+                    }
+                    /* An already open FD pins the original dentry, so a
+                     * procfd magic link follows the actual inode even if
+                     * it has been renamed; never re-open its readlink text.
+                     * Keep remaining '/child' path components intact. */
+                    if(current.dentry) {
+                        dropped=nas_vfs_path_put(&current);
+                        if(dropped) {
+                            (void)nas_vfs_path_put(&magic);
+                            rc=dropped;goto done;
+                        }
+                    }
+                    current=magic;
+                    continue;
+                }
             }
             char target[256];
             int n=nas_vfs_readlink(&node,target);
@@ -197,7 +231,7 @@ static int walk_path_at(const struct nas_vfs_path *start,
                 }
                 rc=root_clamp && root_clamp->dentry ?
                    nas_vfs_path_get(root_clamp,&current) :
-                   nas_vfs_path_root(&current);
+                   nas_vfs_path_root_in_view(view,&current);
                 if(rc && rc!=-ENOENT)goto done;
                 if(rc==-ENOENT)rc=0;
             }
@@ -236,7 +270,14 @@ int nas_fs_lookup_path_at(const struct nas_vfs_path *start,
                           const struct nas_vfs_path *root_clamp,
                           const char *path,bool follow_final,
                           struct nas_vfs_path *out) {
-    return walk_path_at(start,root_clamp,path,follow_final,false,
+    return nas_fs_lookup_path_in_view(NULL,start,root_clamp,path,follow_final,out);
+}
+int nas_fs_lookup_path_in_view(struct nas_vfs_mount_view *view,
+                               const struct nas_vfs_path *start,
+                               const struct nas_vfs_path *root_clamp,
+                               const char *path,bool follow_final,
+                               struct nas_vfs_path *out) {
+    return walk_path_at(view,start,root_clamp,path,follow_final,false,
                         out,NULL,NULL);
 }
 int nas_fs_resolve_create_parent_at(const struct nas_vfs_path *start,
@@ -244,7 +285,16 @@ int nas_fs_resolve_create_parent_at(const struct nas_vfs_path *start,
                                     const char *path,
                                     struct nas_vfs_path *parent,
                                     char leaf[256]) {
-    return walk_path_at(start,root_clamp,path,true,true,
+    return nas_fs_resolve_create_parent_in_view(NULL,start,root_clamp,path,
+                                                 parent,leaf);
+}
+int nas_fs_resolve_create_parent_in_view(struct nas_vfs_mount_view *view,
+                                    const struct nas_vfs_path *start,
+                                    const struct nas_vfs_path *root_clamp,
+                                    const char *path,
+                                    struct nas_vfs_path *parent,
+                                    char leaf[256]) {
+    return walk_path_at(view,start,root_clamp,path,true,true,
                         NULL,parent,leaf);
 }
 static int lookup_parent_at_mode(const struct nas_vfs_path *start,

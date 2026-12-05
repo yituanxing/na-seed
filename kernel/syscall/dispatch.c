@@ -160,9 +160,16 @@ static uint64_t nas_time_read_request(uint64_t addr,uint64_t *ns) {
  */
 static uint64_t nas_time_read_clock(uint64_t clockid,uint64_t dst,bool resolution) {
     const bool coarse=clockid==5ULL || clockid==6ULL;
-    const bool realtime=clockid==0ULL || clockid==5ULL;
+    /* Linux CLOCK_BOOTTIME (7) counts suspended time, but NaSeed has no
+     * suspend/resume state, so it is precisely CLOCK_MONOTONIC. The ALARM
+     * variants differ in timer wakeup, not in clock_gettime() readings.
+     * CLOCK_MONOTONIC_RAW is also the real hardware counter because
+     * adjtimex disciplines only the wall clock, never monotonic ticks. */
+    const bool monotonic=clockid==1ULL || clockid==4ULL ||
+                         clockid==6ULL || clockid==7ULL || clockid==9ULL;
+    const bool realtime=clockid==0ULL || clockid==5ULL || clockid==8ULL;
     uint64_t now;
-    if(clockid==1ULL || clockid==6ULL) {
+    if(monotonic) {
         now=resolution ? nas_arch_clock_resolution_ns() : nas_arch_monotonic_ns();
     } else if(realtime) {
         if(!nas_time_realtime_available())return (uint64_t)-EOPNOTSUPP;
@@ -200,6 +207,21 @@ static uint64_t nas_time_gettimeofday(uint64_t tv,uint64_t tz) {
             return (uint64_t)-EFAULT;
     }
     return 0;
+}
+/* Linux x86-64 syscall 201, time(time_t *tloc). Original glibc's
+ * time(NULL) needs this path without a vDSO; -ENOSYS gets converted to
+ * (time_t)-1, and original iproute2 then wraps its Netlink request sequence
+ * to zero and can discard a genuine kernel response indefinitely.
+ * Return real validated UTC, never a synthetic fallback wall clock.
+ * The optional LP64 time_t pointer is written before returning the value. */
+static uint64_t nas_time_legacy_seconds(uint64_t tloc) {
+    uint64_t now;
+    if(!nas_time_realtime_ns(&now))return (uint64_t)-EOPNOTSUPP;
+    int64_t seconds=(int64_t)(now/NAS_NSEC_PER_SEC);
+    if(tloc && !nas_user_write_bytes(tloc,(const uint8_t *)&seconds,
+                                     sizeof(seconds)))
+        return (uint64_t)-EFAULT;
+    return (uint64_t)seconds;
 }
 /* Provider-owned completion. A parked syscall's original C stack resumes
  * here; no syscall-number switch, replay, or device policy in scheduler. */
@@ -391,8 +413,14 @@ static uint64_t sys_uname_naseed(uint64_t buffer) {
         char sysname[65], node[65], release[65], version[65];
         char machine[65], domain[65];
     };
+    /* This is the Linux UTS ABI, not NaSeed's own project version.
+     * A bare "0.1" is parsed by real Linux daemons (e.g. chronyd) as
+     * Linux kernel 0.1 and makes them reject even the supported ABI.
+     * Advertise the conservative Linux 2.6.39 compatibility baseline;
+     * keep the true NaSeed 0.1 project version in uts.version. This
+     * does not assert any unimplemented clock discipline syscall works. */
     struct uts data = {
-        "Linux", "", "0.1", "NaSeed experimental",
+        "Linux", "", NAS_UTS_RELEASE, "NaSeed 0.1 experimental",
         NAS_UTS_MACHINE, "localdomain"
     };
     nas_uts_copy_hostname(data.node);
@@ -489,6 +517,119 @@ static uint64_t task_socket_control(uint64_t *frame,enum nas_syscall_op nr,
                           finish_socket_name:finish_socket_control);
 }
 
+#if defined(__x86_64__) && defined(NAS_ENABLE_M191_ALPINE_ROOT)
+/* Exact original Alpine user-space pre-exit audit: keep separate bounded
+ * histories for the login manager, its forked session helper, elogind and
+ * DBus daemon. A single global "first 100 errors" lost the crucial session
+ * tail because early missing config/library probes exhausted it. The
+ * records contain actual Linux nr/returns from the same userspace Task.
+ * Nothing here changes syscall results, process lifetime or guest files. */
+#define NAS_LOGIN_TRACE_SLOTS 12U
+#define NAS_LOGIN_TRACE_DEPTH 36U
+struct nas_login_sysret {
+    uint64_t nr,argument,second,third,result;
+    char path[72];
+};
+struct nas_login_trace {
+    uint64_t pid;
+    unsigned next;
+    struct nas_login_sysret call[NAS_LOGIN_TRACE_DEPTH];
+};
+static struct nas_login_trace nas_login_traces[NAS_LOGIN_TRACE_SLOTS];
+static unsigned nas_login_trace_replacement;
+static bool nas_login_target(const struct nas_task *task) {
+    return task && (!strcmp(task->comm,"lightdm") ||
+                    !strcmp(task->comm,"elogind") ||
+                    !strcmp(task->comm,"dbus-daemon"));
+}
+static struct nas_login_trace *nas_login_find(uint64_t pid,bool create) {
+    struct nas_login_trace *free_slot=NULL;
+    for(unsigned i=0;i<NAS_LOGIN_TRACE_SLOTS;i++) {
+        if(nas_login_traces[i].pid==pid)return &nas_login_traces[i];
+        if(!nas_login_traces[i].pid && !free_slot)
+            free_slot=&nas_login_traces[i];
+    }
+    if(!create)return NULL;
+    if(!free_slot) {
+        free_slot=&nas_login_traces[
+            nas_login_trace_replacement++%NAS_LOGIN_TRACE_SLOTS];
+    }
+    *free_slot=(struct nas_login_trace){.pid=pid};
+    return free_slot;
+}
+static void nas_login_record(const struct nas_task *task,
+                             const uint64_t *args,uint64_t result) {
+    if(!nas_login_target(task))return;
+    const int64_t signed_result=(int64_t)result;
+    /* Store failures and sensitive transition calls; avoid flooding the
+     * finite history with successful polling, read and time probes. */
+    const bool error=signed_result<0 && signed_result>=-4095;
+    if(!error && args[0]!=59U && args[0]!=105U &&
+       args[0]!=106U && args[0]!=116U &&
+       args[0]!=117U && args[0]!=118U &&
+       args[0]!=119U && args[0]!=120U &&
+       args[0]!=231U && args[0]!=60U)return;
+    struct nas_login_trace *t=nas_login_find(task->pid,true);
+    struct nas_login_sysret *entry=
+        &t->call[t->next++%NAS_LOGIN_TRACE_DEPTH];
+    *entry=(struct nas_login_sysret){
+        .nr=args[0],.argument=args[1],.second=args[2],
+        .third=args[3],.result=result};
+    /* Log only genuine failed pathname syscalls: a successful execve
+     * replaces the user VM, so reading its old argv afterward is wrong. */
+    if(error) {
+        uint64_t pointer=0;
+        if(args[0]==2U || args[0]==21U || args[0]==59U ||
+           args[0]==83U || args[0]==87U)pointer=args[1];
+        if(args[0]==257U || args[0]==258U ||
+           args[0]==262U || args[0]==332U)pointer=args[2];
+        if(pointer) {
+            unsigned n=0;
+            for(;n<sizeof(entry->path)-1U;n++) {
+                if(!nas_user_read_bytes(pointer+n,
+                                         (uint8_t *)&entry->path[n],1))
+                    break;
+                unsigned char c=(unsigned char)entry->path[n];
+                if(!c)break;
+                if(c<32U || c>126U)entry->path[n]='?';
+            }
+            entry->path[n]=0;
+        }
+    }
+}
+static void nas_login_dump_on_exit(const struct nas_task *task,
+                                   uint64_t code) {
+    if(!nas_login_target(task) || code==0)return;
+    static unsigned dumped;
+    if(dumped++>=16U)return;
+    struct nas_login_trace *t=nas_login_find(task->pid,false);
+    nas_print("[ALPINE LOGIN EXIT AUDIT] pid=");nas_dec(task->pid);
+    nas_print(" ppid=");nas_dec(task->ppid);
+    nas_print(" comm=");nas_print(task->comm);
+    nas_print(" euid=");nas_dec(task->credentials.euid);
+    nas_print(" exit=");nas_dec(code);nas_print("\n");
+    if(!t)return;
+    const unsigned count=t->next<NAS_LOGIN_TRACE_DEPTH?
+                        t->next:NAS_LOGIN_TRACE_DEPTH;
+    for(unsigned offset=count;offset;offset--) {
+        const struct nas_login_sysret *e=
+            &t->call[(t->next-offset)%NAS_LOGIN_TRACE_DEPTH];
+        nas_print("[ALPINE LOGIN SYSCALL TAIL] pid=");
+        nas_dec(task->pid);nas_print(" nr=");nas_dec(e->nr);
+        nas_print(" ret=");nas_hex(e->result);
+        nas_print(" a1=");nas_hex(e->argument);
+        nas_print(" a2=");nas_hex(e->second);
+        /* Linux x86-64 socket-option calls: show the integer option, not
+         * an unrelated userspace pointer, in the native exit audit. */
+        if(e->nr==54U || e->nr==55U) {
+            nas_print(" optname=");nas_hex(e->third);
+        }
+        if(e->path[0]) {nas_print(" path=");nas_print(e->path);}
+        nas_print("\n");
+    }
+}
+#endif
+
 /* Both ISA-normalized call arguments and the live hardware user trap belong
  * to the current task until the kernel scheduler switches. ptrace must
  * park BEFORE entering the real syscall, then observe the ACTUAL result. */
@@ -511,6 +652,142 @@ uint64_t nas_ptrace_syscall_dispatch(uint64_t *args) {
         return nas_arch_saved_return(original);
     }
     uint64_t result=syscall_dispatch(args);
+#if defined(__x86_64__) && defined(NAS_ENABLE_M191_ALPINE_ROOT)
+    if(original && nas_current_task==original &&
+       original->state==NAS_TASK_RUNNING)
+        nas_login_record(original,args,result);
+#endif
+#if defined(__x86_64__) && defined(NAS_ENABLE_M191_ALPINE_ROOT)
+    /* The genuine Alpine LightDM session child may return 1 before its
+     * first fork/exec of the original Xsession wrapper. Capture the REAL
+     * upstream stderr (PAM / D-Bus / Xauthority) and only bounded failed
+     * Linux calls from the unchanged lightdm binary, without altering
+     * file contents, credentials, return values, or the visual gate. */
+    if(original && nas_current_task==original &&
+       original->state==NAS_TASK_RUNNING &&
+       !strcmp(original->comm,"lightdm")) {
+        static unsigned lightdm_err_lines,lightdm_failed_calls;
+        if(args[0]==1U && args[1]==2U && args[3] &&
+           lightdm_err_lines<48U) {
+            const unsigned wanted=args[3]<240U?(unsigned)args[3]:240U;
+            char message[241]={0};
+            unsigned n=0;
+            for(;n<wanted;n++) {
+                if(!nas_user_read_bytes(args[2]+n,(uint8_t *)&message[n],1))
+                    break;
+                unsigned char c=(unsigned char)message[n];
+                if(c==0)break;
+                if(c=='\r'||c=='\n')message[n]=' ';
+                else if(c<32U || c>126U)message[n]='?';
+            }
+            message[n]=0;
+            if(n) {
+                lightdm_err_lines++;
+                nas_print("[ALPINE REAL LIGHTDM STDERR] pid=");
+                nas_dec(original->tgid);nas_print(" ret=");
+                nas_hex(result);nas_print(" text=");nas_print(message);
+                nas_print("\n");
+            }
+        }
+        if((int64_t)result<0 && (int64_t)result>=-4095 &&
+           lightdm_failed_calls<100U) {
+            lightdm_failed_calls++;
+            nas_print("[ALPINE REAL LIGHTDM ERRNO] pid=");
+            nas_dec(original->tgid);
+            nas_print(" euid=");nas_dec(original->credentials.euid);
+            nas_print(" syscall=");nas_dec(args[0]);
+            nas_print(" errno=");nas_dec((uint64_t)(-(int64_t)result));
+            nas_print(" arg1=");nas_hex(args[1]);
+            nas_print(" arg2=");nas_hex(args[2]);
+            nas_print("\n");
+        }
+    }
+#endif
+#if defined(__x86_64__) && defined(NAS_ENABLE_M191_ALPINE_ROOT)
+    /* Authentic unmodified Kali systemd PID1 enters pause() after closing
+     * its logging FDs. Its existing entry-only syscall ring cannot tell
+     * whether Linux mount/statx/namespace operations actually succeeded.
+     * Capture real, bounded return values on the same live Task/VM before
+     * diagnosing the FIRST fatal pause. This never changes the syscall
+     * result, errno, Linux ABI or any original distribution content. */
+    if(original && nas_current_task==original && original->tgid==1 &&
+       original->state==NAS_TASK_RUNNING) {
+        static unsigned original_pid1_sysret_printed;
+        const uint64_t linux_nr=args[0];
+        const int64_t signed_result=(int64_t)result;
+        /* Record the real CLOCK_REALTIME watcher setup independently of the
+         * earlier noisy error trace. Linux x86-64 timerfd_settime is 286. */
+        static unsigned original_pid1_wallstep_printed;
+        if(linux_nr==286U && args[2]==3U &&
+           original_pid1_wallstep_printed<8U) {
+            original_pid1_wallstep_printed++;
+            nas_print("[ORIGINAL_PID1_WALLSTEP_TIMER] fd=");nas_dec(args[1]);
+            nas_print(" result=");nas_hex(result);
+            nas_print("\n");
+        }
+        static unsigned original_pid1_exec_access_printed;
+        /* systemd verifies its pinned executor with faccessat2(AT_EMPTY_PATH).
+         * Trace its actual result even after the early ioctl quota is used. */
+        if(linux_nr==439U && (args[4]&0x1000ULL) && (args[3]&1U) &&
+           original_pid1_exec_access_printed<12U) {
+            original_pid1_exec_access_printed++;
+            nas_print("[ORIGINAL_PID1_PINNED_EXEC_ACCESS] fd=");nas_dec(args[1]);
+            nas_print(" result=");nas_hex(result);
+            nas_print("\n");
+        }
+        if(original_pid1_sysret_printed<240U &&
+           ((signed_result<0 && signed_result>=-4095) ||
+            linux_nr==332U || linux_nr==258U || linux_nr==165U)) {
+            original_pid1_sysret_printed++;
+            nas_print("[ORIGINAL_PID1_SYSRET] nr=");nas_dec(linux_nr);
+            nas_print(" result=");nas_hex(result);
+            nas_print(" a1=");nas_hex(args[1]);
+            nas_print(" a2=");nas_hex(args[2]);
+            nas_print(" a3=");nas_hex(args[3]);
+            /* Read pathname from the real userspace only for syscalls
+             * whose second argument is a pathname. A failed user-memory
+             * read is reported as unavailable, never a guessed path. */
+            if(linux_nr==257U || linux_nr==258U ||
+               linux_nr==262U || linux_nr==332U) {
+                char name[128]={0};
+                bool readable=true;
+                for(unsigned i=0;i<sizeof(name)-1;i++) {
+                    if(!nas_user_read_bytes(args[2]+i,(uint8_t *)&name[i],1)) {
+                        readable=false;break;
+                    }
+                    if(!name[i])break;
+                }
+                nas_print(" path=");
+                nas_print(readable?name:"<unreadable>");
+            }
+            if(linux_nr==165U) {
+                /* systemd's first fatal mount may fail even though its
+                 * earlier statx(/sys) succeeded. Report the ORIGINAL
+                 * mount(2) strings instead of three opaque user pointers.
+                 * No mount behaviour, outcome, userspace policy or task
+                 * ordering is changed by this bounded one-time audit. */
+                const uint64_t pointers[3]={args[1],args[2],args[3]};
+                const char *const labels[3]={"source","target","fstype"};
+                for(unsigned field=0;field<3;field++) {
+                    char name[96]={0};
+                    bool readable=pointers[field]!=0;
+                    if(readable)for(unsigned i=0;i<sizeof(name)-1;i++) {
+                        if(!nas_user_read_bytes(pointers[field]+i,
+                                                (uint8_t *)&name[i],1)) {
+                            readable=false;break;
+                        }
+                        if(!name[i])break;
+                    }
+                    nas_print(" ");nas_print(labels[field]);nas_print("=");
+                    nas_print(!pointers[field]?"<null>":
+                              readable?name:"<unreadable>");
+                }
+                nas_print(" flags=");nas_hex(args[4]);
+            }
+            nas_print("\n");
+        }
+    }
+#endif
     /* Temporary cross-ISA diagnostic: identify what upstream Openbox
      * actually reads from fd 6 after publishing EWMH. Filename is copied
      * from its own live user VM only after a successful openat. No syscall
@@ -609,6 +886,19 @@ uint64_t syscall_dispatch(const uint64_t *args) {
             nas_print("\n");
         }
     }
+#if defined(__x86_64__) && defined(NAS_ENABLE_M191_ALPINE_ROOT)
+    /* One real system PID1 rejected clone sample. Do not enable
+     * CLONE_NEWNS until namespaced mount operations and isolation hold. */
+    static unsigned original_pid1_clone_rejects;
+    if(nas_current_task && TASK.tgid==1 &&
+       raw_nr==nas_linux_raw_clone_nr() && nr==NAS_SC_NONE &&
+       original_pid1_clone_rejects<6U) {
+        original_pid1_clone_rejects++;
+        nas_print("[ORIGINAL_PID1_CLONE_REJECT] flags=");nas_hex(args[1]);
+        nas_print(" stack=");nas_hex(args[2]);
+        nas_print("\n");
+    }
+#endif
 #ifdef NASEED_SYSCALL_TRACE
     /* M110 diagnostic: log the actual rejected Linux clone ABI on all three
      * ISAs, without broadening accepted flags or changing the -ENOSYS path.
@@ -690,6 +980,23 @@ uint64_t syscall_dispatch(const uint64_t *args) {
         target->ioprio=(uint16_t)value;
         return 0;
     }
+    if(nr==NAS_SC_getpriority || nr==NAS_SC_setpriority) {
+        /* The scheduler currently runs every normal task at nice 0, as
+         * also reported by sched_getattr. Export that actual policy for
+         * PRIO_PROCESS without pretending to change scheduling weights. */
+        uint32_t which=(uint32_t)args[1], who=(uint32_t)args[2];
+        if(which>2U)return (uint64_t)-EINVAL;
+        if(which!=0U)return (uint64_t)-EOPNOTSUPP; /* group and user scope */
+        struct nas_task *target=who ? nas_task_by_pid(who) : &TASK;
+        if(!target)return (uint64_t)-ESRCH;
+        if(nr==NAS_SC_getpriority)return 20; /* raw Linux ABI: 20 - nice */
+        if(target!=&TASK && TASK.credentials.euid!=target->credentials.ruid &&
+           TASK.credentials.euid!=target->credentials.euid)
+            return (uint64_t)-EPERM;
+        /* Reasserting the current default changes no state. Non-default
+         * requests must not silently succeed until the policy can apply them. */
+        return (int32_t)args[3]==0 ? 0 : (uint64_t)-EOPNOTSUPP;
+    }
     if(nr==NAS_SC_sched_getscheduler || nr==NAS_SC_sched_getparam ||
        nr==NAS_SC_sched_getattr) {
         /* NaSeed presently schedules every task in its one non-realtime
@@ -735,10 +1042,14 @@ uint64_t syscall_dispatch(const uint64_t *args) {
         return nas_process_prlimit(args[1],args[2],args[3],args[4]);
     if (nr == NAS_SC_prctl)
         return nas_process_prctl(args[1],args[2]);
+    if(nr==NAS_SC_time)return nas_time_legacy_seconds(args[1]);
     if(nr==NAS_SC_clock_gettime)
         return nas_time_read_clock(args[1],args[2],false);
     if(nr==NAS_SC_clock_getres)
         return nas_time_read_clock(args[1],args[2],true);
+    if(nr==NAS_SC_adjtimex)return nas_time_adjtimex(args[1]);
+    if(nr==NAS_SC_clock_adjtime)
+        return args[1]==0 ? nas_time_adjtimex(args[2]) : (uint64_t)-EINVAL;
     if(nr==NAS_SC_timer_create)return nas_time_timer_create(args[1],args[2],args[3]);
     if(nr==NAS_SC_timer_settime)return nas_time_timer_settime(args[1],args[2],args[3],args[4]);
     if(nr==NAS_SC_timer_gettime)return nas_time_timer_gettime(args[1],args[2]);
@@ -1112,6 +1423,20 @@ uint64_t syscall_dispatch(const uint64_t *args) {
     if (nr == NAS_SC_pause) {
         /* Unlike sigsuspend, pause retains the calling thread's mask.
          * Completion only occurs after a caught, unmasked signal. */
+#if defined(__x86_64__) && defined(NAS_ENABLE_M191_ALPINE_ROOT)
+        /* Original Kali systemd may freeze PID1 here after an earlier
+         * Linux ABI failure, having already closed its log descriptors.
+         * Reuse the kernel's existing bounded REAL Linux syscall ring,
+         * captured at dispatch entry. One diagnostic only: no syscall,
+         * task, service or init behavior is changed by this observer. */
+        static bool native_pid1_pause_dumped;
+        if(TASK.tgid==1 && !native_pid1_pause_dumped) {
+            native_pid1_pause_dumped=true;
+            nas_print("[ORIGINAL_PID1_PAUSE_SYSCALL_RING_BEGIN]\n");
+            nas_x86_debug_recent_syscalls(TASK.pid);
+            nas_print("[ORIGINAL_PID1_PAUSE_SYSCALL_RING_END]\n");
+        }
+#endif
         if(nas_signal_user_pending(&TASK))return (uint64_t)-EINTR;
         return nas_task_block((uint64_t *)(uintptr_t)args,nr,0,0,0,0,
                               finish_sigsuspend);
@@ -1235,6 +1560,9 @@ uint64_t syscall_dispatch(const uint64_t *args) {
     if (nr == NAS_SC_setsid) return nas_session_setsid();
     if (nr == NAS_SC_setpgid) return nas_session_setpgid(args[1],args[2]);
     if (nr == NAS_SC_exit || nr == NAS_SC_exit_group) { /* exit / exit_group */
+#if defined(__x86_64__) && defined(NAS_ENABLE_M191_ALPINE_ROOT)
+        nas_login_dump_on_exit(&TASK,args[1]&255U);
+#endif
         /* PID1 is a process, not a syscall special case: all exits now
          * pass through Task/FD/group ownership cleanup. Its final group
          * completion is observed by the boot-policy owner in init/main.c. */

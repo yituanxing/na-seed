@@ -1,0 +1,191 @@
+name: Preinstalled Kali Xfce QEMU image compatibility intake
+on:
+  pull_request:
+    paths:
+      - .github/workflows/preinstalled-kali-intake.yml
+      - tests/preinstalled-kali-image-intake.sh
+      - tests/preinstalled-kali-naseed-boot.sh
+      - tests/preinstalled-kali-naseed-boot.py
+      - tests/preinstalled-kali-visual-gate.py
+      - tests/preinstalled-kali-compat-repack.sh
+  workflow_dispatch:
+jobs:
+  verify-original-disk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install minimal host disk-inspection utilities
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            p7zip-full qemu-utils parted util-linux e2fsprogs rsync \
+            git clang lld make binutils curl python3 python3-pexpect \
+            busybox-static cpio xorriso qemu-system-x86 qemu-system-gui \
+            ipxe-qemu ovmf dosfstools mtools fdisk \
+            libvirglrenderer1 libegl1 libgl1-mesa-dri libgl1 \
+            xvfb xauth x11-utils x11-apps
+          rustup toolchain install nightly-2026-11-13 --profile minimal \
+            --component rust-src --target x86_64-unknown-none
+          if test -c /dev/kvm; then sudo chmod 0666 /dev/kvm; fi
+      - name: Restore SHA-pinned original Kali archive
+        id: original-archive-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: build/preinstalled/kali-2026.3/kali-linux-2026.3-qemu-amd64.7z
+          key: original-kali-2026.3-qemu-amd64-6a73c849-v1
+      - name: Restore previously compiled genuine TGOS Rust dependencies
+        id: rust-build-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            build/tgos-rust-target
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: naseed-void-x86-rust-nightly20261113-tgos0e790714-v1
+      - name: Check cgroup2 hierarchy, live Task membership and provider contracts
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/cgroup-core-contract.c kernel/fs/cgroup_core.c -o /tmp/naseed-cgroup-core
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/cgroup-task-contract.c kernel/fs/cgroup_core.c kernel/fs/cgroup_task.c -o /tmp/naseed-cgroup-task
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/cgroup2-provider-contract.c kernel/fs/cgroup_core.c kernel/fs/cgroup_task.c kernel/fs/cgroup2.c -o /tmp/naseed-cgroup-provider
+          /tmp/naseed-cgroup-core
+          /tmp/naseed-cgroup-task
+          /tmp/naseed-cgroup-provider
+          cc -std=c11 -O2 -static -Wall -Wextra -Werror -pedantic tests/kali-cgroup2-core-probe.c -o /tmp/naseed-kali-guest-probe
+      - name: Check realtime watcher and console termios2 ABI
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections tests/timerfd-wallstep-contract.c kernel/time/clock.c kernel/fs/timerfd.c -o /tmp/naseed-timerfd-wallstep
+          cc -std=c11 -O2 -Wall -Wextra -Werror -pedantic tests/termios2-abi-contract.c -o /tmp/naseed-termios2
+          /tmp/naseed-timerfd-wallstep
+          /tmp/naseed-termios2
+      - name: Check real descriptor-based faccessat2 access
+        run: |
+          make build/deps/limine.h
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -I build/deps -I kernel tests/faccessat2-empty-path-contract.c -o /tmp/naseed-faccessat2
+          /tmp/naseed-faccessat2
+      - name: Check live mountinfo projection and ABI layout
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -I build/deps -I kernel tests/proc-mountinfo-contract.c -o /tmp/naseed-mountinfo
+          /tmp/naseed-mountinfo
+      - name: Check resolved mount identity and exact tmpfs detach
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -I build/deps -I kernel tests/tmpfs-detach-identity-contract.c -o /tmp/naseed-tmpfs-detach-identity
+          /tmp/naseed-tmpfs-detach-identity
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -I build/deps -I kernel tests/vfs-mount-root-identity-contract.c -o /tmp/naseed-vfs-mount-root-identity
+          /tmp/naseed-vfs-mount-root-identity
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -I build/deps -I kernel tests/vfs-mount-view-lease-contract.c -o /tmp/naseed-vfs-mount-view-lease
+          /tmp/naseed-vfs-mount-view-lease
+      - name: Check Task mount-view ownership and fork rollback
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -I build/deps -I kernel tests/task-mount-view-contract.c kernel/task/wait_queue.c -o /tmp/naseed-task-view
+          /tmp/naseed-task-view
+      - name: Check statx exact attachment independently of backing device
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -I kernel -I build/deps \
+            tests/statx-mount-attachment-contract.c -o /tmp/naseed-statx-attachment
+          /tmp/naseed-statx-attachment
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -I kernel -I build/deps \
+            -DNAS_ENABLE_M179_FS_IRQ -DNAS_ENABLE_M180_FS_USER_IRQ \
+            tests/statx-mount-attachment-contract.c -o /tmp/naseed-statx-worker-attachment
+          /tmp/naseed-statx-worker-attachment
+      - name: Check captured mount-view traversal and Path lifetime
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -I kernel tests/vfs-mount-view-namei-contract.c -o /tmp/naseed-vfs-mount-namei
+          /tmp/naseed-vfs-mount-namei
+      - name: Verify real lwext4 rename errors preserve exact path ownership
+        run: sh tests/lwext4-rename-reconcile-contract.sh
+      - name: Check exact Dentry mutation across mount identities
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -I kernel tests/vfs-dentry-mutation-contract.c -o /tmp/naseed-vfs-exact-edges
+          /tmp/naseed-vfs-exact-edges
+      - name: Check private mount projection from the pinned cover
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -I kernel tests/vfs-private-anchor-projection-contract.c -o /tmp/naseed-vfs-private-anchor
+          /tmp/naseed-vfs-private-anchor
+      - name: Verify namespace-private tmpfs ownership and teardown
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -I build/deps -I kernel \
+            tests/vfs-private-tmpfs-contract.c kernel/tmpfs.c kernel/fs/tmp_namespace.c kernel/bootfs.c -o /tmp/naseed-private-tmpfs
+          /tmp/naseed-private-tmpfs
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -I build/deps -I kernel \
+            -DNAS_ENABLE_M253_NONROOT_DAC -DNAS_M253_DAC_ENFORCEMENT_COMPLETE \
+            tests/vfs-private-tmpfs-contract.c kernel/tmpfs.c kernel/fs/tmp_namespace.c kernel/bootfs.c -o /tmp/naseed-private-tmpfs-dac
+          /tmp/naseed-private-tmpfs-dac
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -I build/deps -I kernel \
+            -DNAS_ENABLE_M179_FS_IRQ -DNAS_ENABLE_M180_FS_USER_IRQ -DNAS_ENABLE_VIRTIO_BLK_ASYNC \
+            -DNAS_ENABLE_M253_NONROOT_DAC -DNAS_M253_DAC_ENFORCEMENT_COMPLETE \
+            tests/vfs-private-tmpfs-contract.c kernel/tmpfs.c kernel/fs/tmp_namespace.c kernel/bootfs.c \
+            kernel/fs/broker.c kernel/task/wait_queue.c -o /tmp/naseed-private-tmpfs-worker \
+            && /tmp/naseed-private-tmpfs-worker
+      - name: Audit official installed Kali 2026.3 Xfce QCOW2
+        run: |
+          bash -n tests/preinstalled-kali-image-intake.sh
+          bash -n tests/preinstalled-kali-naseed-boot.sh
+          bash -n tests/preinstalled-kali-compat-repack.sh
+          python3 -m py_compile tests/preinstalled-kali-naseed-boot.py tests/preinstalled-kali-visual-gate.py
+          git diff --check
+          bash tests/preinstalled-kali-image-intake.sh
+      - name: Boot original installed Kali; if ext4 is incompatible, retry with intact distro files on a compatible ext4 container
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set -uo pipefail
+          # Keep unmodified vendor disk as the first and only genuine
+          # bit-identical test. Any fallback is reported separately.
+          set +e
+          bash tests/preinstalled-kali-naseed-boot.sh 2>&1 | \
+            tee build/preinstalled/kali-2026.3/real-naseed-boot.log
+          real_rc=${PIPESTATUS[0]}
+          set -e
+          if test "$real_rc" -eq 0; then
+            echo KALI_NATIVE_ORIGINAL_DISK_BOOT_SUCCESS
+            exit 0
+          fi
+          if ! grep -Eq 'ext4_mount code=95|lwext4-device-mount code=95' build/preinstalled/kali-2026.3/real-naseed-boot.log; then
+            echo KALI_NATIVE_ORIGINAL_DISK_FAILED_NON_EXT4_REASON_NO_FALLBACK
+            exit "$real_rc"
+          fi
+          echo KALI_NATIVE_ORIGINAL_EXT4_UNSUPPORTED_CONFIRMED_TRY_SEPARATE_CONTENT_PRESERVING_COMPAT_DISK
+          bash tests/preinstalled-kali-compat-repack.sh 2>&1 | \
+            tee build/preinstalled/kali-2026.3/compat-repack.log
+          KALI_NASEED_ROOT_RAW="$PWD/build/preinstalled/kali-2026.3/compat-ext4-from-original-contents.raw" \
+            bash tests/preinstalled-kali-naseed-boot.sh 2>&1 | \
+            tee build/preinstalled/kali-2026.3/compat-naseed-boot.log
+      - name: Cache compiled genuine TGOS Rust dependencies even if original boot fails
+        if: always() && steps.rust-build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            build/tgos-rust-target
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: naseed-void-x86-rust-nightly20261113-tgos0e790714-v1
+      - name: Verify official archive before storing checksum-pinned cache
+        id: verified-archive
+        if: always()
+        shell: bash
+        run: |
+          file=build/preinstalled/kali-2026.3/kali-linux-2026.3-qemu-amd64.7z
+          if test -s "$file" && echo "6a73c8496064cc5e6b26a82084b7a7e6d0aea92047e555af34a9208fd430bae8  $file" | sha256sum -c -; then
+            echo 'valid=yes' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Cache only verified original Kali 2026.3 archive
+        if: always() && steps.original-archive-cache.outputs.cache-hit != 'true' && steps.verified-archive.outputs.valid == 'yes'
+        uses: actions/cache/save@v4
+        with:
+          path: build/preinstalled/kali-2026.3/kali-linux-2026.3-qemu-amd64.7z
+          key: original-kali-2026.3-qemu-amd64-6a73c849-v1
+      - name: Preserve factual source-image audit
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: preinstalled-kali-qcow2-intake
+          path: |
+            build/preinstalled/kali-2026.3/source-image-audit.txt
+            build/preinstalled/kali-2026.3/upstream-SHA256SUMS
+            build/preinstalled/kali-2026.3/real-naseed-boot.log
+            build/preinstalled/kali-2026.3/compat-repack.log
+            build/preinstalled/kali-2026.3/compat-naseed-boot.log
+            build/preinstalled/kali-2026.3/kali-naseed-real-serial.log
+            build/preinstalled/kali-2026.3/kali-verified-full-xfce.xwd
+          if-no-files-found: ignore

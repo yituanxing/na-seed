@@ -23,6 +23,9 @@
 #include "file_ops.h"
 #include "../task/wait.h"
 #include "unix_socket.h"
+#ifdef NAS_DIAG_ALPINE_XFWM_WAIT
+#include "../drivers/serial.h"
+#endif
 #define TASK (*nas_current_task)
 
 /* One parkable poll/select request owns an immutable interest snapshot and
@@ -31,7 +34,10 @@
 struct nas_poll_watch {
     uint64_t original; /* original pollfd integer + requested events */
     uint16_t events;
-    uint8_t slot;
+    /* Global OpenFile identity is 0..511, not an 8-bit FD index.
+     * Truncation here made poll pin slot >=256, then incorrectly drop
+     * slot&255 on wake/exit, prematurely finalizing another live File. */
+    uint16_t slot;
     uint8_t kind;
     bool valid,bad_fd,pinned;
 };
@@ -39,10 +45,94 @@ struct nas_poll_snapshot {
     unsigned count;
     bool selected;
     uint64_t readset,writeset,exceptset;
+#ifdef NAS_DIAG_ALPINE_XFWM_WAIT
+    /* Only the audit record is mutable; File pins and interests remain
+     * immutable. No production wake or completion reads these fields. */
+    struct {
+        uint64_t id,pid,armed_ns,first_ready_ns,ready_slot,retries;
+        uint16_t ready_events;
+        bool sampled,ready_seen,finished;
+    } diag;
+#endif
     struct nas_poll_watch watches[NAS_FD_LIMIT];
 };
+#if defined(NAS_DIAG_VOID_XFWM_WAIT) || defined(NAS_DIAG_ALPINE_XFWM_WAIT)
+unsigned nas_fs_diag_poll_watches(const struct nas_poll_snapshot *snapshot,
+                                struct nas_wait_watch_diag *out,unsigned cap) {
+    if(!snapshot)return 0;
+    unsigned count=0;
+    for(unsigned i=0;i<snapshot->count && count<cap;i++) {
+        const struct nas_poll_watch *watch=&snapshot->watches[i];
+        if(watch->valid && watch->pinned)
+            out[count++]=(struct nas_wait_watch_diag){
+                .slot=watch->slot,.kind=watch->kind,.events=watch->events};
+    }
+    return count;
+}
+#endif
+#ifdef NAS_DIAG_ALPINE_XFWM_WAIT
+static void alpine_poll_print_sample(const struct nas_poll_snapshot *snap) {
+    nas_print(" poll_id=");nas_dec(snap->diag.id);
+    nas_print(" armed_ms=");nas_dec(snap->diag.armed_ns/1000000ULL);
+    nas_print(" ready_seen=");nas_dec(snap->diag.ready_seen);
+    if(snap->diag.ready_seen) {
+        nas_print(" first_ready_ms=");nas_dec(snap->diag.first_ready_ns/1000000ULL);
+        nas_print(" ready_slot=");nas_dec(snap->diag.ready_slot);
+        nas_print(" ready_events=");nas_hex(snap->diag.ready_events);
+    }
+    nas_print(" retries=");nas_dec(snap->diag.retries);
+}
+
+void nas_fs_diag_alpine_poll_sample(struct nas_poll_snapshot *snap) {
+    if(!snap || !snap->diag.id)return;
+    /* Only generations selected by the existing 24-sample observer can
+     * emit lifecycle lines. A series of short polls cannot flood serial. */
+    snap->diag.sampled=true;
+    alpine_poll_print_sample(snap);
+}
+
+static void alpine_poll_return(struct nas_poll_snapshot *snap,
+                                const struct nas_task *task,uint64_t rc) {
+    if(!snap->diag.id)return;
+    if((int64_t)rc==-EAGAIN) {
+        if(snap->diag.retries!=UINT64_MAX)++snap->diag.retries;
+        return; /* Existing continuation re-parks, same generation. */
+    }
+    snap->diag.finished=true;
+    if(!snap->diag.sampled)return;
+    const uint64_t now=nas_arch_monotonic_ns();
+    nas_print("[ALPINE XFWM POLL RETURN] pid=");nas_dec(snap->diag.pid);
+    alpine_poll_print_sample(snap);
+    nas_print(" return_ms=");nas_dec(now/1000000ULL);
+    nas_print(" deadline_expired=");
+    nas_dec(task->wait.deadline_active &&
+            nas_time_deadline_expired(now,task->wait.deadline_ns));
+    nas_print(" rc=");
+    if((int64_t)rc<0) {
+        nas_print("-");nas_dec(0ULL-rc);
+    } else nas_dec(rc);
+    nas_print("\n");
+}
+#endif
+/* Poll snapshots must never narrow the same global description identity
+ * carried by task FDs. Keep this invariant if the File capacity grows. */
+_Static_assert(sizeof(((struct nas_poll_watch *)0)->slot) >=
+               sizeof(((struct nas_fd_entry *)0)->slot),
+               "poll watch slot narrower than shared File identity");
+_Static_assert(NAS_OPEN_FILE_LIMIT <= UINT16_MAX + 1U,
+               "poll watch requires a wider OpenFile slot");
 void nas_fs_poll_snapshot_release(struct nas_poll_snapshot *snap) {
     if(!snap)return;
+#ifdef NAS_DIAG_ALPINE_XFWM_WAIT
+    /* Release can occur without poll re-evaluation (e.g. signal or exit).
+     * Do not mislabel such a teardown as timeout or successful copyout. */
+    if(snap->diag.sampled && !snap->diag.finished) {
+        nas_print("[ALPINE XFWM POLL RELEASE] pid=");nas_dec(snap->diag.pid);
+        alpine_poll_print_sample(snap);
+        nas_print(" release_ms=");nas_dec(nas_arch_monotonic_ns()/1000000ULL);
+        nas_print("\n");
+    }
+#endif
     for(unsigned i=0;i<snap->count;i++)
         if(snap->watches[i].pinned)
             nas_fs_drop_kernel_description(snap->watches[i].slot);
@@ -111,13 +201,23 @@ static int select_import(struct nas_poll_snapshot *snap,uint64_t nfds,
     }
     return 0;
 }
-static bool poll_snapshot_ready(const struct nas_poll_snapshot *snap,
+static bool poll_snapshot_ready(struct nas_poll_snapshot *snap,
                                  const struct nas_task *task) {
     for(unsigned i=0;i<snap->count;i++) {
         const struct nas_poll_watch *w=&snap->watches[i];
         if(w->bad_fd)return true;
-        if(w->valid && nas_fs_poll_description_task(w->slot,w->events,task))
-            return true;
+        if(!w->valid)continue;
+        const uint16_t revents=nas_fs_poll_description_task(w->slot,w->events,task);
+        if(!revents)continue;
+#ifdef NAS_DIAG_ALPINE_XFWM_WAIT
+        if(snap->diag.id && !snap->diag.ready_seen) {
+            snap->diag.first_ready_ns=nas_arch_monotonic_ns();
+            snap->diag.ready_slot=w->slot;
+            snap->diag.ready_events=revents;
+            snap->diag.ready_seen=true;
+        }
+#endif
+        return true;
     }
     return false;
 }
@@ -166,10 +266,14 @@ uint64_t nas_fs_poll(uint64_t address, uint64_t nfds, uint64_t timeout) {
 uint64_t nas_fs_poll_resume(const struct nas_task *task) {
     if(!task || !task->wait.poll_snapshot ||
        task->wait.poll_snapshot->selected)return (uint64_t)-EINVAL;
-    return poll_execute(task->wait.poll_snapshot,task,
-                        task->wait.blocked_args[0],
-                        task->wait.blocked_op==NAS_SC_poll ?
-                        task->wait.blocked_args[2]:(uint64_t)-1);
+    const uint64_t rc=poll_execute(task->wait.poll_snapshot,task,
+                                  task->wait.blocked_args[0],
+                                  task->wait.blocked_op==NAS_SC_poll ?
+                                  task->wait.blocked_args[2]:(uint64_t)-1);
+#ifdef NAS_DIAG_ALPINE_XFWM_WAIT
+    alpine_poll_return(task->wait.poll_snapshot,task,rc);
+#endif
+    return rc;
 }
 /* Linux asm-generic supplies ppoll(73), not legacy poll(7).
  * A NULL timeout means infinity, zero timespec means immediate. A finite
@@ -269,6 +373,15 @@ static int snapshot_arm(struct nas_poll_snapshot *snap) {
                         (w->kind==FD_TTY || w->kind==FD_UART) &&
                         nas_tty_read_waitable());
     }
+#ifdef NAS_DIAG_ALPINE_XFWM_WAIT
+    static uint64_t next_alpine_poll_id;
+    if(!snap->selected && task->pid && task->tgid==task->pid &&
+       !strcmp(task->comm,"xfwm4") && next_alpine_poll_id!=UINT64_MAX) {
+        snap->diag.id=++next_alpine_poll_id;
+        snap->diag.pid=task->pid;
+        snap->diag.armed_ns=nas_arch_monotonic_ns();
+    }
+#endif
     task->wait.poll_snapshot=snap;
     task->wait.poll_snapshot_release=nas_fs_poll_snapshot_release;
     return nas_wait_io_has_interest(task)?1:0;
@@ -288,6 +401,20 @@ int nas_fs_poll_arm(uint64_t address,uint64_t nfds) {
     if(rc){nas_fs_poll_snapshot_release(snap);return rc;}
     return snapshot_arm(snap);
 }
+#ifdef NAS_EXPERIMENT_READY_STREAM_LATENCY
+bool nas_fs_poll_stream_rx_ready(const struct nas_task *task) {
+    const struct nas_poll_snapshot *snap=task->wait.poll_snapshot;
+    if(!snap)return false; /* never guess from a legacy/fallback slot bitmap */
+    for(unsigned i=0;i<snap->count;i++) {
+        const struct nas_poll_watch *w=&snap->watches[i];
+        if(w->valid && w->pinned && (w->events&0x0001U) &&
+           nas_wait_stream_slot_has_rx(w->slot) &&
+           (nas_fs_poll_description_task(w->slot,w->events,task)&0x0001U))
+            return true;
+    }
+    return false;
+}
+#endif
 bool nas_fs_poll_ready(const struct nas_task *task) {
     if(!task)return false;
     if(task->wait.poll_tty_read && nas_tty_poll_readable())return true;

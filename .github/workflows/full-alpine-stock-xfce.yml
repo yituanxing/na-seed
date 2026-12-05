@@ -3,28 +3,28 @@ on:
   push:
     branches:
       - experiment/alpine-stock-xfce-session-20261130
+      - experiment/alpine-lightdm-preexec-audit-20261130
   workflow_dispatch:
 permissions:
   contents: read
 env:
   NAS_FULL_XFCE: "1"
 concurrency:
-  group: full-alpine-stock-xfce-${{ github.ref }}
+  # An unrelated PR187 push skips installed-alpine below. Give that no-op
+  # its own group so it does not cancel a real installed-distro comparison.
+  group: ${{ (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && !contains(github.event.head_commit.message, '[alpine-stock-riscv64]') && !contains(github.event.head_commit.message, '[alpine-stock-riscv64-defaults-ab]')) && format('full-alpine-stock-xfce-noop-{0}', github.run_id) || format('full-alpine-stock-xfce-{0}', github.ref) }}
   cancel-in-progress: true
 jobs:
   installed-alpine:
+    # Keep the existing three-ISA branch and dispatch behavior. On PR187
+    # run just the additional RISC-V desktop only when explicitly requested.
+    if: ${{ github.event_name != 'push' || github.ref_name != 'experiment/alpine-lightdm-preexec-audit-20261130' || contains(github.event.head_commit.message, '[alpine-stock-riscv64]') || contains(github.event.head_commit.message, '[alpine-stock-riscv64-defaults-ab]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: x86_64
-            rust_target: x86_64-unknown-none
-          - arch: aarch64
-            rust_target: aarch64-unknown-none
-          - arch: riscv64
-            rust_target: riscv64imac-unknown-none-elf
+        include: ${{ fromJSON((github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-stock-riscv64-defaults-ab]')) && '[{"arch":"riscv64","rust_target":"riscv64imac-unknown-none-elf","defaults":"control"},{"arch":"riscv64","rust_target":"riscv64imac-unknown-none-elf","defaults":"seed"}]' || (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130') && '[{"arch":"riscv64","rust_target":"riscv64imac-unknown-none-elf","defaults":"off"}]' || '[{"arch":"x86_64","rust_target":"x86_64-unknown-none","defaults":"off"},{"arch":"aarch64","rust_target":"aarch64-unknown-none","defaults":"off"},{"arch":"riscv64","rust_target":"riscv64imac-unknown-none-elf","defaults":"off"}]') }}
     steps:
       - uses: actions/checkout@v4
       - name: Install original QEMU firmware GPU and cross-user emulation
@@ -34,26 +34,51 @@ jobs:
             python3 python3-pexpect cpio xorriso qemu-system-x86 qemu-system-arm qemu-system-misc \
             qemu-system-gui qemu-user-static binfmt-support qemu-efi-aarch64 qemu-efi-riscv64 \
             ipxe-qemu ovmf dosfstools mtools e2fsprogs fdisk openssl libvirglrenderer1 \
-            libegl1 libgl1-mesa-dri libgl1 xvfb xauth x11-apps imagemagick
+            libegl1 libgl1-mesa-dri libgl1 xvfb xauth x11-apps x11-utils imagemagick
           sudo update-binfmts --enable
           rustup toolchain install nightly-2026-11-13 --profile minimal \
             --component rust-src --target ${{ matrix.rust_target }}
       - name: Syntax validation
         run: |
+          command -v xwininfo
           sh -n tests/full-alpine-install.sh
           sh -n tests/full-alpine-rootfs.sh
+          sh tests/naseed-uts-release-contract.sh
+          sh tests/alpine-drm-capability-contract.sh
+          python3 tests/full-alpine-riscv-frontend-contract.py
+          sh tests/full-alpine-riscv-defaults-ab-contract.sh
+          python3 tests/full-alpine-desktop-components-contract.py
           python3 -m py_compile tests/full-alpine-boot.py tests/full-alpine-dac-probe.py tests/full-alpine-devtmpfs-probe.py tests/full-alpine-kobject-probe.py
       - name: Install original Alpine with official APK hooks, boot and use real rootfs twice
+        env:
+          NAS_ALPINE_RISCV_DEFAULTS_AB: ${{ matrix.defaults }}
         run: sh tests/full-alpine-rootfs.sh "${{ matrix.arch }}"
       - name: Preserve real installed package inventory and execution evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: stock-xfce-alpine-${{ matrix.arch }}
+          name: stock-xfce-alpine-${{ matrix.arch }}${{ matrix.defaults != 'off' && format('-defaults-{0}', matrix.defaults) || '' }}
           path: |
             build/full-alpine-xfce/${{ matrix.arch }}/packages.txt
             build/full-alpine-xfce/${{ matrix.arch }}/apk-world.txt
+            build/full-alpine-xfce/${{ matrix.arch }}/xfwm-riscv-provenance.txt
             build/full-alpine-xfce/${{ matrix.arch }}/*-serial.log
             build/full-alpine-xfce/${{ matrix.arch }}/*.xwd
             build/full-alpine-xfce/${{ matrix.arch }}/result-*.txt
           if-no-files-found: ignore
+  compare-riscv-vendor-defaults:
+    if: ${{ always() && github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-stock-riscv64-defaults-ab]') }}
+    needs: installed-alpine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: stock-xfce-alpine-riscv64-defaults-*
+          path: build/riscv-defaults-ab
+      - name: Check same packaged XFWM defaults, binary, installed package records and boot kernel
+        run: |
+          python3 tests/full-alpine-riscv-defaults-ab-compare.py \
+            build/riscv-defaults-ab/stock-xfce-alpine-riscv64-defaults-control/xfwm-riscv-provenance.txt \
+            build/riscv-defaults-ab/stock-xfce-alpine-riscv64-defaults-seed/xfwm-riscv-provenance.txt

@@ -193,8 +193,11 @@ static int64_t broker_worker_op(void *payload) {
         } else if(p->op==UBO_GETDENTS) {
             if(!node->is_dir)answer=-ENOTDIR;
             else {
-                int count=nas_vfs_read_dir(node,file->position,p->dirents,
-                                           M180_DIRENT_BATCH);
+                int count=file->vpath.view ?
+                    nas_vfs_path_read_dir(&file->vpath,file->position,
+                                          p->dirents,M180_DIRENT_BATCH) :
+                    nas_vfs_read_dir(node,file->position,p->dirents,
+                                      M180_DIRENT_BATCH);
                 if(count>=0)p->dirent_count=(unsigned)count;
                 answer=count;
             }
@@ -358,6 +361,10 @@ struct nas_fs_user_broker_answer nas_fs_user_broker_enter(
                  0x40ULL|0x200ULL|0x400ULL))return not_handled();
     } else if(nr==NAS_SC_stat || nr==NAS_SC_lstat ||
               nr==NAS_SC_newfstatat) {
+        /* The named stat decoder owns scoped anchors. The existing worker
+         * broker still resolves NULL-view names outside Task credentials;
+         * it must not intercept a retained-view stat. */
+        if(task->mount_view)return not_handled();
         path_op=true;op=UBO_STAT;
         dirfd=nr==NAS_SC_newfstatat?args[1]:(uint64_t)-100;
         pathaddr=nr==NAS_SC_newfstatat?args[2]:args[1];

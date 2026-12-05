@@ -18,6 +18,8 @@
 #define TFD_NONBLOCK 0x800U
 #define TFD_CLOEXEC 0x80000U
 #define TFD_TIMER_ABSTIME 1U
+#define TFD_TIMER_CANCEL_ON_SET 2U
+#define TIMERFD_KTIME_MAX ((uint64_t)INT64_MAX)
 #define POLLIN 0x0001U
 #define POLLRDNORM 0x0040U
 
@@ -34,6 +36,21 @@ static bool timerfd_fd(uint64_t fd,unsigned *slot) {
     *slot=entry->slot;
     return true;
 }
+static bool timerfd_canceled(const struct nas_timerfd_state *t) {
+    return t->cancel_on_set &&
+        t->realtime_generation!=nas_time_realtime_step_generation();
+}
+
+/* Linux soft timers clamp a valid long signed timespec at KTIME_MAX.
+ * Systemd arms its wall-step monitor with TIME_T_MAX. Negative seconds
+ * and invalid nanoseconds remain errors, not saturated deadlines. */
+static bool timerfd_timespec_ns(uint64_t sec,uint64_t frac,uint64_t *out) {
+    if(sec>(uint64_t)INT64_MAX || frac>=NAS_NSEC_PER_SEC)return false;
+    if(sec>=TIMERFD_KTIME_MAX/NAS_NSEC_PER_SEC)*out=TIMERFD_KTIME_MAX;
+    else *out=sec*NAS_NSEC_PER_SEC+frac;
+    return true;
+}
+
 /* Advance one periodic timer mathematically even if the kernel was not
  * scheduled at each expiration. Poll/read sees a precise accumulated count. */
 static void timerfd_advance(unsigned slot) {
@@ -52,7 +69,7 @@ static void timerfd_advance(unsigned slot) {
         t->armed=false;
         return;
     }
-    if(n>(UINT64_MAX-t->deadline_ns)/t->interval_ns) {
+    if(n>(TIMERFD_KTIME_MAX-t->deadline_ns)/t->interval_ns) {
         t->armed=false;
         return;
     }
@@ -100,14 +117,13 @@ uint64_t nas_timerfd_settime(uint64_t fd,uint64_t flags,
                              uint64_t new_value,uint64_t old_value) {
     unsigned slot;
     if(!timerfd_fd(fd,&slot))return (uint64_t)-EBADF;
-    /* CANCEL_ON_SET has meaning only for realtime clocks and a movable
-     * wall clock. NaSeed has no settimeofday/clock_settime adjustment yet. */
-    if(flags&~TFD_TIMER_ABSTIME)return (uint64_t)-EINVAL;
+    if(flags&~(TFD_TIMER_ABSTIME|TFD_TIMER_CANCEL_ON_SET))
+        return (uint64_t)-EINVAL;
     uint64_t spec[4],interval,start;
     if(!nas_user_read_bytes(new_value,(uint8_t *)spec,sizeof(spec)))
         return (uint64_t)-EFAULT;
-    if(!nas_time_duration_ns(spec[0],spec[1],&interval) ||
-       !nas_time_duration_ns(spec[2],spec[3],&start))
+    if(!timerfd_timespec_ns(spec[0],spec[1],&interval) ||
+       !timerfd_timespec_ns(spec[2],spec[3],&start))
         return (uint64_t)-EINVAL;
     uint64_t now;
     struct nas_timerfd_state *t=&nas_open_files[slot].private.timerfd;
@@ -116,17 +132,27 @@ uint64_t nas_timerfd_settime(uint64_t fd,uint64_t flags,
         uint64_t rc=timerfd_snapshot(slot,old_value);
         if((int64_t)rc<0)return rc;
     }
+    bool subscribe=t->clockid==0U &&
+        (flags&(TFD_TIMER_ABSTIME|TFD_TIMER_CANCEL_ON_SET))==
+               (TFD_TIMER_ABSTIME|TFD_TIMER_CANCEL_ON_SET);
+    bool report_canceled=subscribe && start && timerfd_canceled(t);
     t->interval_ns=interval;
     t->expirations=0;
     t->armed=start!=0;
     t->deadline_ns=t->armed ?
         (flags&TFD_TIMER_ABSTIME ? start : nas_time_add_deadline(now,start)):0;
-    return 0;
+    if(t->deadline_ns>TIMERFD_KTIME_MAX)t->deadline_ns=TIMERFD_KTIME_MAX;
+    t->cancel_on_set=subscribe;
+    t->realtime_generation=nas_time_realtime_step_generation();
+    /* Like Linux, a canceled absolute realtime re-arm still installs the
+     * new timer, with ECANCELED informing the caller about the prior one. */
+    return report_canceled ? (uint64_t)-ECANCELED : 0;
 }
 
 uint64_t nas_timerfd_read_plan(unsigned slot,uint64_t count) {
     if(!nas_file_slot_live(slot))return (uint64_t)-EBADF;
     if(count<8)return (uint64_t)-EINVAL;
+    if(timerfd_canceled(&nas_open_files[slot].private.timerfd))return 8;
     timerfd_advance(slot);
     if(!nas_open_files[slot].private.timerfd.expirations)
         return (nas_open_files[slot].status_flags&TFD_NONBLOCK)?
@@ -138,17 +164,24 @@ uint64_t nas_timerfd_read(unsigned slot,uint8_t *dst,uint64_t count) {
     uint64_t planned=nas_timerfd_read_plan(slot,count);
     if((int64_t)planned<0)return planned;
     if(!dst)return (uint64_t)-EFAULT;
-    uint64_t n=nas_open_files[slot].private.timerfd.expirations;
-    nas_put_le64(dst,n);
-    nas_open_files[slot].private.timerfd.expirations=0;
+    struct nas_timerfd_state *t=&nas_open_files[slot].private.timerfd;
+    if(timerfd_canceled(t)) {
+        timerfd_advance(slot);
+        t->expirations=0;
+        t->realtime_generation=nas_time_realtime_step_generation();
+        return (uint64_t)-ECANCELED;
+    }
+    nas_put_le64(dst,t->expirations);
+    t->expirations=0;
     return 8;
 }
 
 uint16_t nas_timerfd_poll_slot(unsigned slot,uint16_t events) {
     if(!nas_file_slot_live(slot))return 0;
+    struct nas_timerfd_state *t=&nas_open_files[slot].private.timerfd;
+    if(timerfd_canceled(t))return (events&POLLIN)?POLLIN|POLLRDNORM:0;
     timerfd_advance(slot);
-    return (events&POLLIN) && nas_open_files[slot].private.timerfd.expirations ?
-           POLLIN|POLLRDNORM:0;
+    return (events&POLLIN) && t->expirations ? POLLIN|POLLRDNORM:0;
 }
 
 

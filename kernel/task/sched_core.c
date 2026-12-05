@@ -30,6 +30,61 @@ struct nas_task *nas_sched_scan_next(struct nas_sched_scan *scan,
     }
     return 0;
 }
+#ifdef NAS_EXPERIMENT_READY_STREAM_LATENCY
+#ifdef NAS_EXPERIMENT_READY_STREAM_BURST
+#include "../arch/arch.h"
+static bool stream_burst_credit(const struct nas_sched_stream_policy *policy) {
+    if(!policy->burst_picks)return true;
+    if(policy->burst_picks>=NAS_SCHED_STREAM_BURST_MAX)return false;
+    const uint64_t now=nas_arch_monotonic_ns();
+    return now>=policy->burst_start_ns &&
+           now-policy->burst_start_ns<NAS_SCHED_STREAM_BURST_NS;
+}
+#endif
+struct nas_task *nas_sched_stream_pick(struct nas_sched_stream_policy *policy,
+                                       unsigned *slot) {
+    if(!policy)return 0;
+#ifdef NAS_EXPERIMENT_READY_STREAM_BURST
+    if(stream_burst_credit(policy)) {
+#else
+    if(!policy->last_expedited) {
+#endif
+        for(unsigned i=0;i<NAS_TASK_LIMIT;i++) {
+            unsigned s=(policy->stream_cursor+i)%NAS_TASK_LIMIT;
+            struct nas_task *task=nas_task_at(s);
+            if(!nas_task_wait_stream_rx_ready(task) ||
+               !nas_sched_user_eligible(task))continue;
+#ifdef NAS_EXPERIMENT_READY_STREAM_BURST
+            /* Scan and real execution both consume elapsed credit. Never
+             * start another expedited receive on an expired burst. */
+            if(!stream_burst_credit(policy))break;
+            if(!policy->burst_picks)
+                policy->burst_start_ns=nas_arch_monotonic_ns();
+            ++policy->burst_picks;
+#endif
+            policy->stream_cursor=(s+1U)%NAS_TASK_LIMIT;
+            policy->last_expedited=true;
+            if(slot)*slot=s;
+            return task;
+        }
+    }
+    /* Do not advance the ordinary cursor on a priority choice. Otherwise
+     * repeatedly ready socket pairs could jump over ordinary tasks forever. */
+    struct nas_sched_scan scan;
+    nas_sched_scan_init(&scan,policy->ordinary_cursor);
+    unsigned s;
+    struct nas_task *next=nas_sched_scan_next(&scan,&s);
+    if(next) {
+        policy->ordinary_cursor=(s+1U)%NAS_TASK_LIMIT;
+        policy->last_expedited=false;
+#ifdef NAS_EXPERIMENT_READY_STREAM_BURST
+        policy->burst_picks=0;
+#endif
+        if(slot)*slot=s;
+    }
+    return next;
+}
+#endif
 bool nas_sched_user_eligible(const struct nas_task *candidate) {
     if(!candidate || !candidate->resume_valid)return false;
     return candidate->state==NAS_TASK_READY ||

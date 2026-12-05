@@ -19,6 +19,8 @@
 #include "dac.h"
 #include "vfs.h"
 #include "procfs.h"
+#include "devfs.h"
+#include "cgroup2.h"
 #include "namespace_syscall.h"
 #include "path_request.h"
 #define TASK (*nas_current_task)
@@ -39,38 +41,43 @@ void nas_fs_path_end(struct nas_fs_path_request *request) {
 /* One owner for the cwd/dirfd/root Path lifetime, shared by user and kernel
  * pathname entry points. The caller has already copied a complete pathname
  * into either inline or owned heap memory. */
-static int begin_anchored_path(uint64_t dirfd,
-                               struct nas_fs_path_request *request) {
-    int rc=nas_vfs_path_root(&request->root);
+static int begin_anchored_path(const struct nas_task *task,
+                      struct nas_vfs_mount_view *view,uint64_t dirfd,
+                      struct nas_fs_path_request *request) {
+    int rc=nas_vfs_path_root_in_view(view,&request->root);
     /* Original direct-ELF boots can have mounted children but no root
      * archive. Path namei has a rootless fallback; keep a NULL clamp only
      * for this precise case, never for a failed mounted lookup. */
-    if(rc==-ENOENT)rc=0;
+    if(rc==-ENOENT && !view)rc=0;
     else if(rc) {nas_fs_path_end(request);return rc;}
     if(request->pathname[0]=='/')return 0;
     int64_t fd=nas_linux_signed_dirfd(dirfd);
     const struct nas_vfs_path *base=NULL;
     if(fd==-100) {
-        if(TASK.fs->cwd_path.dentry)base=&TASK.fs->cwd_path;
-        else if(TASK.fs->cwd_pinned)rc=-ESTALE;
+        if(!task || !task->fs)rc=-ESTALE;
+        else if(task->fs->cwd_path.dentry)base=&task->fs->cwd_path;
+        else if(task->fs->cwd_pinned)rc=-ESTALE;
         else if(request->root.dentry)base=&request->root;
         else rc=-ENOENT;
-    } else if(fd<0 || (uint64_t)fd>=NAS_FD_LIMIT ||
-              TASK.fds->entries[fd].kind==FD_CLOSED)rc=-EBADF;
+    } else if(!task || !task->fds || fd<0 || (uint64_t)fd>=NAS_FD_LIMIT ||
+              task->fds->entries[fd].kind==FD_CLOSED)rc=-EBADF;
     else {
         const struct nas_open_file *opened=
-            &nas_open_files[TASK.fds->entries[fd].slot];
+            &nas_open_files[task->fds->entries[fd].slot];
         if(!opened->vnode_pinned || !opened->vnode.is_dir)rc=-ENOTDIR;
         else if(!opened->vpath.dentry)rc=-ESTALE;
         else base=&opened->vpath;
     }
-    if(!rc && base)rc=nas_vfs_path_get(base,&request->start);
+    /* A retained cwd/FD is not silently translated by spelling when
+     * changing views; that could name a different inode under a cover. */
+    if(!rc && base)
+        rc=base->view!=view ? -EXDEV : nas_vfs_path_get(base,&request->start);
     if(rc)nas_fs_path_end(request);
     return rc;
 }
 
-int nas_fs_kernel_path_begin(uint64_t dirfd,const char *kernel_path,
-                             struct nas_fs_path_request *request) {
+static int copy_kernel_path(const char *kernel_path,
+                            struct nas_fs_path_request *request) {
     if(!kernel_path || !request)return -EINVAL;
     *request=(struct nas_fs_path_request){0};
     size_t length=strnlen(kernel_path,NAS_VFS_WALK_PATH_LIMIT);
@@ -82,11 +89,51 @@ int nas_fs_kernel_path_begin(uint64_t dirfd,const char *kernel_path,
         if(!request->pathname)return -ENOMEM;
     }
     memcpy(request->pathname,kernel_path,length+1);
-    return begin_anchored_path(dirfd,request);
+    return 0;
 }
 
-int nas_fs_user_path_begin(uint64_t dirfd,uint64_t user_pointer,
-                           struct nas_fs_path_request *request) {
+int nas_fs_kernel_path_begin(uint64_t dirfd,const char *kernel_path,
+                             struct nas_fs_path_request *request) {
+    int rc=copy_kernel_path(kernel_path,request);
+    return rc ? rc : begin_anchored_path(nas_current_task,NULL,dirfd,request);
+}
+
+static int task_lookup_check(const struct nas_task *task,
+                              struct nas_vfs_path *found) {
+    if(!task || !found || (task->fs && found==&task->fs->cwd_path))
+        return -EINVAL;
+    *found=(struct nas_vfs_path){0};
+    /* The namei DAC checks use the active credentials, never the Task
+     * borrowed by the caller. Do not let this become a proxy lookup. */
+    return task==nas_current_task ? 0 : -EXDEV;
+}
+
+static int task_lookup_owned_text(const struct nas_task *task,uint64_t dirfd,
+                                     struct nas_fs_path_request *request,
+                                     bool follow_final,struct nas_vfs_path *found) {
+    struct nas_vfs_mount_view *view=task->mount_view;
+    int rc=begin_anchored_path(task,view,dirfd,request);
+    if(rc)return rc;
+    rc=nas_fs_lookup_path_in_view(view,
+                                  request->start.dentry?&request->start:NULL,
+                                  request->root.dentry?&request->root:NULL,
+                                  request->pathname,follow_final,found);
+    nas_fs_path_end(request);
+    return rc;
+}
+
+int nas_fs_task_lookup_path(const struct nas_task *task,uint64_t dirfd,
+                             const char *kernel_path,bool follow_final,
+                             struct nas_vfs_path *found) {
+    int rc=task_lookup_check(task,found);
+    if(rc)return rc;
+    struct nas_fs_path_request request;
+    rc=copy_kernel_path(kernel_path,&request);
+    return rc ? rc : task_lookup_owned_text(task,dirfd,&request,follow_final,found);
+}
+
+static int copy_user_path(uint64_t user_pointer,bool allow_empty,
+                          struct nas_fs_path_request *request) {
     if(!request)return -EINVAL;
     *request=(struct nas_fs_path_request){0};
     request->pathname=request->inline_path;
@@ -101,9 +148,33 @@ int nas_fs_user_path_begin(uint64_t dirfd,uint64_t user_pointer,
         rc=nas_user_read_cstr(user_pointer,request->pathname,
                               NAS_VFS_WALK_PATH_LIMIT);
     }
-    if(!rc && !request->pathname[0])rc=-ENOENT;
+    if(!rc && !request->pathname[0]) {
+        if(allow_empty)return 0;
+        rc=-ENOENT;
+    }
     if(rc) {nas_fs_path_end(request);return rc;}
-    return begin_anchored_path(dirfd,request);
+    return 0;
+}
+int nas_fs_user_task_lookup_path(const struct nas_task *task,uint64_t dirfd,
+                                  uint64_t user_pointer,bool follow_final,
+                                  struct nas_vfs_path *found) {
+    int rc=task_lookup_check(task,found);
+    if(rc)return rc;
+    struct nas_fs_path_request request;
+    rc=copy_user_path(user_pointer,false,&request);
+    return rc ? rc : task_lookup_owned_text(task,dirfd,&request,follow_final,found);
+}
+
+int nas_fs_user_path_begin_empty(uint64_t dirfd,uint64_t user_pointer,
+                                 bool allow_empty,
+                                 struct nas_fs_path_request *request) {
+    int rc=copy_user_path(user_pointer,allow_empty,request);
+    if(rc || !request->pathname[0])return rc; /* valid allow_empty */
+    return begin_anchored_path(nas_current_task,NULL,dirfd,request);
+}
+int nas_fs_user_path_begin(uint64_t dirfd,uint64_t user_pointer,
+                           struct nas_fs_path_request *request) {
+    return nas_fs_user_path_begin_empty(dirfd,user_pointer,false,request);
 }
 
 int nas_fs_user_lookup_begin(uint64_t dirfd,uint64_t user_pointer,
@@ -438,6 +509,50 @@ static int mount_target(uint64_t pointer,char target[256]) {
     nas_fs_path_end(&request);
     return rc;
 }
+/* Scoped mount targets are File-owned identities, not procfd readlink
+ * spellings. In particular the magic-link walker checks its provider,
+ * exact view, and root ancestry before passing through the opened Path.
+ * The topology check below may look up its printable name only to reject
+ * ambiguous/hidden targets; it can never substitute a different Path.
+ * Private registration revalidates reachability again at publication. */
+int nas_fs_mount_target_in_view(uint64_t pointer,
+                    struct nas_vfs_mount_view *view,
+                    struct nas_vfs_path *target) {
+    if(!target)return -EINVAL;
+    *target=(struct nas_vfs_path){0};
+    if(!view)return -EINVAL;
+    if(!nas_current_task || TASK.mount_view!=view)return -EXDEV;
+    if(nas_dac_nonroot())return -EPERM;
+    struct nas_fs_path_request request;
+    int rc=copy_user_path(pointer,false,&request);
+    if(rc)return rc;
+    rc=begin_anchored_path(nas_current_task,view,(uint64_t)-100,&request);
+    if(rc)return rc;
+    struct nas_vfs_path exact={0},visible={0};
+    struct nas_fs_node node={0};
+    if(!request.root.dentry)rc=-ENOENT;
+    if(!rc)rc=nas_fs_lookup_path_in_view(view,
+                         request.start.dentry?&request.start:NULL,
+                         &request.root,request.pathname,true,&exact);
+    if(!rc)rc=nas_vfs_path_node(&exact,&node);
+    if(!rc && !node.is_dir)rc=-ENOTDIR;
+    if(!rc && !nas_vfs_path_beneath(&exact,&request.root))rc=-EXDEV;
+    /* Private registration currently accepts at most this projector's
+     * bounded absolute name. It is never passed to a mount as a target. */
+    char name[256];
+    if(!rc)rc=nas_vfs_path_string(&exact,name);
+    if(!rc)rc=nas_fs_lookup_path_in_view(view,NULL,&request.root,name,true,&visible);
+    if(!rc && (visible.dentry!=exact.dentry || visible.mount!=exact.mount ||
+               visible.mount_id!=exact.mount_id))rc=-ESTALE;
+    if(visible.dentry && nas_vfs_path_put(&visible))nas_fail("mount visible ref");
+    nas_fs_path_end(&request);
+    if(rc) {
+        if(exact.dentry && nas_vfs_path_put(&exact))nas_fail("mount exact ref");
+        return rc;
+    }
+    *target=exact;
+    return 0;
+}
 /* Values are enforced by the tmpfs superblock's actual data-page and inode
  * accounting, not discarded because OpenRC happens to request large limits.
  * tmpfs sizes use percentages of managed RAM or binary K/M/G byte units. */
@@ -460,7 +575,10 @@ static int parse_scaled_number(const char *text,uint64_t *value) {
 }
 static int parse_tmpfs_options(const char *data,uint32_t *mode,
                                 uint64_t *max_pages,uint64_t *max_inodes) {
-    *mode=0755U;
+    /* Linux shmem_fill_super defaults to S_IRWXUGO | S_ISVTX (01777).
+     * /tmp and X11 ICE sockets need sticky, globally traversable tmpfs
+     * roots unless the distribution explicitly requests mode=... . */
+    *mode=01777U;
     uint64_t frames=nas_managed_frames();
     if(!frames)return -ENOMEM;
     *max_pages=frames/2ULL ? frames/2ULL : 1;
@@ -512,6 +630,55 @@ static int parse_tmpfs_options(const char *data,uint32_t *mode,
     }
     return 0;
 }
+/* Parse only devpts options that the original class-backed PTY driver
+ * really implements.  Linux mount options mode/ptmxmode are octal; gid is
+ * decimal.  In particular, newinstance is NOT accepted without an
+ * independently allocated PTY namespace. */
+static int parse_devpts_options(char *data,uint32_t *gid,uint32_t *mode,
+                                uint32_t *ptmxmode) {
+    *gid=0U;*mode=0620U;*ptmxmode=0666U;
+    if(!data[0])return 0;
+    for(char *tok=data;tok && *tok;) {
+        char *next=strchr(tok,',');
+        if(next)*next++=0;
+        unsigned base=0;
+        uint32_t *dst=NULL;
+        if(!strncmp(tok,"gid=",4)) {dst=gid;tok+=4;base=10;}
+        else if(!strncmp(tok,"mode=",5)) {dst=mode;tok+=5;base=8;}
+        else if(!strncmp(tok,"ptmxmode=",9)) {
+            dst=ptmxmode;tok+=9;base=8;
+        } else if(!strcmp(tok,"nosuid") || !strcmp(tok,"noexec")) {
+            tok=next;continue;
+        } else return -EOPNOTSUPP;
+        if(!*tok)return -EINVAL;
+        uint64_t val=0;
+        for(const char *p=tok;*p;p++) {
+            if(*p<'0' || *p>'9')return -EINVAL;
+            unsigned digit=(unsigned)(*p-'0');
+            if(digit>=base || val>(UINT32_MAX-digit)/base)return -ERANGE;
+            val=val*base+digit;
+        }
+        if(base==8 && val>0777U)return -EINVAL;
+        *dst=(uint32_t)val;
+        tok=next;
+    }
+    return 0;
+}
+/* Match the options systemd requests. In this controller-free initial
+ * hierarchy there is no memory accounting to propagate and no other
+ * cgroup namespace at which to establish a delegation boundary. */
+static int cgroup2_options(char *data) {
+    if(!data[0])return 0;
+    while(*data) {
+        char *next=strchr(data,',');
+        if(next)*next=0;
+        if(strcmp(data,"nsdelegate") && strcmp(data,"memory_recursiveprot"))
+            return -EOPNOTSUPP;
+        if(!next)return 0;
+        data=next+1;
+    }
+    return -EINVAL;
+}
 static uint64_t sys_mount(uint64_t source_ptr,uint64_t target_ptr,
                           uint64_t type_ptr,uint64_t flags,
                           uint64_t data_ptr) {
@@ -522,20 +689,52 @@ static uint64_t sys_mount(uint64_t source_ptr,uint64_t target_ptr,
      * Procfs has no executable regular files,
      * device nodes or set-ID transitions; runtime tmpfs implements
      * strict atime and separately limits its data pages and inodes.
-     * Bind/remount/propagation and tmpfs noexec remain unsupported. */
+     * Root ext4 remount is supported by the actual provider; bind and
+     * propagation mounts and tmpfs noexec remain unsupported. */
     flags &= ~(1ULL<<15);
-    char source[64]={0},fstype[32],target[256],data[256]={0};
+    char source[64]={0},fstype[32]={0},target[256],data[256]={0};
+    const uint64_t MS_REMOUNT=32ULL, MS_RDONLY=1ULL;
     int rc=0;
     if(source_ptr)rc=nas_user_read_cstr(source_ptr,source,sizeof(source));
-    if(!rc && !type_ptr)rc=-EINVAL;
-    if(!rc)rc=nas_user_read_cstr(type_ptr,fstype,sizeof(fstype));
+    /* Linux permits a NULL type for remounting an existing superblock. */
+    if(!rc && !type_ptr && !(flags&MS_REMOUNT))rc=-EINVAL;
+    if(!rc && type_ptr)rc=nas_user_read_cstr(type_ptr,fstype,sizeof(fstype));
     if(!rc && data_ptr)rc=nas_user_read_cstr(data_ptr,data,sizeof(data));
     if(rc)return (uint64_t)(int64_t)rc;
-    if(strcmp(fstype,"tmpfs") && strcmp(fstype,"proc") &&
-       strcmp(fstype,"devtmpfs"))
-        return (uint64_t)-ENODEV;
     rc=mount_target(target_ptr,target);
     if(rc)return (uint64_t)(int64_t)rc;
+    /* A genuine ext4 root already exists. Remount its real superblock,
+     * with a durable flush on RW->RO, instead of attaching a duplicate.
+     * Silently ignoring MS_RDONLY would corrupt distro fsck assumptions. */
+    if((flags&MS_REMOUNT) && !strcmp(target,"/")) {
+        if(fstype[0] && strcmp(fstype,"ext4"))return (uint64_t)-EINVAL;
+        if(data[0] || (flags&~(MS_REMOUNT|MS_RDONLY)))
+            return (uint64_t)-EOPNOTSUPP;
+        return (uint64_t)(int64_t)nas_vfs_remount_root(
+            fstype[0]?fstype:NULL,(flags&MS_RDONLY)!=0);
+    }
+    if(!strcmp(fstype,"cgroup2")) {
+        /* Control files have no executable, device or set-ID behavior. */
+        if(strcmp(source,"cgroup2") || strcmp(target,"/sys/fs/cgroup") ||
+           (flags & ~(2ULL|4ULL|8ULL)))return (uint64_t)-EOPNOTSUPP;
+        rc=cgroup2_options(data);
+        if(!rc)rc=nas_vfs_mount_cgroup2();
+        return (uint64_t)(int64_t)rc;
+    }
+    if(!strcmp(fstype,"devpts")) {
+        /* A genuine mounted devpts view, reusing the live class-owned PTY
+         * master/slave backend rather than inventing character devices. */
+        if(strcmp(source,"devpts") || strcmp(target,"/dev/pts") ||
+           (flags&~(2ULL|4ULL|8ULL)))
+            return (uint64_t)-EOPNOTSUPP;
+        uint32_t gid,mode,ptmxmode;
+        rc=parse_devpts_options(data,&gid,&mode,&ptmxmode);
+        if(rc)return (uint64_t)(int64_t)rc;
+        return (uint64_t)(int64_t)nas_vfs_mount_devpts(gid,mode,ptmxmode);
+    }
+    if(strcmp(fstype,"tmpfs") && strcmp(fstype,"proc") &&
+       strcmp(fstype,"sysfs") && strcmp(fstype,"devtmpfs"))
+        return (uint64_t)-ENODEV;
     if(!strcmp(fstype,"devtmpfs")) {
         /* A physical Alpine root already has one REAL class-backed /dev
          * superblock, registered before PID1. Linux's OpenRC devfs init
@@ -572,6 +771,24 @@ static uint64_t sys_mount(uint64_t source_ptr,uint64_t target_ptr,
                        0 : (uint64_t)-EBUSY;
         }
     }
+    if(!strcmp(fstype,"sysfs")) {
+        /* The physical-root boot already attached the genuine sysfs
+         * provider at /sys. Like procfs, accept only an exact duplicate
+         * request for that same live VFS superblock; do not invent a
+         * second sysfs tree or silently accept arbitrary mount options.
+         * Stock systemd asks mount("sysfs", "/sys", "sysfs", 0, NULL). */
+        if(strcmp(source,"sysfs") || strcmp(target,"/sys") ||
+           (flags&~14ULL) || data[0])return (uint64_t)-EINVAL;
+        for(unsigned i=0;;i++) {
+            struct nas_vfs_mount_snapshot entry;
+            rc=nas_vfs_mount_snapshot(i,&entry);
+            if(rc)return (uint64_t)-ENODEV;
+            if(strcmp(entry.target,"/sys"))continue;
+            return !strcmp(entry.fstype,"sysfs") &&
+                   !strcmp(entry.source,"sysfs") &&
+                   !entry.read_only ? 0 : (uint64_t)-EBUSY;
+        }
+    }
     if(flags&~(7ULL|(1ULL<<24)))return (uint64_t)-EOPNOTSUPP;
     if(!source[0])return (uint64_t)-EINVAL;
     uint32_t mode;
@@ -586,7 +803,11 @@ static uint64_t sys_umount2(uint64_t target_ptr,uint64_t flags) {
     if(flags)return (uint64_t)-EOPNOTSUPP;
     char target[256];
     int rc=mount_target(target_ptr,target);
-    if(!rc)rc=nas_vfs_umount_tmpfs(target);
+    if(!rc) {
+        if(!strcmp(target,"/dev/pts"))rc=nas_vfs_umount_devpts();
+        else if(!strcmp(target,"/sys/fs/cgroup"))rc=nas_vfs_umount_cgroup2();
+        else rc=nas_vfs_umount_tmpfs(target);
+    }
     return (uint64_t)(int64_t)rc;
 }
 

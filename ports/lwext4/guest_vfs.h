@@ -57,6 +57,9 @@ struct nas_lwext4_mount {
     char block_name[32];
     char device_name[32];
     bool mounted;
+    /* Set only when mounted RW on a writable, compatible disk. A remount
+     * must never promote a genuinely RO volume to writable. */
+    bool remount_rw_permitted;
     bool owns_ramdisk; /* Only the optional Limine/host RAM image adapter. */
     bool worker_io_mount; /* explicit opt-in for IRQ-backed runtime volume */
     enum nas_lwext4_cleanup_stage cleanup_stage;

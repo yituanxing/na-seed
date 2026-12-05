@@ -207,6 +207,34 @@ static uint64_t pipe_fd_write(unsigned slot,const uint8_t *src,uint64_t n) {
 void nas_fs_description_final_close(unsigned slot) {
     if(slot>=NAS_OPEN_FILE_LIMIT || nas_open_files[slot].refcount)
         nas_fs_fail("closing nonfinal open description");
+    /* Fail at the FIRST illegal finalization, not hundreds of later forks
+     * when a stale process fd finally closes. The genuine Void crash
+     * showed runsv PID 79 fd=2 /dev/null slot=0 with refcount already 0.
+     * Check that one identified slot only to avoid slowing normal QEMU
+     * File release. A live FD must own a File reference, even if several
+     * threads share the same Files table. No healing or silent drops. */
+    /* The reproducible failure migrated from slot 0 (pipe) to slot 2
+     * (regular file) with identical symptom. Audit EVERY actual final
+     * close, not one hardcoded slot. This is the earliest truthful point
+     * to catch a File refcount/FD owner mismatch. */
+    {
+        for(unsigned i=0;i<NAS_TASK_LIMIT;i++) {
+            const struct nas_task *owner=nas_task_at(i);
+            if(!owner || owner->state==NAS_TASK_FREE || !owner->fds)continue;
+            for(unsigned fd=0;fd<NAS_FD_LIMIT;fd++) {
+                const struct nas_fd_entry *entry=&owner->fds->entries[fd];
+                if(entry->kind==FD_CLOSED || entry->slot!=slot)continue;
+                nas_print("[FD PREMATURE FINAL] closer_pid=");
+                nas_dec(nas_current_task ? nas_current_task->pid:0);
+                nas_print(" owner_pid=");nas_dec(owner->pid);
+                nas_print(" owner_fd=");nas_dec(fd);
+                nas_print(" kind=");nas_dec(entry->kind);
+                nas_print(" slot=");nas_dec(slot);
+                nas_print("\n");
+                nas_fs_fail("File final close while live task still owns FD");
+            }
+        }
+    }
     nas_epoll_target_final_close(slot);
     const struct nas_file_ops *ops=nas_open_files[slot].ops;
     if(ops && ops->release)ops->release(slot);
@@ -234,8 +262,14 @@ void nas_fs_description_final_close(unsigned slot) {
 void nas_fs_drop_kernel_description(unsigned slot) {
     if(slot>=NAS_OPEN_FILE_LIMIT || !nas_open_files[slot].refcount)
         nas_fs_fail("kernel description refcount corrupted");
-    if(!--nas_open_files[slot].refcount)
+    if(!--nas_open_files[slot].refcount) {
+        if(slot==0) {
+            nas_print("[FD SLOT0 KERNEL LAST] pid=");
+            nas_dec(nas_current_task ? nas_current_task->pid:0);
+            nas_print("\n");
+        }
         nas_fs_description_final_close(slot);
+    }
 }
 void nas_fs_close_fd(uint64_t fd) {
     /* Linux POSIX locks are PROCESS-owned and closing even one descriptor
@@ -250,6 +284,34 @@ void nas_fs_close_fd(uint64_t fd) {
     unsigned final_slot=nas_fd_close(nas_current_task, (unsigned)fd);
     if (final_slot == NAS_OPEN_FILE_LIMIT) return;
     nas_fs_description_final_close(final_slot);
+}
+/* Linux close_range(2): first and last are inclusive, with unsigned
+ * 32-bit descriptor indices.  The process has only NAS_FD_LIMIT published
+ * FDs; UINT_MAX means "through the final possible fd", not a loop over
+ * billions of nonexistent descriptors.  Each regular close retains the
+ * existing POSIX-lock, shared-OpenFile and provider final-release semantics.
+ *
+ * Linux CLOSE_RANGE_CLOEXEC (1<<2) modifies per-FD metadata, not the
+ * shared OpenFile description.  CLOSE_RANGE_UNSHARE (1<<1) requires a new
+ * task-local Files table with independent OpenFile refs.  Until its atomic
+ * copy+detach lifecycle is implemented, reject it without side effects. */
+static uint64_t sys_close_range(uint64_t first,uint64_t last,
+                                uint64_t flags) {
+    const uint64_t UNSHARE=2ULL, CLOEXEC=4ULL;
+    if(first>UINT32_MAX || last>UINT32_MAX || first>last)
+        return (uint64_t)-EINVAL;
+    if(flags&~(UNSHARE|CLOEXEC))return (uint64_t)-EINVAL;
+    if(flags&UNSHARE)return (uint64_t)-EOPNOTSUPP;
+    if(first>=NAS_FD_LIMIT)return 0;
+    const unsigned upper=(unsigned)(last<NAS_FD_LIMIT?last:
+                                     NAS_FD_LIMIT-1U);
+    for(unsigned fd=(unsigned)first;fd<=upper;fd++) {
+        struct nas_fd_entry *entry=&TASK.fds->entries[fd];
+        if(entry->kind==FD_CLOSED)continue;
+        if(flags&CLOEXEC)entry->cloexec=1;
+        else nas_fs_close_fd(fd);
+    }
+    return 0;
 }
 static uint64_t fd_clone(uint64_t src, uint64_t dst, bool cloexec) {
     if (src >= NAS_FD_LIMIT || TASK.fds->entries[src].kind == FD_CLOSED ||
@@ -732,7 +794,7 @@ static uint64_t open_path_owned(const char *path,
         if(!rc) {
             have_node=true;
             kind=opened_node.is_dir?FD_DIR:FD_ARCHIVE;
-            if((opened_node.mode&0170000U)==0020000U) {
+            if(!path_only && (opened_node.mode&0170000U)==0020000U) {
                 /* VFS is the namespace authority; the class registry is
                  * ONLY the rdev -> live FileOps/backend owner. Resolve
                  * before publishing any process FD, while the real inode
@@ -838,6 +900,13 @@ static uint64_t open_path_owned(const char *path,
     /* POSIX/Linux: a session leader opening a real VT without O_NOCTTY
      * acquires its controlling terminal, independent of serial OpenRC. */
     if(!path_only && kind==FD_VT)nas_vt_open_session(flags);
+    /* A real session leader opening /dev/ttyS0 or /dev/console (without
+     * O_NOCTTY) claims the physical TTY just as VT and PTY opens do. The
+     * previous explicit-TIOCSCTTY-only path allowed agetty to print a
+     * login prompt but left the UART RX disabled, so no password prompt
+     * appeared after the user sent a line. */
+    if(!path_only && kind==FD_TTY)
+        nas_tty_open_session(have_node?opened_node.rdev:bootstrap.rdev,flags);
     /* Likewise posix_openpt/grantpt/unlockpt + setsid + open(pts) must
      * acquire the PTY as controlling tty without an explicit TIOCSCTTY.
      * This is the actual sshpass login sequence, not a synthetic shim. */
@@ -1187,10 +1256,23 @@ static uint16_t dpoll_tty(unsigned slot,uint16_t events) {
     return out;
 }
 static uint16_t dpoll_pipe_read(unsigned slot,uint16_t events) {
-    if(nas_pipe_poll_readable(slot))
-        return (events&0x0001U)|(nas_pipe_read_hup(slot)?0x0010U:0);
-    /* A disappeared backend must wake blocked readers to report EBADF.
-     * A normally closed writer is already readable as EOF above. */
+    if(nas_pipe_poll_readable(slot)) {
+        /* Linux PIPE/FIFO poll semantics distinguish buffered bytes from
+         * empty EOF. On an empty pipe whose final writer closed, poll
+         * reports POLLHUP ONLY, not POLLIN|POLLHUP. Eudev v3.2.14's genuine
+         * spawn_read() uses epoll on stdout/stderr: it handles EPOLLIN
+         * before EPOLLHUP. Fabricating EPOLLIN on empty EOF makes read()
+         * return 0 and skips removing the watch forever, until the
+         * 180-second udev event timeout. Buffered data + HUP must still
+         * report both bits so the consumer drains data before closure.
+         * Keep AF_UNIX stream EOF behavior independent below. */
+        const bool hup=nas_pipe_read_hup(slot);
+        const bool data=nas_pipe_read_amount(slot,1,true)>0;
+        return (data ? (events&0x0001U) : 0U) |
+               (hup ? 0x0010U : 0U);
+    }
+    /* A disappeared backend must wake blocked readers to report EBADF;
+     * final writer close on a live pipe is reported above as POLLHUP. */
     return nas_pipe_read_ready(slot)?0x0018U:0;
 }
 static uint16_t dpoll_pipe_write(unsigned slot,uint16_t events) {
@@ -1351,7 +1433,12 @@ static uint16_t dpoll_socket(unsigned slot,uint16_t events) {
     /* EOF/POLLHUP on read side; write direction may still be live. */
     if(nas_pipe_socket_read_shutdown(slot))
         return (events&1U)|0x10U|dpoll_pipe_write(slot,events);
-    return dpoll_pipe_read(slot,events) | dpoll_pipe_write(slot,events);
+    /* Linux AF_UNIX stream sockets differ from pipes at empty EOF:
+     * sockets remain POLLIN-readable (read returns zero) together with
+     * POLLHUP. Preserve socket behavior while fixing PIPE/FIFO HUP. */
+    uint16_t read_ready=dpoll_pipe_read(slot,events);
+    if(nas_pipe_read_hup(slot))read_ready|=events&0x0001U;
+    return read_ready | dpoll_pipe_write(slot,events);
 }
 static const struct nas_file_ops ops_socket={
     .read_plan=socket_read_plan,.write_plan=socket_write_plan,
@@ -1733,6 +1820,8 @@ struct nas_fs_result nas_fs_syscall(enum nas_syscall_op op,
     case NAS_SC_ppoll: FS_RESULT(nas_fs_ppoll(args[1], args[2], args[3], args[4]));
     case NAS_SC_dup: FS_RESULT(fd_duplicate(args[1], 0, false));
     case NAS_SC_dup2: FS_RESULT(fd_clone(args[1], args[2], false));
+    case NAS_SC_close_range:
+        FS_RESULT(sys_close_range(args[1],args[2],args[3]));
     case NAS_SC_close:
         if (args[1] >= 64 || TASK.fds->entries[args[1]].kind == FD_CLOSED)
             FS_RESULT((uint64_t)-EBADF);

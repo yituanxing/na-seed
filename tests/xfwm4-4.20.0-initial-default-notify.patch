@@ -1,0 +1,80 @@
+--- a/src/settings.c
++++ b/src/settings.c
+@@ -211,7 +211,7 @@
+ }
+
+ static void
+-loadXfconfData (ScreenInfo *screen_info, Settings *rc)
++loadXfconfData (ScreenInfo *screen_info, Settings *rc, gboolean initial_load)
+ {
+     gint i;
+     for (i = XPM_COLOR_SYMBOL_SIZE; rc[i].option; ++i)
+@@ -234,7 +234,25 @@
+         else
+         {
+             if (rc[i].value)
+-                xfconf_channel_set_property(screen_info->xfwm4_channel, property_name, rc[i].value);
++            {
++                /* Xfconf emits property-changed synchronously on this
++                 * channel. Our initial load already uses this default;
++                 * do not recursively reload a half-initialized screen.
++                 * Other handlers and later external updates stay live. */
++                if (initial_load)
++                {
++                    g_signal_handlers_block_by_func (screen_info->xfwm4_channel,
++                                                     G_CALLBACK (cb_xfwm4_channel_property_changed),
++                                                     screen_info);
++                }
++                xfconf_channel_set_property (screen_info->xfwm4_channel, property_name, rc[i].value);
++                if (initial_load)
++                {
++                    g_signal_handlers_unblock_by_func (screen_info->xfwm4_channel,
++                                                       G_CALLBACK (cb_xfwm4_channel_property_changed),
++                                                       screen_info);
++                }
++            }
+         }
+         g_free(property_name);
+     }
+@@ -649,8 +667,8 @@
+     return;
+ }
+
+-gboolean
+-loadSettings (ScreenInfo *screen_info)
++static gboolean
++loadSettingsInternal (ScreenInfo *screen_info, gboolean initial_load)
+ {
+     const gchar *value;
+     Settings rc[] = {
+@@ -769,7 +787,7 @@
+     TRACE ("entering");
+
+     loadRcData (screen_info, rc);
+-    loadXfconfData (screen_info, rc);
++    loadXfconfData (screen_info, rc, initial_load);
+     loadTheme (screen_info, rc);
+     update_grabs (screen_info);
+
+@@ -1008,6 +1026,12 @@
+     }
+ }
+
++gboolean
++loadSettings (ScreenInfo *screen_info)
++{
++    return loadSettingsInternal (screen_info, FALSE);
++}
++
+ static void
+ unloadSettings (ScreenInfo *screen_info)
+ {
+@@ -1101,7 +1125,7 @@
+     g_signal_connect (screen_info->shortcuts_provider, "shortcut-removed",
+                       G_CALLBACK (cb_shortcut_removed), screen_info);
+
+-    if (!loadSettings (screen_info))
++    if (!loadSettingsInternal (screen_info, TRUE))
+     {
+         return FALSE;
+     }

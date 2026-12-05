@@ -49,6 +49,22 @@ static struct nas_chrdev_node ptmx_node={.path="/dev/ptmx",.info={
 }};
 static char pts_names[NAS_PTY_LIMIT][12];
 static struct nas_chrdev_node pts_nodes[NAS_PTY_LIMIT];
+/* The sole active devpts superblock is backed by the genuine PTY class.
+ * A new master inherits its mount's gid/mode; existing slave owners retain
+ * their own mutable inode metadata until their last PTY reference closes. */
+static uint32_t devpts_gid,devpts_mode=0620U,devpts_ptmxmode=0620U;
+void nas_pty_devpts_configure(bool mounted,uint32_t gid,uint32_t mode,
+                             uint32_t ptmxmode) {
+    devpts_gid=mounted?gid:0U;
+    devpts_mode=mounted?mode:0620U;
+    devpts_ptmxmode=mounted?ptmxmode:0620U;
+    ptmx_node.info.mode=0020000U|devpts_ptmxmode;
+    for(unsigned i=0;i<NAS_PTY_LIMIT;i++) {
+        if(ptys[i] && ptys[i]->used)continue;
+        pts_nodes[i].info.gid=devpts_gid;
+        pts_nodes[i].info.mode=0020000U|devpts_mode;
+    }
+}
 _Static_assert(NAS_PTY_LIMIT<=10U,"PTY node names require two digits");
 int nas_pty_chrdev_init(void) {
     int rc=nas_chrdev_node_register(&ptmx_node);
@@ -116,8 +132,8 @@ int nas_pty_new(unsigned slot) {
         /* A reused /dev/pts/N is a NEW PTY incarnation. Never leak the
          * previous owner's chmod/chown metadata into this allocation. */
         pts_nodes[i].info.uid=0;
-        pts_nodes[i].info.gid=0;
-        pts_nodes[i].info.mode=0020620U;
+        pts_nodes[i].info.gid=devpts_gid;
+        pts_nodes[i].info.mode=0020000U|devpts_mode;
         ptys[i]=p;
         slot_device[slot]=(uint8_t)(i+1);
         slot_is_master[slot]=1;
@@ -469,6 +485,13 @@ uint64_t nas_pty_ioctl(uint64_t fd,uint64_t cmd,uint64_t arg) {
     }
     case 0x80045439ULL: /* TIOCGPTLCK */
         return master?copy_u32(arg,p->locked?1U:0U):(uint64_t)-ENOTTY;
+    case NAS_TCGETS2: {
+        struct nas_termios2 value;
+        if(!nas_termios2_snapshot(&p->termios,&value))
+            return (uint64_t)-EOPNOTSUPP;
+        return nas_user_write_bytes(arg,(const uint8_t *)&value,sizeof(value))?
+            0:(uint64_t)-EFAULT;
+    }
     case 0x5401ULL: /* TCGETS */
         return nas_user_write_bytes(arg,(const uint8_t *)&p->termios,36)
                ? 0:(uint64_t)-EFAULT;

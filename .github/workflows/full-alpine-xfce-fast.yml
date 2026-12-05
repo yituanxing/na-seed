@@ -4,17 +4,47 @@ on:
     branches:
       - experiment/alpine-xfce-fast-feedback-20261130
       - experiment/alpine-xfce-service-order-20261130
+      - experiment/alpine-lightdm-preexec-audit-20261130
   workflow_dispatch:
+    inputs:
+      xfwm_wait_observer:
+        description: Observe existing xfwm4 blocking state (no behavior change)
+        type: boolean
+        default: false
+      xfwm_compositor:
+        description: "Stock default, or an explicit xfwm diagnostic"
+        type: choice
+        options:
+          - stock
+          - "off"
+          - vblank-off
+        default: stock
 permissions:
   contents: read
 env:
   NAS_FULL_XFCE: "1"
   NAS_FAST_DESKTOP: "1"
+  NAS_DIAG_ALPINE_XFWM_WAIT: ${{ (inputs.xfwm_wait_observer == true || (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && (contains(github.event.head_commit.message, '[alpine-xfwm-wait]') || contains(github.event.head_commit.message, '[alpine-stream-wake-ab]') || contains(github.event.head_commit.message, '[alpine-xfwm-defaults-ab]') || contains(github.event.head_commit.message, '[alpine-stream-burst-ab]') || contains(github.event.head_commit.message, '[alpine-burst-compositor-ab]') || contains(github.event.head_commit.message, '[alpine-host-ui-ab]') || contains(github.event.head_commit.message, '[alpine-virgl-copy-ab]') || contains(github.event.head_commit.message, '[alpine-xfwm-source-ab]') || contains(github.event.head_commit.message, '[alpine-xfwm-source-panel]')))) && '1' || '0' }}
 concurrency:
   group: alpine-fast-xfce-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   original-alpine-xfce-fast:
+    name: Alpine x86 original Xfce (host ${{ matrix.host_display }}, compositor ${{ matrix.xfwm_compositor }}, stream ${{ matrix.stream_latency }}, burst ${{ matrix.stream_burst }}, defaults ${{ matrix.bootstrap_defaults }}, copy scanout ${{ matrix.virgl_copy }}, XFWM source ${{ matrix.xfwm_source }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # One explicit commit marker runs a same-SHA control alongside the
+        # stock lane. Ordinary pushes still run only the unmodified desktop.
+        # The burst comparison uses stock settings. A separate opt-in marker
+        # keeps the burst fixed and compares one throwaway compositor preference.
+        stream_burst: ${{ fromJSON(((github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-burst-compositor-ab]')) || ((github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-host-ui-ab]')) || ((github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-virgl-copy-ab]')) || ((github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-xfwm-source-ab]')) || (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-xfwm-source-panel]')))))) && '["1"]' || (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-stream-burst-ab]')) && '["0","1"]' || '["0"]') }}
+        bootstrap_defaults: ${{ fromJSON((github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-xfwm-defaults-ab]')) && '["0","1"]' || '["0"]') }}
+        stream_latency: ${{ fromJSON((((github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-burst-compositor-ab]')) || ((github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-host-ui-ab]')) || ((github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-virgl-copy-ab]')) || ((github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-xfwm-source-ab]')) || (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-xfwm-source-panel]')))))) || (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-stream-burst-ab]'))) && '["1"]' || (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-xfwm-defaults-ab]')) && '["1"]' || (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-stream-wake-ab]')) && '["0","1"]' || '["0"]') }}
+        virgl_copy: ${{ fromJSON((github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-virgl-copy-ab]')) && '["0","1"]' || '["0"]') }}
+        xfwm_source: ${{ fromJSON((github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-xfwm-source-panel]')) && '["fix"]' || (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-xfwm-source-ab]')) && '["vanilla","fix"]' || '["off"]') }}
+        host_display: ${{ fromJSON((github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-host-ui-ab]')) && '["sdl","gtk"]' || '["sdl"]') }}
+        xfwm_compositor: ${{ fromJSON(((github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-host-ui-ab]')) || ((github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-virgl-copy-ab]')) || ((github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-xfwm-source-ab]')) || (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-xfwm-source-panel]'))))) && '["stock"]' || (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-burst-compositor-ab]')) && '["stock","off"]' || (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-stream-burst-ab]')) && '["stock"]' || (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-xfwm-defaults-ab]')) && '["stock"]' || (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-stream-wake-ab]')) && '["stock"]' || inputs.xfwm_compositor == 'off' && '["off"]' || inputs.xfwm_compositor == 'vblank-off' && '["vblank-off"]' || (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && (contains(github.event.head_commit.message, '[alpine-xfwm-native-off-ab]') || contains(github.event.head_commit.message, '[alpine-xfwm-wait]')) && '["stock","off"]' || '["stock"]')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -25,7 +55,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends git clang lld make binutils curl \
             python3 python3-pexpect cpio xorriso qemu-system-x86 qemu-system-gui \
             ipxe-qemu ovmf dosfstools mtools e2fsprogs fdisk openssl \
-            libvirglrenderer1 libegl1 libgl1-mesa-dri libgl1 xvfb xauth x11-apps imagemagick
+            libvirglrenderer1 libegl1 libgl1-mesa-dri libgl1 libxcomposite1 xvfb xauth x11-apps x11-utils imagemagick
           rustup toolchain install nightly-2026-11-13 --profile minimal \
             --component rust-src --target x86_64-unknown-none
       - name: Restore immutable upstream-installed Alpine Xfce filesystem
@@ -37,10 +67,90 @@ jobs:
       - name: Validate the actual scripts (no ignored errors)
         run: |
           sh -n tests/full-alpine-rootfs.sh
+          sh tests/naseed-uts-release-contract.sh
+          sh tests/alpine-drm-capability-contract.sh
           sh -n tests/full-alpine-install.sh
-          python3 -m py_compile tests/full-alpine-boot.py
+          python3 -m py_compile tests/full-alpine-boot.py tests/full-alpine-x11-pixel-probe.py \
+            tests/full-alpine-xfwm-preference.py tests/full-alpine-xfce-bus-probe.py \
+            tests/full-alpine-qmp-frame.py
+          python3 tests/full-alpine-host-scanout-contract.py
+          python3 tests/full-alpine-desktop-components-contract.py
+          python3 tests/full-alpine-xfce-bus-probe-contract.py
+          python3 tests/full-alpine-xfwm-bootstrap-defaults-contract.py
+          timeout 12 python3 tests/full-alpine-stream-rtt.py
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections \
+            tests/kobject-socket-filter-contract.c -o /tmp/naseed-kobject-filter
+          /tmp/naseed-kobject-filter
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections \
+            tests/unix-bound-stream-connect-contract.c -o /tmp/naseed-unix-bound-connect
+          /tmp/naseed-unix-bound-connect
           cc -O2 -Wall -Wextra -Werror -c tests/full-alpine-siginfo-probe.c -o /tmp/alpine-siginfo-probe.o
+          cc -O2 -Wall -Wextra -Werror -c tests/full-alpine-lightdm-preexec-probe.c -o /tmp/alpine-lightdm-preexec.o
+          cc -O2 -Wall -Wextra -Werror -c tests/full-alpine-sysfs-device-probe.c -o /tmp/alpine-sysfs-device.o
+      - name: Exercise exact burst and compositor option guard
+        run: |
+          sh tests/alpine-xfwm-boot-controls-contract.sh
+      - name: Verify genuine cgroup child is detached before sysfs
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -I kernel \
+            tests/external-pseudo-shutdown-contract.c kernel/fs/cgroup_core.c kernel/fs/cgroup_task.c kernel/fs/cgroup2.c -o /tmp/naseed-external-pseudo
+          /tmp/naseed-external-pseudo
+      - name: Verify opt-in X11 RPC framing through real pipe rings
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror -I kernel tests/alpine-x11-rpc-contract.c -o /tmp/naseed-alpine-x11-rpc
+          /tmp/naseed-alpine-x11-rpc
+      - name: Check bounded connected stream wake and ordinary fairness
+        run: |
+          make NAS_DIAG_ALPINE_XFWM_WAIT=0 NAS_EXPERIMENT_READY_STREAM_LATENCY=0 build/deps/limine.h
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections \
+            -Ibuild/deps -DNAS_EXPERIMENT_READY_STREAM_LATENCY tests/sched-stream-latency-contract.c \
+            kernel/task/sched_core.c kernel/task/wait.c kernel/pipe.c kernel/fs/unix_socket.c -o /tmp/na-stream-contract
+          /tmp/na-stream-contract
+          cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections \
+            -Ibuild/deps -DNAS_EXPERIMENT_READY_STREAM_LATENCY -DNAS_EXPERIMENT_READY_STREAM_BURST \
+            tests/sched-stream-latency-contract.c kernel/task/sched_core.c kernel/task/wait.c \
+            kernel/pipe.c kernel/fs/unix_socket.c -o /tmp/na-stream-burst-contract
+          /tmp/na-stream-burst-contract
+      - name: Verify direct and exact-copy VirGL present ordering
+        run: |
+          for enabled in 0 1; do
+            flag=
+            if [ "$enabled" = 1 ]; then flag=-DNAS_EXPERIMENT_ALPINE_VIRGL_COPY_SCANOUT=1; fi
+            cc -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections \
+              -DNAS_EXPERIMENT_TGOS_GPU_OWNER=1 $flag tests/alpine-virgl-copy-scanout-contract.c -o /tmp/na-virgl-route
+            /tmp/na-virgl-route
+          done
+      - name: Validate offscreen probe against native Xorg protocol
+        run: |
+          set -euo pipefail
+          xvfb-run -a -s "-screen 0 128x96x24" python3 tests/full-alpine-x11-pixel-probe.py --offscreen | tee /tmp/naseed-offscreen-control
+          grep -F 'X11_OFFSCREEN_RESULT kind=core status=expected' /tmp/naseed-offscreen-control
+          grep -F 'X11_OFFSCREEN_RESULT kind=xrender status=expected' /tmp/naseed-offscreen-control
+          xvfb-run -a -s "-screen 0 128x96x24" python3 tests/full-alpine-x11-pixel-probe.py --client-pixmaps | tee /tmp/naseed-no-clients
+          xvfb-run -a -s "-screen 0 128x96x24" python3 tests/full-alpine-x11-pixel-probe.py --core-rtt | tee /tmp/naseed-x11-core-rtt
+          test "$(grep -Ec '^X11_CORE_RPC sample=[1-8] start_ms=[0-9]+ elapsed_us=[0-9]+$' /tmp/naseed-x11-core-rtt)" -eq 8
+          grep -F 'X11_CLIENT_PIXMAP role=thunar status=no-known-window' /tmp/naseed-no-clients
+      - name: Require a real KVM accelerator for the x86 timing comparison
+        run: |
+          test -c /dev/kvm
+          sudo chgrp "$(id -gn)" /dev/kvm
+          sudo chmod 0660 /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
       - name: Boot genuine Alpine LightDM/Xorg/Xfce with VirGL and open Thunar
+        env:
+          NAS_ALPINE_X86_ACCEL: kvm
+          NAS_ALPINE_XFCE_COMPONENTS_AUDIT: ${{ (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-xfwm-source-panel]')) && '1' || '0' }}
+          NAS_ALPINE_XFWM_SOURCE_AB: ${{ matrix.xfwm_source }}
+          NAS_ALPINE_HOST_DISPLAY: ${{ matrix.host_display }}
+          NAS_ALPINE_HOST_DISPLAY_AB: ${{ (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-host-ui-ab]')) && '1' || '0' }}
+          NAS_ALPINE_VIRGL_COPY_AB: ${{ (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-virgl-copy-ab]')) && '1' || '0' }}
+          NAS_EXPERIMENT_ALPINE_VIRGL_COPY_SCANOUT: ${{ matrix.virgl_copy }}
+          NAS_DIAG_ALPINE_HOST_SCANOUT: ${{ (((github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-host-scanout-observer]')) || (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-virgl-copy-ab]'))) || (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-host-ui-ab]'))) && '1' || '0' }}
+          NAS_ALPINE_BURST_COMPOSITOR_AB: ${{ (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-burst-compositor-ab]')) && '1' || '0' }}
+          NAS_ALPINE_XFWM_COMPOSITOR: ${{ matrix.xfwm_compositor }}
+          NAS_EXPERIMENT_READY_STREAM_LATENCY: ${{ matrix.stream_latency }}
+          NAS_EXPERIMENT_READY_STREAM_BURST: ${{ matrix.stream_burst }}
+          NAS_ALPINE_XFWM_BOOTSTRAP_DEFAULTS: ${{ matrix.bootstrap_defaults }}
         run: sh tests/full-alpine-rootfs.sh x86_64
       - name: Check whether genuine install export is available for next run
         if: always()
@@ -50,7 +160,7 @@ jobs:
             echo "available=yes" >> "$GITHUB_OUTPUT"
           fi
       - name: Save upstream-installed Alpine once for future source edits
-        if: always() && steps.alpine-root-cache.outputs.cache-hit != 'true' && steps.new-cache-file.outputs.available == 'yes'
+        if: always() && matrix.xfwm_compositor == 'stock' && matrix.stream_latency == '0' && steps.alpine-root-cache.outputs.cache-hit != 'true' && steps.new-cache-file.outputs.available == 'yes'
         uses: actions/cache/save@v4
         with:
           path: build/full-alpine-xfce/x86_64/installed-root.tar
@@ -59,10 +169,12 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: fast-original-alpine-xfce-x86
+          name: ${{ matrix.xfwm_compositor == 'stock' && 'fast-original-alpine-xfce-x86' || format('fast-alpine-xfce-x86-{0}-diagnostic', matrix.xfwm_compositor == 'off' && 'compositor-off' || matrix.xfwm_compositor) }}${{ env.NAS_DIAG_ALPINE_XFWM_WAIT == '1' && '-xfwm-wait' || '' }}${{ matrix.stream_latency == '1' && '-stream-ready' || '' }}${{ matrix.bootstrap_defaults == '1' && '-vendor-defaults-preseed' || '' }}${{ matrix.stream_burst == '1' && '-stream-burst' || '' }}${{ matrix.host_display == 'gtk' && '-host-gtk' || '' }}${{ matrix.virgl_copy == '1' && '-virgl-copy' || '' }}${{ matrix.xfwm_source != 'off' && format('-xfwm-source-{0}', matrix.xfwm_source) || '' }}${{ (github.event_name == 'push' && github.ref_name == 'experiment/alpine-lightdm-preexec-audit-20261130' && contains(github.event.head_commit.message, '[alpine-xfwm-source-panel]')) && '-components' || '' }}
           path: |
             build/full-alpine-xfce/x86_64/packages.txt
             build/full-alpine-xfce/x86_64/apk-world.txt
+            build/full-alpine-xfce/x86_64/xfwm4-build-manifest.txt
             build/full-alpine-xfce/x86_64/*-serial.log
             build/full-alpine-xfce/x86_64/*.xwd
+            build/full-alpine-xfce/x86_64/*-qmp-*.ppm
           if-no-files-found: ignore

@@ -63,6 +63,9 @@ kernel/task/user_stack.c
 kernel/task/signal.c
 kernel/lib/string.c
 kernel/fs/procfs.c
+kernel/fs/cgroup2.c
+kernel/fs/cgroup_core.c
+kernel/fs/cgroup_task.c
 kernel/fs/lookup.c
 kernel/fs/vfs.c
 kernel/fs/vfs_providers.c

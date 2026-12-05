@@ -58,6 +58,12 @@
 
 #include <string.h>
 
+/* Offsets are the Linux ext4 on-disk superblock ABI, not local padding. */
+_Static_assert(offsetof(struct ext4_sblock, checksum_seed) == 0x270,
+	       "ext4 checksum seed must occupy Linux offset 0x270");
+_Static_assert(sizeof(struct ext4_sblock) == 1024,
+	       "ext4 superblock size must remain 1024 bytes");
+
 int ext4_fs_init(struct ext4_fs *fs, struct ext4_blockdev *bdev,
 		 bool read_only)
 {
@@ -160,8 +166,8 @@ static void ext4_fs_debug_features_inc(uint32_t features_incompatible)
 		ext4_dbg(DEBUG_FS, DBG_NONE "ea_inode\n");
 	if (features_incompatible & EXT4_FINCOM_DIRDATA)
 		ext4_dbg(DEBUG_FS, DBG_NONE "dirdata\n");
-	if (features_incompatible & EXT4_FINCOM_BG_USE_META_CSUM)
-		ext4_dbg(DEBUG_FS, DBG_NONE "meta_csum\n");
+	if (features_incompatible & EXT4_FINCOM_CSUM_SEED)
+		ext4_dbg(DEBUG_FS, DBG_NONE "metadata_csum_seed\n");
 	if (features_incompatible & EXT4_FINCOM_LARGEDIR)
 		ext4_dbg(DEBUG_FS, DBG_NONE "largedir\n");
 	if (features_incompatible & EXT4_FINCOM_INLINE_DATA)
@@ -224,6 +230,12 @@ int ext4_fs_check_features(struct ext4_fs *fs, bool *read_only)
 
 	ext4_dbg(DEBUG_FS, DBG_INFO "sblock features_read_only:\n");
 	ext4_fs_debug_features_ro(ext4_get32(&fs->sb, features_read_only));
+
+	/* This flag only has a defined meaning alongside metadata_csum.
+	 * Never silently accept a malformed or misleading ext4 feature mix. */
+	if (ext4_sb_feature_incom(&fs->sb, EXT4_FINCOM_CSUM_SEED) &&
+	    !ext4_sb_feature_ro_com(&fs->sb, EXT4_FRO_COM_METADATA_CSUM))
+		return ENOTSUP;
 
 	/*Check features_incompatible*/
 	v = (ext4_get32(&fs->sb, features_incompatible) &
@@ -507,8 +519,7 @@ static uint16_t ext4_fs_bg_checksum(struct ext4_sblock *sb, uint32_t bgid,
 		bg->checksum = 0;
 
 		/* First calculate crc32 checksum against fs uuid */
-		checksum = ext4_crc32c(EXT4_CRC32_INIT, sb->uuid,
-				sizeof(sb->uuid));
+		checksum = ext4_sb_metadata_csum_seed(sb);
 		/* Then calculate crc32 checksum against bgid */
 		checksum = ext4_crc32c(checksum, &le32_bgid, sizeof(bgid));
 		/* Finally calculate crc32 checksum against block_group_desc */
@@ -669,8 +680,7 @@ static uint32_t ext4_fs_inode_checksum(struct ext4_inode_ref *inode_ref)
 		ext4_inode_set_csum(sb, inode_ref->inode, 0);
 
 		/* First calculate crc32 checksum against fs uuid */
-		checksum = ext4_crc32c(EXT4_CRC32_INIT, sb->uuid,
-				       sizeof(sb->uuid));
+		checksum = ext4_sb_metadata_csum_seed(sb);
 		/* Then calculate crc32 checksum against inode number
 		 * and inode generation */
 		checksum = ext4_crc32c(checksum, &ino_index, sizeof(ino_index));

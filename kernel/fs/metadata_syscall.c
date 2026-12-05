@@ -46,10 +46,18 @@ static void fill_bootstrap_stat(const struct nas_fs_bootstrap_info *info,
     st->size=(int64_t)info->size;
     st->blocks=(int64_t)((info->size+511U)/512U);
 }
+/* Mount identity is internal evidence associated with the opened or
+ * resolved inode, not part of the legacy stat wire structure. Filesystem
+ * device identity can be shared by multiple namespace attachments. */
+struct nas_stat_attachment {
+    uint64_t id;
+    bool root;
+};
 /* Generic inode stat comes from the filesystem lookup result, never a
  * fixed ext4-only number or an exported kernel pointer. */
 static int fill_mounted_stat(const struct nas_fs_node *node,
-                             struct nas_linux_stat *st) {
+                             struct nas_linux_stat *st,
+                             struct nas_stat_attachment *attachment) {
     if(!node || !node->filesystem || !node->ino)return -EINVAL;
     struct nas_fs_node fresh;
     int rc=nas_vfs_getattr(node,&fresh);
@@ -57,6 +65,13 @@ static int fill_mounted_stat(const struct nas_fs_node *node,
     *st=(struct nas_linux_stat){0};
     st->dev=nas_vfs_node_device(&fresh);
     if(!st->dev)return -ENODEV;
+    if(attachment) {
+        /* Statx callers request this before releasing the File/cwd/Path.
+         * The mount incarnation comes from that inode, never st_dev. */
+        rc=nas_vfs_statx_mount_identity(fresh.mount_id,fresh.ino,
+                                         &attachment->id,&attachment->root);
+        if(rc)return rc;
+    }
     st->ino=fresh.ino;st->mode=fresh.mode;
     st->rdev=fresh.rdev;
     st->nlink=fresh.nlink; /* An unlinked but open inode has zero links. */
@@ -94,8 +109,9 @@ static uint64_t write_mounted_statfs(const struct nas_fs_node *node,
     result.fsid[1]=(int32_t)(uint32_t)(device>>32);
     result.namelen=(int64_t)fs.name_max;
     result.frsize=(int64_t)fs.fragment_size;
-    result.flags=(node->mount->read_only || node->filesystem->read_only)
-        ? 1 : 0; /* Linux ST_RDONLY */
+    result.flags=fs.effective_read_only ? 1 : 0; /* Linux ST_RDONLY */
+    if(node->mount->private_restrictions&NAS_VFS_MOUNT_NOSUID)result.flags|=2; /* ST_NOSUID */
+    if(node->mount->private_restrictions&NAS_VFS_MOUNT_NODEV)result.flags|=4; /* ST_NODEV */
     return nas_user_write_bytes(destination,(const uint8_t *)&result,
                                 sizeof(result)) ? 0:(uint64_t)-EFAULT;
 }
@@ -123,7 +139,8 @@ static uint64_t sys_statfs_boot(uint64_t pathname,uint64_t address) {
  */
 /* One File-owned metadata snapshot for fstat and statx(AT_EMPTY_PATH).
  * The Linux wire encoder is syscall-specific, the identity is not. */
-static int stat_fd_snapshot(uint64_t fd,struct nas_linux_stat *out) {
+static int stat_fd_snapshot(uint64_t fd,struct nas_linux_stat *out,
+                             struct nas_stat_attachment *attachment) {
     if (fd >= NAS_FD_LIMIT || !TASK.fds->entries[fd].kind)
         return -EBADF;
     /* Any opened VFS inode, regardless of bootfs/tmpfs/procfs/ext4
@@ -131,7 +148,7 @@ static int stat_fd_snapshot(uint64_t fd,struct nas_linux_stat *out) {
      * and fstatat(path) report the same mount identity and timestamps. */
     const struct nas_open_file *opened=&nas_open_files[TASK.fds->entries[fd].slot];
     if(opened->vnode_pinned)
-        return fill_mounted_stat(&opened->vnode,out);
+        return fill_mounted_stat(&opened->vnode,out,attachment);
     if(opened->boot_identity.valid) {
         const struct nas_fs_bootstrap_info identity={
             .dev=opened->boot_identity.dev,
@@ -198,7 +215,7 @@ static int stat_fd_snapshot(uint64_t fd,struct nas_linux_stat *out) {
 /* fstat and statx share the same File identity but not their ABI structs. */
 static uint64_t sys_fstat_boot(uint64_t fd,uint64_t address) {
     struct nas_linux_stat st;
-    int rc=stat_fd_snapshot(fd,&st);
+    int rc=stat_fd_snapshot(fd,&st,NULL);
     if(rc)return (uint64_t)(int64_t)rc;
     return nas_user_write_bytes(address,(const uint8_t *)&st,sizeof(st))
            ? 0:(uint64_t)-EFAULT;
@@ -318,88 +335,101 @@ static uint64_t sys_lseek_boot(uint64_t fd, uint64_t off, uint64_t whence) {
     opened->position=base;
     return base;
 }
-/* Linux access/faccessat/faccessat2: existence and permissions are
- * checked against the actual CPIO /tmp/device namespace, not a fabricated
- * "always exists" or "always readable" response.  Our current credentials
- * are root: read/write bypass DAC bits, but execute needs at least one X bit.
- * An immutable CPIO file cannot be written even by root (EROFS).
- */
+/* Access checks use real IDs unless AT_EACCESS explicitly selects the
+ * effective IDs. Neither descriptor readability nor the opener's old
+ * credentials grant access to the inode. */
+static int access_inode_mode(uint32_t bits,uint32_t owner,uint32_t group,
+                             uint64_t mode,bool effective,bool writable) {
+    if(!bits)return -ENOENT;
+    uint32_t uid=effective ? TASK.credentials.euid : TASK.credentials.ruid;
+    uint32_t gid=effective ? TASK.credentials.egid : TASK.credentials.rgid;
+    const uint32_t kind=bits&0170000U;
+    if(uid) {
+        bool member=gid==group;
+        for(uint32_t i=0;i<TASK.credentials.group_count;i++)
+            if(TASK.credentials.groups[i]==group)member=true;
+        unsigned perm=(uid==owner) ? (bits>>6)&7U :
+                      member ? (bits>>3)&7U : bits&7U;
+        if((perm&mode)!=mode)return -EACCES;
+    }
+    /* Root may search directories, but cannot execute a non-directory
+     * inode that has no execute bit. Device/pipe access is not a write
+     * to the backing filesystem. */
+    if((mode&1ULL) && kind!=0040000U && !(bits&0111U))return -EACCES;
+    if((mode&2ULL) && !writable)return -EROFS;
+    return 0;
+}
+static int access_vnode(const struct nas_fs_node *node,uint64_t mode,
+                         bool effective) {
+    struct nas_fs_node fresh={0};
+    int rc=nas_vfs_getattr(node,&fresh);
+    if(rc)return rc;
+    uint32_t kind=fresh.mode&0170000U;
+    bool writable=nas_vfs_can_write(&fresh) || kind==0020000U ||
+                  kind==0060000U || kind==0010000U || kind==0140000U;
+    return access_inode_mode(fresh.mode,fresh.uid,fresh.gid,mode,effective,
+                             writable);
+}
+static int access_existing_fd(uint64_t dirfd,uint64_t mode,bool effective) {
+    int64_t fd=nas_linux_signed_dirfd(dirfd);
+    if(fd==-100) {
+        if(TASK.fs->cwd_pinned)
+            return access_vnode(&TASK.fs->cwd_node,mode,effective);
+        struct nas_fs_node cwd;
+        char canonical[256];
+        int rc=nas_fs_lookup_node(TASK.fs->cwd,true,&cwd,canonical);
+        return rc ? rc : access_vnode(&cwd,mode,effective);
+    }
+    if(fd<0 || (uint64_t)fd>=NAS_FD_LIMIT || !TASK.fds->entries[fd].kind)
+        return -EBADF;
+    const struct nas_open_file *opened=
+        &nas_open_files[TASK.fds->entries[fd].slot];
+    if(opened->vnode_pinned)
+        return access_vnode(&opened->vnode,mode,effective);
+    /* Only genuine bootstrap nodes carry authoritative inode metadata.
+     * Do not use the printable origin_path to reopen a different inode. */
+    if(!opened->boot_identity.valid)return -EOPNOTSUPP;
+    const uint32_t bits=opened->boot_identity.mode;
+    return access_inode_mode(bits,0,0,mode,effective,TASK.fds->entries[fd].kind!=FD_BOOTFS);
+}
 static uint64_t sys_access_path(uint64_t dirfd,uint64_t pathname,
                                 uint64_t mode,uint64_t flags) {
     const uint64_t AT_EACCESS=0x200ULL;
     const uint64_t AT_SYMLINK_NOFOLLOW=0x100ULL;
-    if((mode & ~7ULL) || (flags & ~(AT_EACCESS|AT_SYMLINK_NOFOLLOW)))
+    const uint64_t AT_EMPTY_PATH=0x1000ULL;
+    if((mode&~7ULL) ||
+       (flags&~(AT_EACCESS|AT_SYMLINK_NOFOLLOW|AT_EMPTY_PATH)))
         return (uint64_t)-EINVAL;
-    uint32_t bits=0;
-    bool writable=false;
-    bool is_dir=false;
+    bool effective=(flags&AT_EACCESS)!=0;
     struct nas_fs_path_request request;
     struct nas_vfs_path located={0};
     struct nas_fs_node node={0};
-    /* Keep the original copied pathname AND its owned root/dirfd anchors
-     * alive through both mounted lookup and the narrowly permitted
-     * bootstrap fallback. No second usercopy or lexical re-resolution. */
-    int err=nas_fs_user_path_begin(dirfd,pathname,&request);
-    if(err)return (uint64_t)(int64_t)err;
-    err=nas_fs_lookup_path_at(request.start.dentry?&request.start:NULL,
-                              request.root.dentry?&request.root:NULL,
-                              request.pathname,!(flags&AT_SYMLINK_NOFOLLOW),
-                              &located);
-    if(!err)err=nas_vfs_path_node(&located,&node);
-    if(!err && nas_current_task) {
-        /* access(2) uses REAL ids; faccessat2(AT_EACCESS) uses EFFECTIVE
-         * ids, unlike open(2) which uses fsuid/fsgid. Preserve root
-         * shortcut and supplementary groups independently. */
-        uint32_t uid=(flags&AT_EACCESS) ? TASK.credentials.euid :
-                                             TASK.credentials.ruid;
-        uint32_t gid=(flags&AT_EACCESS) ? TASK.credentials.egid :
-                                             TASK.credentials.rgid;
-        struct nas_fs_node fresh={0};
-        err=nas_vfs_getattr(&node,&fresh);
-        if(!err)node=fresh;
-        if(!err && uid) {
-            bool group=(gid==node.gid);
-            for(uint32_t i=0;i<TASK.credentials.group_count;i++)
-                if(TASK.credentials.groups[i]==node.gid)group=true;
-            unsigned perm=(uid==node.uid) ? (node.mode>>6)&7U :
-                          group ? (node.mode>>3)&7U : node.mode&7U;
-            if((perm&mode)!=mode)err=-EACCES;
-        }
+    int rc=nas_fs_user_path_begin_empty(dirfd,pathname,
+                                      (flags&AT_EMPTY_PATH)!=0,&request);
+    if(rc)return (uint64_t)(int64_t)rc;
+    if(!request.pathname[0]) {
+        nas_fs_path_end(&request);
+        return (uint64_t)(int64_t)access_existing_fd(dirfd,mode,effective);
     }
-    if(!err) {
-        bits=node.mode;
-        is_dir=node.is_dir;
-        /* devfs is a read-only NAME namespace, not a read-only device
-         * backend: access(W_OK) on a writable character inode is legal. */
-        writable=nas_vfs_can_write(&node) ||
-                 (node.mode&0170000U)==0020000U;
-        end_mounted_lookup(&request,&located);
-    } else if(err!=-ENOENT) {
-        end_mounted_lookup(&request,&located);
-        return (uint64_t)(int64_t)err;
-    }
-    /* Synthetic devices lack VFS dentries before devfs exists. Only this
-     * explicit compatibility endpoint may use the shared bootstrap bridge. */
-    if(err==-ENOENT) {
-        /* Only a failed lookup reaches this explicit bootstrap whitelist;
-         * it must reuse the SAME still-owned request/anchor. */
+    rc=nas_fs_lookup_path_at(request.start.dentry?&request.start:NULL,
+                             request.root.dentry?&request.root:NULL,
+                             request.pathname,!(flags&AT_SYMLINK_NOFOLLOW),
+                             &located);
+    if(!rc)rc=nas_vfs_path_node(&located,&node);
+    if(!rc)rc=access_vnode(&node,mode,effective);
+    else if(rc==-ENOENT) {
+        /* Only a failed name lookup reaches the pre-mount bootstrap
+         * bridge, with the same still-owned request/anchor. */
         struct nas_fs_bootstrap_info bootstrap;
         int fallback=nas_fs_bootstrap_if_absent(&request,request.pathname,
                                                 &bootstrap);
-        end_mounted_lookup(&request,&located);
-        if(fallback)return (uint64_t)-ENOENT;
-        /* Synthetic bootstrap path has no pinned inode or auditable
-         * owner. Do not give nonroot an unprotected fallback. */
-        if(nas_dac_nonroot())return (uint64_t)-EACCES;
-        bits=(uint32_t)bootstrap.mode;
-        writable=bootstrap.fd_kind!=FD_BOOTFS;
+        if(!fallback)
+            rc=nas_dac_nonroot() ? -EACCES :
+               access_inode_mode((uint32_t)bootstrap.mode,0,0,mode,
+                                 effective,bootstrap.fd_kind!=FD_BOOTFS);
     }
-    if(!bits)return (uint64_t)-ENOENT;
-    if((mode & 1ULL) && !(bits & 0111U))return (uint64_t)-EACCES;
-    if((mode & 2ULL) && !writable)return (uint64_t)-EROFS;
-    if((mode & 2ULL) && !is_dir && (bits&0170000U)==0040000U)
-        return (uint64_t)-EACCES;
-    return 0;
+    end_mounted_lookup(&request,&located);
+    return (uint64_t)(int64_t)rc;
 }
 /* A shared open-file description owns the inode across rename/unlink.
  * No tempfs-specific FD or inode lookup belongs in the Linux ABI. */
@@ -409,7 +439,21 @@ static uint64_t sys_fchmod_fd(uint64_t fd,uint64_t mode) {
     const struct nas_open_file *opened=&nas_open_files[TASK.fds->entries[fd].slot];
     if(opened->status_flags&NAS_LINUX_O_PATH)return (uint64_t)-EBADF;
     if(!opened->vnode_pinned)return (uint64_t)-EBADF;
-    return (uint64_t)(int64_t)nas_vfs_chmod(&opened->vnode,mode);
+    int rc=nas_vfs_chmod(&opened->vnode,mode);
+    if(rc==-EROFS) {
+        static unsigned ro_fd_count;
+        if(ro_fd_count++<8U) {
+            nas_print("[CHMOD WRONG MOUNT] via=fd pid=");
+            nas_dec(TASK.pid);
+            nas_print(" fd=");nas_dec(fd);
+            nas_print(" slot=");nas_dec(TASK.fds->entries[fd].slot);
+            nas_print(" fs=");
+            nas_print(opened->vnode.filesystem?
+                      opened->vnode.filesystem->name:"?");
+            nas_print("\n");
+        }
+    }
+    return (uint64_t)(int64_t)rc;
 }
 /* One inode selector for chmodat and chownat: an owned named Path, a
  * borrowed O_PATH File, or the pinned cwd. DAC and link mutation remain VFS
@@ -449,7 +493,9 @@ static int metadata_target_begin(uint64_t dirfd,uint64_t user_path,uint64_t flag
 static uint64_t sys_chmod_path(uint64_t dirfd,uint64_t filename,
                                uint64_t mode,uint64_t flags) {
     if(flags & ~(0x100ULL|0x1000ULL))return (uint64_t)-EINVAL;
-    struct nas_fs_path_request request;
+    /* AT_EMPTY_PATH targets a borrowed File without constructing any
+     * pathname request. Do not inspect an uninitialized request pointer. */
+    struct nas_fs_path_request request={0};
     struct nas_vfs_path path={0};
     struct nas_fs_node node={0};
     int rc=metadata_target_begin(dirfd,filename,flags,false,
@@ -458,6 +504,19 @@ static uint64_t sys_chmod_path(uint64_t dirfd,uint64_t filename,
     /* Named symlink nofollow cannot silently mutate its referent. */
     rc=(path.dentry && node.is_symlink && (flags&0x100ULL)) ?
        -EOPNOTSUPP : nas_vfs_chmod(&node,mode);
+    if(rc==-EROFS) {
+        static unsigned ro_path_count;
+        if(ro_path_count++<8U) {
+            nas_print("[CHMOD WRONG MOUNT] via=path pid=");
+            nas_dec(TASK.pid);
+            nas_print(" flags=");nas_dec(flags);
+            nas_print(" path=");nas_print(request.pathname?
+                                           request.pathname:"(empty)");
+            nas_print(" fs=");nas_print(node.filesystem?
+                                       node.filesystem->name:"?");
+            nas_print("\n");
+        }
+    }
     if(path.dentry)end_mounted_lookup(&request,&path);
     return (uint64_t)(int64_t)rc;
 }
@@ -540,18 +599,33 @@ static uint64_t sys_utimensat_file(uint64_t dirfd, uint64_t pathname,
 /* AT_EMPTY_PATH with AT_FDCWD reads the already-owned cwd inode. The
  * optional rootless-bootstrap spelling is consulted only if no inode is
  * pinned, identically for fstatat and statx. */
-static int stat_cwd_snapshot(struct nas_linux_stat *out) {
-    if(TASK.fs->cwd_pinned)return fill_mounted_stat(&TASK.fs->cwd_node,out);
+static int stat_cwd_snapshot(struct nas_linux_stat *out,
+                              struct nas_stat_attachment *attachment) {
+    if(TASK.fs->cwd_pinned)
+        return fill_mounted_stat(&TASK.fs->cwd_node,out,attachment);
     struct nas_fs_node cwd;
     char canonical[256];
     int rc=nas_fs_lookup_node(TASK.fs->cwd,true,&cwd,canonical);
-    return rc ? rc : fill_mounted_stat(&cwd,out);
+    return rc ? rc : fill_mounted_stat(&cwd,out,attachment);
 }
 static int stat_path_snapshot(uint64_t dirfd,uint64_t pathname,
-                              bool follow_final,struct nas_linux_stat *out) {
-    struct nas_fs_path_request request;
+                              bool follow_final,struct nas_linux_stat *out,
+                              struct nas_stat_attachment *attachment) {
     struct nas_vfs_path path={0};
     struct nas_fs_node node={0};
+    if(TASK.mount_view) {
+        /* A named stat in a retained view never searches the live default
+         * namespace or boot-only endpoints on an in-view miss. Empty-path
+         * stat (the independently held File/cwd) is dispatched separately. */
+        int rc=nas_fs_user_task_lookup_path(nas_current_task,dirfd,pathname,
+                                            follow_final,&path);
+        if(!rc)rc=nas_vfs_path_node(&path,&node);
+        if(!rc)rc=fill_mounted_stat(&node,out,attachment);
+        if(path.dentry && nas_vfs_path_put(&path))
+            nas_fail("scoped stat Path reference corrupted");
+        return rc;
+    }
+    struct nas_fs_path_request request;
     int rc=nas_fs_user_path_begin(dirfd,pathname,&request);
     if(rc)return rc;
     rc=nas_fs_lookup_path_at(request.start.dentry?&request.start:NULL,
@@ -559,7 +633,7 @@ static int stat_path_snapshot(uint64_t dirfd,uint64_t pathname,
                              request.pathname,follow_final,&path);
     if(!rc)rc=nas_vfs_path_node(&path,&node);
     if(!rc) {
-        rc=fill_mounted_stat(&node,out);
+        rc=fill_mounted_stat(&node,out,attachment);
         end_mounted_lookup(&request,&path);
         return rc;
     }
@@ -581,15 +655,17 @@ static int stat_path_snapshot(uint64_t dirfd,uint64_t pathname,
  * snapshot is the same for both stat wire formats: a pinned cwd, a held
  * File description or a normal anchored pathname. */
 static int stat_at_snapshot(uint64_t dirfd,uint64_t pathname,uint64_t flags,
-                            struct nas_linux_stat *out) {
+                            struct nas_linux_stat *out,
+                            struct nas_stat_attachment *attachment) {
+    if(attachment)*attachment=(struct nas_stat_attachment){0};
     uint8_t first;
     if(!nas_user_read_bytes(pathname,&first,1))return -EFAULT;
     if(!first && (flags&0x1000ULL)) {
         int64_t fd=nas_linux_signed_dirfd(dirfd);
-        if(fd==-100)return stat_cwd_snapshot(out);
-        return fd<0 ? -EBADF : stat_fd_snapshot((uint64_t)fd,out);
+        if(fd==-100)return stat_cwd_snapshot(out,attachment);
+        return fd<0 ? -EBADF : stat_fd_snapshot((uint64_t)fd,out,attachment);
     }
-    return stat_path_snapshot(dirfd,pathname,(flags&0x100ULL)==0,out);
+    return stat_path_snapshot(dirfd,pathname,(flags&0x100ULL)==0,out,attachment);
 }
 static uint64_t sys_fstatat_boot(uint64_t dirfd, uint64_t pathname,
                                  uint64_t statbuf, uint64_t flags) {
@@ -602,7 +678,7 @@ static uint64_t sys_fstatat_boot(uint64_t dirfd, uint64_t pathname,
     if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH))
         return (uint64_t)-EINVAL;
     struct nas_linux_stat st;
-    int rc=stat_at_snapshot(dirfd,pathname,flags,&st);
+    int rc=stat_at_snapshot(dirfd,pathname,flags,&st,NULL);
     if(rc)return (uint64_t)(int64_t)rc;
     return nas_user_write_bytes(statbuf,(const uint8_t *)&st,sizeof(st)) ?
            0:(uint64_t)-EFAULT;
@@ -619,9 +695,21 @@ static uint32_t linux_dev_minor(uint64_t dev) {
     return (uint32_t)((dev&0xffU)|((dev>>12)&~0xffULL));
 }
 static uint64_t write_linux_statx(const struct nas_linux_stat *st,
+                                  const struct nas_stat_attachment *attachment,
                                   uint64_t destination) {
     struct nas_linux_statx sx={0};
-    sx.mask=0x7ffU; /* STATX_BASIC_STATS, BTime deliberately unavailable. */
+    sx.mask=0x7ffU; /* STATX_BASIC_STATS; no fictitious birth time. */
+    /* systemd >=260 asks for STATX_ATTR_MOUNT_ROOT to distinguish real
+     * VFS mount roots. Returning zero supported-attribute bits is not
+     * equivalent to reporting 'not a mount root': xstatx_full() rejects
+     * that as EUNATCH, freezing the original systemd PID1 even though
+     * /proc, /sys and /dev are genuinely attached. */
+    if(attachment->id) {
+        sx.mask|=0x1000U; /* STATX_MNT_ID, actual VFS attachment ID. */
+        sx.mnt_id=attachment->id;
+        sx.attributes_mask|=0x2000ULL; /* STATX_ATTR_MOUNT_ROOT */
+        if(attachment->root)sx.attributes|=0x2000ULL;
+    }
     sx.blksize=(uint32_t)st->blksize;
     sx.nlink=(uint32_t)st->nlink;
     sx.uid=st->uid;sx.gid=st->gid;
@@ -654,8 +742,9 @@ static uint64_t sys_statx_boot(uint64_t dirfd, uint64_t pathname,
     if((flags&AT_STATX_SYNC_TYPE)==AT_STATX_SYNC_TYPE ||
        (mask&0x80000000ULL))return (uint64_t)-EINVAL;
     struct nas_linux_stat st;
-    int rc=stat_at_snapshot(dirfd,pathname,flags,&st);
-    return rc ? (uint64_t)(int64_t)rc : write_linux_statx(&st,statbuf);
+    struct nas_stat_attachment attachment;
+    int rc=stat_at_snapshot(dirfd,pathname,flags,&st,&attachment);
+    return rc ? (uint64_t)(int64_t)rc : write_linux_statx(&st,&attachment,statbuf);
 }
 
 /* Linux x86-64 linux_dirent64: ino64, off64, reclen16, dtype8, name[].
@@ -701,7 +790,9 @@ static uint64_t vfs_getdents64(uint64_t fd,uint64_t user,uint64_t capacity) {
     uint64_t cursor=opened->position,written=0;
     struct nas_vfs_dirent batch[8];
     while(capacity-written>=24) {
-        int count=nas_vfs_read_dir(&opened->vnode,cursor,batch,8);
+        int count=opened->vpath.view ?
+            nas_vfs_path_read_dir(&opened->vpath,cursor,batch,8) :
+            nas_vfs_read_dir(&opened->vnode,cursor,batch,8);
         if(count<0)return written?written:(uint64_t)(int64_t)count;
         if(!count)break;
         if(count>8)return written?written:(uint64_t)-EIO;

@@ -239,6 +239,30 @@ $(error M180 user filesystem IRQ broker requires NAS_ENABLE_M179_FS_IRQ=1)
 endif
 CFLAGS += -DNAS_ENABLE_M180_FS_USER_IRQ=1
 endif
+ifeq ($(NAS_EXPERIMENT_READY_STREAM_LATENCY),1)
+ifneq ($(ARCH)$(NAS_ENABLE_M191_ALPINE_ROOT),x86_641)
+$(error NAS_EXPERIMENT_READY_STREAM_LATENCY requires the x86 original Alpine kernel)
+endif
+CFLAGS += -DNAS_EXPERIMENT_READY_STREAM_LATENCY=1
+endif
+ifeq ($(NAS_EXPERIMENT_READY_STREAM_BURST),1)
+ifneq ($(NAS_EXPERIMENT_READY_STREAM_LATENCY),1)
+$(error NAS_EXPERIMENT_READY_STREAM_BURST requires NAS_EXPERIMENT_READY_STREAM_LATENCY=1)
+endif
+CFLAGS += -DNAS_EXPERIMENT_READY_STREAM_BURST=1
+endif
+ifeq ($(NAS_EXPERIMENT_ALPINE_VIRGL_COPY_SCANOUT),1)
+ifneq ($(ARCH)$(NAS_ENABLE_M191_ALPINE_ROOT)$(NAS_EXPERIMENT_TGOS_GPU_OWNER),x86_6411)
+$(error NAS_EXPERIMENT_ALPINE_VIRGL_COPY_SCANOUT requires x86 original Alpine and the original TGOS GPU owner)
+endif
+CFLAGS += -DNAS_EXPERIMENT_ALPINE_VIRGL_COPY_SCANOUT=1
+endif
+ifeq ($(NAS_DIAG_ALPINE_XFWM_WAIT),1)
+ifneq ($(ARCH)$(NAS_ENABLE_M191_ALPINE_ROOT),x86_641)
+$(error NAS_DIAG_ALPINE_XFWM_WAIT requires the x86 original Alpine kernel)
+endif
+CFLAGS += -DNAS_DIAG_ALPINE_XFWM_WAIT=1
+endif
 ifeq ($(NAS_ENABLE_M191_ALPINE_ROOT),1)
 ifneq ($(NAS_ENABLE_LWEXT4)$(NAS_ENABLE_VIRTIO_BLK),11)
 $(error M191 external Alpine root requires NAS_ENABLE_LWEXT4=1 NAS_ENABLE_VIRTIO_BLK=1)
@@ -626,11 +650,15 @@ $(OUT)/fs_unix_socket.o: kernel/fs/unix_socket.c kernel/fs/unix_socket.h kernel/
 	mkdir -p $(dir $@)
 	clang $(CFLAGS) -MMD -MP -c $< -o $@
 
-$(OUT)/fs_epoll.o: kernel/fs/epoll.c kernel/fs/epoll.h kernel/fd.h kernel/task.h
+$(OUT)/fs_epoll.o: kernel/fs/epoll.c kernel/fs/epoll.h kernel/fd.h kernel/task.h kernel/task/wait.h
 	mkdir -p $(dir $@)
 	clang $(CFLAGS) -MMD -MP -c $< -o $@
 
-$(OUT)/fs_procfs.o: kernel/fs/procfs.c kernel/fs/procfs.h kernel/task.h kernel/mm/frame.h
+$(OUT)/fs_cgroup%.o: kernel/fs/cgroup%.c
+	mkdir -p $(dir $@)
+	clang $(CFLAGS) -MMD -MP -c $< -o $@
+
+$(OUT)/fs_procfs.o: kernel/fs/procfs.c kernel/fs/procfs.h kernel/task.h kernel/mm/frame.h kernel/fs/cgroup2.h
 	mkdir -p $(dir $@)
 	clang $(CFLAGS) -MMD -MP -c $< -o $@
 
@@ -682,11 +710,11 @@ $(OUT)/fs_lookup.o: kernel/fs/lookup.c kernel/fs/lookup.h kernel/tmpfs.h kernel/
 	mkdir -p $(dir $@)
 	clang $(CFLAGS) -MMD -MP -c $< -o $@
 
-$(OUT)/fs_namespace_syscall.o: kernel/fs/namespace_syscall.c kernel/fs/namespace_syscall.h kernel/fs/syscall.h kernel/tmpfs.h
+$(OUT)/fs_namespace_syscall.o: kernel/fs/namespace_syscall.c kernel/fs/namespace_syscall.h kernel/fs/syscall.h kernel/tmpfs.h kernel/fs/cgroup2.h
 	mkdir -p $(dir $@)
 	clang $(CFLAGS) -MMD -MP -c $< -o $@
 
-$(OUT)/fs_socket_syscall.o: kernel/fs/socket_syscall.c kernel/fs/socket_syscall.h kernel/fs/unix_socket.h kernel/fs/netlink_core.h kernel/fd.h kernel/task.h
+$(OUT)/fs_socket_syscall.o: kernel/fs/socket_syscall.c kernel/fs/socket_syscall.h kernel/fs/unix_socket.h kernel/fs/netlink_core.h kernel/fd.h kernel/task.h kernel/fs/netlink_kobject.h
 	mkdir -p $(dir $@)
 	clang $(CFLAGS) -MMD -MP -c $< -o $@
 
@@ -718,7 +746,7 @@ $(OUT)/fs_memfd.o: kernel/fs/memfd.c kernel/fs/memfd.h kernel/fs/open_path.h
 	mkdir -p $(dir $@)
 	clang $(CFLAGS) -MMD -MP -c $< -o $@
 
-$(OUT)/fs_file_io.o: kernel/fs/file_io.c kernel/fs/io.h kernel/fs/file_ops.h kernel/fd.h kernel/tmpfs.h
+$(OUT)/fs_file_io.o: kernel/fs/file_io.c kernel/fs/io.h kernel/fs/file_ops.h kernel/fd.h kernel/tmpfs.h kernel/task/wait.h
 	mkdir -p $(dir $@)
 	clang $(CFLAGS) -MMD -MP -c $< -o $@
 
@@ -730,7 +758,7 @@ $(OUT)/fs_user_broker.o: kernel/fs/user_broker.c kernel/fs/user_broker.h kernel/
 	mkdir -p $(dir $@)
 	clang $(CFLAGS) -MMD -MP -c $< -o $@
 
-$(OUT)/fs_poll_syscall.o: kernel/fs/poll_syscall.c kernel/fs/io.h kernel/fs/file_ops.h kernel/task.h
+$(OUT)/fs_poll_syscall.o: kernel/fs/poll_syscall.c kernel/fs/io.h kernel/fs/file_ops.h kernel/task.h kernel/task/wait.h
 	mkdir -p $(dir $@)
 	clang $(CFLAGS) -MMD -MP -c $< -o $@
 
@@ -884,7 +912,7 @@ $(OUT)/shebang-abi.o: user/shebang-abi.S kernel/nr.h kernel/errno.h
 $(OUT)/shebang-abi: $(OUT)/shebang-abi.o user/linker.ld
 	ld.lld -m elf_x86_64 -nostdlib -static -T user/linker.ld $< -o $@
 
-$(KERNEL): $(OUT)/driver_bus.o $(OUT)/driver_irq.o $(OUT)/driver_chrdev.o $(OUT)/driver_misc.o $(OUT)/fbdev_chrdev.o $(OUT)/fbdev.o $(OUT)/fbcon.o $(OUT)/flanterm.o $(OUT)/flanterm_fb.o $(OUT)/kernel.o $(OUT)/random.o $(OUT)/chacha20.o $(OUT)/timekeeper.o $(OUT)/uts.o $(OUT)/init_main.o $(OUT)/task_exec.o $(OUT)/syscall_dispatch.o $(OUT)/task_accounting.o $(OUT)/task.o $(OUT)/task_kernel_context.o $(OUT)/task_wait_queue.o $(OUT)/task_futex_wait.o $(OUT)/task_run_state.o $(OUT)/task_blocked_completion.o $(OUT)/task_kthread.o $(OUT)/task_kthread_boot.o $(OUT)/task_k_sync.o $(OUT)/task_scheduler_service.o $(OUT)/task_sched_core.o $(OUT)/nas_mm.o $(OUT)/exception.o $(OUT)/mm_fault.o $(OUT)/task_resources.o $(OUT)/process.o $(OUT)/ptrace.o $(OUT)/session.o $(OUT)/sched.o $(OUT)/task_wait.o $(OUT)/bootfs.o $(OUT)/tmpfs.o $(OUT)/block_core.o $(OUT)/block_ramdisk.o $(OUT)/block_partition.o $(OUT)/mm_heap.o $(OUT)/tlsf.o $(OUT)/fs_tmp_namespace.o $(OUT)/fd.o $(OUT)/pipe.o $(OUT)/boot_image.o $(OUT)/arch.o $(OUT)/arch_cpu.o $(OUT)/arch_context.o $(OUT)/arch_kernel_switch.o $(OUT)/arch_timer.o $(OUT)/serial.o $(OUT)/tty.o $(OUT)/vt.o $(OUT)/pty.o $(OUT)/tty_ldisc.o $(OUT)/arch_console.o $(OUT)/frame.o $(OUT)/platform.o $(OUT)/arch_mmu.o $(OUT)/vm.o $(OUT)/anon_regions.o $(OUT)/remote_copy.o $(OUT)/usercopy.o $(OUT)/elf.o $(OUT)/elf_segments.o $(OUT)/user_stack.o $(OUT)/signal.o $(OUT)/arch_signal_frame.o $(OUT)/klib_string.o $(OUT)/arch_syscall.o $(OUT)/fs_procfs.o $(OUT)/ipc_sysv.o $(OUT)/net_device_port.o $(OUT)/fs_pidfd.o $(OUT)/fs_lookup.o $(OUT)/fs_vfs.o $(OUT)/fs_vfs_providers.o $(OUT)/fs_devfs.o $(OUT)/fs_epoll.o $(OUT)/fs_eventfd.o $(OUT)/fs_timerfd.o $(OUT)/fs_inotify.o $(OUT)/fs_unix_socket.o $(OUT)/fs_unix_record.o $(OUT)/fs_namespace_syscall.o $(OUT)/fs_socket_syscall.o $(OUT)/fs_netlink_core.o $(OUT)/fs_netlink_route.o $(OUT)/fs_netlink_filter.o $(OUT)/fs_netlink_generic.o $(OUT)/fs_netlink_kobject.o $(OUT)/fs_packet_socket.o $(OUT)/fs_memfd.o $(OUT)/fs_file_io.o $(OUT)/fs_broker.o $(OUT)/fs_user_broker.o $(OUT)/fs_poll_syscall.o $(OUT)/fs_metadata_syscall.o $(OUT)/fs_syscall.o $(LWEXT4_EXTRA) $(LITTLEFS_EXTRA) $(RAMFS_EXTRA) $(VIRTIO_X86_OBJS) $(NAS_INPUT_COMMON_OBJS) $(LWIP_X86_OBJS) $(NAS_KERNEL_LINKER)
+$(KERNEL): $(OUT)/driver_bus.o $(OUT)/driver_irq.o $(OUT)/driver_chrdev.o $(OUT)/driver_misc.o $(OUT)/fbdev_chrdev.o $(OUT)/fbdev.o $(OUT)/fbcon.o $(OUT)/flanterm.o $(OUT)/flanterm_fb.o $(OUT)/kernel.o $(OUT)/random.o $(OUT)/chacha20.o $(OUT)/timekeeper.o $(OUT)/uts.o $(OUT)/init_main.o $(OUT)/task_exec.o $(OUT)/syscall_dispatch.o $(OUT)/task_accounting.o $(OUT)/task.o $(OUT)/task_kernel_context.o $(OUT)/task_wait_queue.o $(OUT)/task_futex_wait.o $(OUT)/task_run_state.o $(OUT)/task_blocked_completion.o $(OUT)/task_kthread.o $(OUT)/task_kthread_boot.o $(OUT)/task_k_sync.o $(OUT)/task_scheduler_service.o $(OUT)/task_sched_core.o $(OUT)/nas_mm.o $(OUT)/exception.o $(OUT)/mm_fault.o $(OUT)/task_resources.o $(OUT)/process.o $(OUT)/ptrace.o $(OUT)/session.o $(OUT)/sched.o $(OUT)/task_wait.o $(OUT)/bootfs.o $(OUT)/tmpfs.o $(OUT)/block_core.o $(OUT)/block_ramdisk.o $(OUT)/block_partition.o $(OUT)/mm_heap.o $(OUT)/tlsf.o $(OUT)/fs_tmp_namespace.o $(OUT)/fd.o $(OUT)/pipe.o $(OUT)/boot_image.o $(OUT)/arch.o $(OUT)/arch_cpu.o $(OUT)/arch_context.o $(OUT)/arch_kernel_switch.o $(OUT)/arch_timer.o $(OUT)/serial.o $(OUT)/tty.o $(OUT)/vt.o $(OUT)/pty.o $(OUT)/tty_ldisc.o $(OUT)/arch_console.o $(OUT)/frame.o $(OUT)/platform.o $(OUT)/arch_mmu.o $(OUT)/vm.o $(OUT)/anon_regions.o $(OUT)/remote_copy.o $(OUT)/usercopy.o $(OUT)/elf.o $(OUT)/elf_segments.o $(OUT)/user_stack.o $(OUT)/signal.o $(OUT)/arch_signal_frame.o $(OUT)/klib_string.o $(OUT)/arch_syscall.o $(OUT)/fs_procfs.o $(OUT)/fs_cgroup2.o $(OUT)/fs_cgroup_core.o $(OUT)/fs_cgroup_task.o $(OUT)/ipc_sysv.o $(OUT)/net_device_port.o $(OUT)/fs_pidfd.o $(OUT)/fs_lookup.o $(OUT)/fs_vfs.o $(OUT)/fs_vfs_providers.o $(OUT)/fs_devfs.o $(OUT)/fs_epoll.o $(OUT)/fs_eventfd.o $(OUT)/fs_timerfd.o $(OUT)/fs_inotify.o $(OUT)/fs_unix_socket.o $(OUT)/fs_unix_record.o $(OUT)/fs_namespace_syscall.o $(OUT)/fs_socket_syscall.o $(OUT)/fs_netlink_core.o $(OUT)/fs_netlink_route.o $(OUT)/fs_netlink_filter.o $(OUT)/fs_netlink_generic.o $(OUT)/fs_netlink_kobject.o $(OUT)/fs_packet_socket.o $(OUT)/fs_memfd.o $(OUT)/fs_file_io.o $(OUT)/fs_broker.o $(OUT)/fs_user_broker.o $(OUT)/fs_poll_syscall.o $(OUT)/fs_metadata_syscall.o $(OUT)/fs_syscall.o $(LWEXT4_EXTRA) $(LITTLEFS_EXTRA) $(RAMFS_EXTRA) $(VIRTIO_X86_OBJS) $(NAS_INPUT_COMMON_OBJS) $(LWIP_X86_OBJS) $(NAS_KERNEL_LINKER)
 	ld.lld $(LDFLAGS) $(filter %.o,$^) $(TGOS_FFI_ARCHIVE) -o $@
 
 # A native Rust library is mandatory for this experiment; build errors
@@ -897,11 +925,8 @@ endif
 
 $(KERNEL): $(H0_HW_OBJS)
 
-$(BINARY_TAR):
-	mkdir -p $(dir $@)
-	curl -fL --retry 3 -o $@.tmp \
-	 https://github.com/Limine-Bootloader/Limine/releases/latest/download/limine-binary.tar.gz
-	mv $@.tmp $@
+$(BINARY_TAR): scripts/fetch-limine-binary.sh
+	sh scripts/fetch-limine-binary.sh "$(OUT)" "$@"
 
 $(BINARY_EFI): $(BINARY_TAR)
 	tar -xzf $(BINARY_TAR) -C $(OUT)/deps

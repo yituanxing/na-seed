@@ -1,0 +1,44 @@
+name: Void ARM64 Mesa EGL fast host control
+on:
+  pull_request:
+    branches:
+      - experiment/alpine-xfce-service-order-20261130
+  workflow_dispatch:
+permissions:
+  contents: read
+  pull-requests: read
+jobs:
+  arm64-egl-host-control:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install signed Void image and native ARM emulation tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends \
+            -o Acquire::Retries=5 \
+            curl xorriso squashfs-tools e2fsprogs qemu-user-static
+      - name: Restore hash-pinned official Void ARM64 ISO
+        uses: actions/cache/restore@v4
+        with:
+          path: build/void-xfce/aarch64/void-live-aarch64-musl-20250202-xfce.iso
+          key: naseed-void-aarch64-musl-20250202-xfce-v1
+      - name: Validate official Mesa EGL on standard Linux host (no NaSeed)
+        env:
+          VOID_ARM64_VENDOR_MESA_AB: '1'
+          VOID_ARM64_MESA_PREFLIGHT_ONLY: '1'
+        run: |
+          set -euo pipefail
+          bash tests/void-live-xfce-arm64.sh aarch64 2>&1 | tee arm64-egl-host-control.log
+      - name: Preserve real Mesa host-control evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: void-arm64-egl-host-control
+          path: |
+            arm64-egl-host-control.log
+            build/void-xfce/aarch64/host-egl-preflight.log
+          if-no-files-found: ignore

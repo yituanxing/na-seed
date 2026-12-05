@@ -5,6 +5,10 @@
 #include "../task.h"
 #include "../fs/broker.h"
 bool nas_task_wait_ready(const struct nas_task *task);
+#ifdef NAS_EXPERIMENT_READY_STREAM_LATENCY
+bool nas_wait_stream_slot_has_rx(unsigned slot);
+bool nas_task_wait_stream_rx_ready(const struct nas_task *task);
+#endif
 /* Per-Task interest registration, never per user-FD ownership. Tasks may
  * subscribe to multiple descriptions in a single poll/select/epoll.
  * Poll readiness is evaluated by each open-description's own callback. */

@@ -9,10 +9,12 @@ struct nas_fs_node;
 struct nas_vfs_mount;
 struct nas_posix_locks;
 /* Live positive Dentry identity: refcounted parent/name/inode, with its
- * backend mount pinned for its exact incarnation. One nas_vfs_path
- * owns one dentry reference; get/put duplicate/release it explicitly.
+ * backend mount pinned for its exact incarnation. One nas_vfs_path owns
+ * one Dentry reference and, if scoped, one mount-view reference; get/put
+ * duplicate/release both explicitly.
  * The mount field is a typed identity, not a string prefix. */
 struct nas_vfs_dentry;
+struct nas_vfs_mount_view;
 /* Linux PATH_MAX: shared syscall path copy and namei expansion limit.
  * Individual components retain NAME_MAX=255; legacy diagnostic path
  * projections may still use shorter fixed buffers without owning namei. */
@@ -21,6 +23,8 @@ struct nas_vfs_path {
     const struct nas_vfs_mount *mount;
     uint64_t mount_id;
     struct nas_vfs_dentry *dentry;
+    struct nas_vfs_mount_view *view; /* owned, NULL for live default */
+    bool file_write_lease; /* owned by the original writable open, not Path copies */
 };
 int nas_vfs_path_bind(const struct nas_fs_node *inode,
                       const char *canonical,struct nas_vfs_path *out);
@@ -42,12 +46,21 @@ void nas_vfs_notify_file_close(const struct nas_fs_node *node,bool writable);
  * Borrowed start/root remain caller-owned throughout lookup.  Rootless
  * direct-ELF boot still reports ENOENT for '/' without inventing an inode. */
 int nas_vfs_path_root(struct nas_vfs_path *out);
+/* Explicit read-only routing for held snapshots; not ambient task namei. */
+int nas_vfs_path_root_in_view(struct nas_vfs_mount_view *view,
+                             struct nas_vfs_path *out);
+int nas_vfs_path_lookup_child_in_view(struct nas_vfs_mount_view *view,
+                                    const struct nas_vfs_path *parent,
+                                    const char *name,struct nas_vfs_path *out);
 int nas_vfs_path_node(const struct nas_vfs_path *path,struct nas_fs_node *out);
 int nas_vfs_path_parent(const struct nas_vfs_path *current,
                         const struct nas_vfs_path *root_clamp,
                         struct nas_vfs_path *out);
 int nas_vfs_path_lookup_child(const struct nas_vfs_path *parent,
                               const char *name,struct nas_vfs_path *out);
+/* Check an owned Path against a root clamp by Dentry ancestry, not strings. */
+bool nas_vfs_path_beneath(const struct nas_vfs_path *path,
+                         const struct nas_vfs_path *root);
 /* Backend-owned directory metadata in kernel memory, independent of
  * Linux userspace dirent64 layout or any concrete filesystem structures. */
 struct nas_vfs_dirent {
@@ -62,9 +75,25 @@ struct nas_vfs_dirent {
 struct nas_vfs_statfs {
     uint64_t magic, block_size, blocks, free_blocks, available_blocks;
     uint64_t files, free_files, fragment_size, name_max;
+    bool effective_read_only; /* populated by VFS, never a provider hint */
+};
+enum nas_vfs_rename_invalidated {
+    NAS_VFS_RENAME_INVALIDATE_SOURCE = 1U,
+    NAS_VFS_RENAME_INVALIDATE_TARGET = 2U
 };
 struct nas_vfs_type {
     const char *name;
+    /* User-visible Linux filesystem type; keeps provider implementation
+     * names (e.g. lwext4) separate from /proc/mounts ABI (ext4). */
+    const char *linux_fstype;
+    /* Explicit immutable directory tree; cached copied namespace edges
+     * cannot be invalidated behind the VFS while a root alias exists. */
+    bool immutable_directory_tree;
+    /* For synchronous mounts only: visible mutations are fully mediated
+     * by VFS, failed operations leave visible edges unchanged, and the
+     * provider retains overwritten/unlinked pinned inodes. Allows a
+     * closed RO alias; not a capability for a blocking worker mount. */
+    bool coherent_readonly_alias_source;
     /* Human-readable source label for stable exec acceptance diagnostics;
      * does not participate in dispatch or inode ownership. */
     const char *exec_source_label;
@@ -78,6 +107,11 @@ struct nas_vfs_type {
      * i_op->get_link, NaOS vfs_inode operation). A renamed symlink keeps
      * the same content across open handles and mount aliases. */
     int (*readlink)(const struct nas_fs_node *,char target[256]);
+    /* Linux procfd is a MAGIC symlink: follow its live File-owned VFS Path,
+     * never reopen the diagnostic readlink text (which may name pipe:[N]
+     * or a renamed/unlinked inode). Normal symlinks leave this NULL. The
+     * callback transfers one independent owned Path into out on success. */
+    int (*follow_magic)(const struct nas_fs_node *,struct nas_vfs_path *);
     /* Symmetric lifetime hooks for a provider's FIRST generic VFS inode
      * lease and LAST release. devfs uses these to pin published class-node
      * storage through cached positive dentries, independent of OpenFiles. */
@@ -169,11 +203,25 @@ struct nas_vfs_type {
     int (*preallocate)(const struct nas_fs_node *,uint64_t offset,
                        uint64_t length,unsigned mode);
     int (*sync)(const struct nas_fs_node *);
+    /* Real superblock mode transition; provider must flush before RO and
+     * reject an unsafe RO->RW transition instead of simulating success. */
+    int (*remount)(const struct nas_vfs_mount *,bool read_only);
     int (*mkdir)(const struct nas_fs_node *parent,const char *name,uint64_t mode);
     int (*unlink)(const struct nas_fs_node *parent,const char *name,uint64_t flags);
+    /* On a failed provider operation, report the old edge as invalidated
+     * only when its identity cannot be verified. Keep errno and inode pins. */
+    int (*unlink_checked)(const struct nas_fs_node *parent,const char *name,
+                          uint64_t flags,bool *edge_invalidated);
     int (*rename)(const struct nas_fs_node *old_parent,const char *old_name,
                   const struct nas_fs_node *new_parent,const char *new_name,
                   uint64_t flags);
+    /* Optional, in lieu of rename. On negative errno, set a bit if an
+     * old name no longer has its pre-call inode or cannot be verified.
+     * VFS retires those exact namespace edges without dropping inode
+     * leases or publishing a successful VFS rename. */
+    int (*rename_checked)(const struct nas_fs_node *old_parent,const char *old_name,
+                          const struct nas_fs_node *new_parent,const char *new_name,
+                          uint64_t flags,unsigned *invalidated);
     int (*link)(const struct nas_fs_node *old_parent,const char *old_name,
                 const struct nas_fs_node *new_parent,const char *new_name);
     int (*symlink)(const struct nas_fs_node *parent,const char *name,
@@ -195,6 +243,12 @@ struct nas_vfs_type {
      * and a read-only view of a writable volume must not opt in. */
     bool immutable_file_data;
 };
+/* Attachment restrictions are internal until the real namespace syscall
+ * transaction supports all requested policies. Values match MS_NOSUID and
+ * MS_NODEV, not filesystem-wide superblock flags. */
+#define NAS_VFS_MOUNT_NOSUID 2U
+#define NAS_VFS_MOUNT_NODEV 4U
+#define NAS_VFS_MOUNT_PRIVATE_RESTRICTIONS (NAS_VFS_MOUNT_NOSUID|NAS_VFS_MOUNT_NODEV)
 struct nas_vfs_mount {
     /* Registration source path is BORROWED only during attach. VFS stores
      * a separate, stable superblock+mountpoint snapshot until detach. */
@@ -210,7 +264,9 @@ struct nas_vfs_mount {
      * not and must not synthesize entries for them. */
     bool allow_missing_mountpoint;
     bool permanent; /* bootstrap filesystem mounts cannot be detached */
-    bool read_only;  /* per-mount restriction */
+    bool read_only; /* legacy/provider-wide restriction */
+    bool attachment_read_only; /* VFS-owned private remount state; never a provider option */
+    uint32_t private_restrictions; /* exact private attachment only */
     /* A block callback on this mount may suspend a kernel worker until IRQ
      * completion. User Task control-plane entry must then reject concurrent
      * access while that worker is inside the filesystem provider. */
@@ -222,23 +278,102 @@ struct nas_vfs_mount {
 struct nas_vfs_mount_snapshot {
     char source[64];
     char fstype[32];
+    char root[256]; /* provider-relative attached root, never the visible pathname */
     char target[256];
-    bool read_only,permanent;
+    /* IDs describe the actual live attachment and its owned parent,
+     * not an ordinal or textual mountpoint prefix. */
+    uint64_t mount_id,parent_id,device;
+    bool read_only,permanent,super_read_only;
+    uint32_t private_restrictions;
 };
 /* ordinal is the nth LIVE attachment; success=0, end=-ENOENT.
  * All strings are copied and remain caller-owned after this returns. */
 int nas_vfs_mount_snapshot(unsigned ordinal,
                            struct nas_vfs_mount_snapshot *out);
+/* Capture current membership with one lease per real backend incarnation.
+ * The kernel owns the handle; get/put share one set of leases. NULL selects
+ * the live default. Captured membership excludes later
+ * registrations, but metadata (including provider RO) remains live. This
+ * is not a mount namespace: no syscall uses this handle for isolation. */
+int nas_vfs_mount_view_capture(struct nas_vfs_mount_view **out);
+int nas_vfs_mount_view_get(struct nas_vfs_mount_view *view);
+void nas_vfs_mount_view_put(struct nas_vfs_mount_view *view);
+/* Internal namespace mutation prerequisite, not umount(2) or a user ABI.
+ * Hide one nonpermanent structural leaf selected by an owned mount-root
+ * Path in this exact view. All owners of this view see the edit; independent
+ * views and the default registry do not. Existing Path/File owners retain
+ * their inode leases. No provider, read-only flag, or propagation is changed. */
+int nas_vfs_mount_view_hide_leaf(struct nas_vfs_mount_view *view,
+                                 const struct nas_vfs_path *root);
+/* Paired internal provider registration. A private attachment is anchored
+ * to a currently visible exact directory over an admitted underlay and
+ * retains the view until exact-id unregister. No Linux ABI is exposed. */
+int nas_vfs_mount_view_register_private(struct nas_vfs_mount_view *view,
+                const struct nas_vfs_path *target,
+                const struct nas_vfs_mount *registration,uint64_t *id);
+/* Internal nonrecursive alias of a captured immutable provider root.
+ * The receipt token must remain available for the paired private detach.
+ * No syscall may reach this narrowly scoped primitive. */
+int nas_vfs_mount_view_alias_immutable_root(struct nas_vfs_mount_view *view,
+                const struct nas_vfs_path *source,const struct nas_vfs_path *target,
+                const struct nas_vfs_mount *receipt,uint64_t *id);
+/* Same closed immutable leaf contract; selects an exact provider subtree. */
+int nas_vfs_mount_view_alias_immutable_subtree(struct nas_vfs_mount_view *view,
+                const struct nas_vfs_path *source,const struct nas_vfs_path *target,
+                const struct nas_vfs_mount *receipt,uint64_t *id);
+/* Closed RO projection of a mutable synchronous source onto an exact
+ * disjoint immutable underlay. No worker, propagation or user mount ABI. */
+int nas_vfs_mount_view_alias_mutable_readonly_subtree(struct nas_vfs_mount_view *view,
+                const struct nas_vfs_path *source,const struct nas_vfs_path *target,
+                const struct nas_vfs_mount *receipt,uint64_t *id);
+int nas_vfs_mount_view_unregister_private(struct nas_vfs_mount_view *view,
+                 const struct nas_vfs_mount *registration,uint64_t id);
+int nas_vfs_mount_view_snapshot(const struct nas_vfs_mount_view *view,
+                              unsigned ordinal,
+                              struct nas_vfs_mount_snapshot *out);
+/* Kernel-only routing over captured membership; caller owns the optional
+ * view throughout lookup. The returned inode remains a borrowed snapshot.
+ * Reads of an existing parent and fallback still use its actual provider. */
+int nas_vfs_mount_view_lookup_root(const struct nas_vfs_mount_view *view,
+                                  struct nas_fs_node *out);
+int nas_vfs_mount_view_lookup_step(const struct nas_vfs_mount_view *view,
+                                  const struct nas_fs_node *parent,
+                                  const char *absolute,const char *name,
+                                  struct nas_fs_node *out);
+/* Translate a real mounted inode's VFS attachment incarnation to Linux statx
+ * mount identity and STATX_ATTR_MOUNT_ROOT. No guessed path prefixes or
+ * matching bare inode numbers across separate superblocks. -ENOENT means
+ * unmounted bootstrap metadata has no mount relationship to advertise. */
+int nas_vfs_statx_mount_identity(uint64_t attachment,uint64_t ino,
+                                 uint64_t *mount_id,bool *is_mount_root);
+/* Remount the existing root attachment through its real provider. This
+ * changes the live superblock, not a second mount or an alias. */
+int nas_vfs_remount_root(const char *linux_fstype,bool read_only);
 /* An owned File or FS cwd context pins a mount once per owner.
  * Dup/CLONE_FS share their owner; normal fork copies the pin. */
 /* Only a leaf component, never a lexical normalization or mount walk. */
 int nas_vfs_join_child(const char *parent,const char *name,char out[256]);
+int nas_vfs_mount_root_registration(const struct nas_fs_node *node,
+                                     const struct nas_vfs_mount **out);
 int nas_vfs_unregister_mount(const struct nas_vfs_mount *mount);
 /* Runtime independent tmpfs superblocks. The VFS owns the mount tree;
  * the provider owns and reclaims the unaliased root inode. */
 int nas_vfs_mount_tmpfs(const char *target,const char *source,
                         uint32_t mode,bool read_only,uint64_t max_pages,
                         uint64_t max_inodes,bool strict_atime);
+/* The caller owns the returned nonzero receipt and must pair it with
+ * detach. A busy detach preserves the receipt and all provider ownership.
+ * A worker_io mutable underlay requires its owning filesystem worker for
+ * both operations. The owned target (and its view) must survive revalidation
+ * on that worker; passing a path string or a raw Task pointer is not enough. */
+int nas_vfs_mount_private_tmpfs(struct nas_vfs_mount_view *view,
+                 const struct nas_vfs_path *target,uint32_t mode,bool read_only,
+                 uint64_t max_pages,uint64_t max_inodes,uint64_t *receipt);
+int nas_vfs_mount_private_tmpfs_with_flags(struct nas_vfs_mount_view *view,
+                 const struct nas_vfs_path *target,uint32_t mode,bool read_only,
+                 uint64_t max_pages,uint64_t max_inodes,uint32_t restrictions,
+                 uint64_t *receipt);
+int nas_vfs_umount_private_tmpfs(uint64_t receipt);
 int nas_vfs_umount_tmpfs(const char *target);
 /* After every userspace Task has exited, unmount runtime tmpfs attachments
  * deepest-first before detaching bootstrap pseudo mounts and the ext4 root.
@@ -251,6 +386,10 @@ int nas_vfs_prepare_external_boot_root(void);
 /* Only after the final PID1 File/cwd release, detach boot-only pseudo
  * mounts so a physical root can cleanly journal-umount and FLUSH. */
 int nas_vfs_shutdown_external_root_pseudos(void);
+/* No provider calls: compares registered storage and exact backend inode
+ * incarnation, deliberately ignoring namespace attachment identity. */
+bool nas_vfs_nodes_same_backing_inode(const struct nas_fs_node *a,
+                                     const struct nas_fs_node *b);
 int nas_vfs_node_pin(const struct nas_fs_node *node);
 int nas_vfs_node_unpin(const struct nas_fs_node *node);
 /* Advisory locks are common inode/File services (Linux file_lock_context),
@@ -315,11 +454,23 @@ int64_t nas_vfs_read_at(const struct nas_fs_node *node, uint64_t offset,
 int nas_vfs_read_dir(const struct nas_fs_node *node,
                      uint64_t cursor,struct nas_vfs_dirent *entries,
                      unsigned maximum);
+int nas_vfs_path_read_dir(const struct nas_vfs_path *path,
+                          uint64_t cursor,struct nas_vfs_dirent *entries,
+                          unsigned maximum);
 int nas_vfs_chmod(const struct nas_fs_node *node, uint64_t mode);
 int nas_vfs_chown(const struct nas_fs_node *node,uint32_t uid,uint32_t gid);
 int nas_vfs_utimens(const struct nas_fs_node *node, uint64_t atime,
                     uint64_t mtime, bool set_atime, bool set_mtime);
 bool nas_vfs_can_write(const struct nas_fs_node *node);
+/* Internal private mount transition: exact visible mounted root in this view.
+ * Existing provider-wide/initial read-only policy is never modified. */
+int nas_vfs_private_mount_remount_ro(struct nas_vfs_mount_view *view,
+                                    const struct nas_vfs_path *root,bool read_only);
+/* A capable shared mapping has its own attachment writer independently of
+ * its originating File. The caller already owns an inode pin. No-op on
+ * legacy global mounts (held=false); true ownership requires one release. */
+int nas_vfs_private_writer_get(const struct nas_fs_node *node,bool *held);
+int nas_vfs_private_writer_put(const struct nas_fs_node *node);
 /* VFS owns the open inode transaction and policy, independent of Linux
  * native O_* bit positions or backend type. A successful call returns one
  * mount+inode reference that MUST be released on final File close. */
@@ -337,6 +488,17 @@ int nas_vfs_open_path_at(const struct nas_vfs_path *start,
                          const struct nas_vfs_open_options *options,
                          struct nas_fs_node *owned,
                          struct nas_vfs_path *owned_path);
+/* Kernel-only open for a captured view: the File must keep BOTH
+ * returned owners (inode pin and Path/view), and release both on final close.
+ * Inherited mounts are read-only through this interface. Scoped regular
+ * creation, writes and truncation require a private writable attachment. */
+int nas_vfs_open_path_in_view(struct nas_vfs_mount_view *view,
+                              const struct nas_vfs_path *start,
+                              const struct nas_vfs_path *root_clamp,
+                              const char *path,
+                              const struct nas_vfs_open_options *options,
+                              struct nas_fs_node *owned,
+                              struct nas_vfs_path *owned_path);
 int nas_vfs_create_child(const struct nas_vfs_path *parent,
                          const char *leaf,uint64_t mode);
 /* Atomic special-inode publication under an owned parent Path. Initially

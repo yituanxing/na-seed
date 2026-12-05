@@ -39,8 +39,8 @@ extern int nas_tgos_drm_check_original_abi(void);
 #define NAS_DRM_IOCTL_VIRTGPU_EXECBUFFER UINT32_C(0xc0406442)
 #define NAS_DRM_IOCTL_VIRTGPU_WAIT UINT32_C(0xc0086448)
 #define NAS_TGOS_MAX_RENDER_COMMAND (1024U*1024U)
-/* Bound real Mesa EXECBUFFER handles to the same TGOS per-File table. */
-#define NAS_TGOS_MAX_RENDER_BOS 64U
+/* The genuine TGOS per-File BO count is shared with GEM (drm_gem.h).
+ * BO handles 1..4096 map to distinct 16-bit low host-resource IDs. */
 #define NAS_DRM_IOCTL_VIRTGPU_RESOURCE_CREATE UINT32_C(0xc0386444)
 #define NAS_DRM_IOCTL_VIRTGPU_RESOURCE_INFO UINT32_C(0xc0106445)
 #define NAS_DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST UINT32_C(0xc02c6446)
@@ -178,9 +178,17 @@ static int drm_file_open(unsigned slot,unsigned unit) {
      * Keep one per-open-file upstream GPU context while KMS owns its master,
      * framebuffer and page-flip state independently. */
     int rc=nas_drm_kms_open(slot);
-    if(rc)return rc;
-    rc=nas_tgos_original_gpu_render_open((uint32_t)slot);
+    if(!rc)rc=nas_tgos_original_gpu_render_open((uint32_t)slot);
     if(rc)nas_drm_kms_release(slot);
+    /* A valid global File slot can be 128..255. Report actual slot and
+     * upstream errno to distinguish capacity faults from DRM UAPI bugs.
+     * Bounded trace, no fabricated successful open or GPU operation. */
+    static unsigned primary_open_trace;
+    if(primary_open_trace++<24U || rc) {
+        nas_print("[TGOS DRM PRIMARY OPEN] slot=");nas_dec(slot);
+        nas_print(" rc=");nas_dec((uint64_t)(rc<0?-rc:rc));
+        nas_print(rc?" failed\n":" pass\n");
+    }
     return rc;
 #else
     return nas_drm_kms_open(slot);
@@ -278,6 +286,10 @@ static uint64_t drm_version(uint64_t user_arg,bool is_render) {
     /* Linux virtio_gpu exposes the original driver name used by libdrm.
      * The date field is intentionally empty: no invented upstream date. */
     static const char name[]="virtio_gpu";
+    /* Linux's virtio_gpu DRM driver reports DRIVER_DATE "0" in this UAPI.
+     * Do not return an absent date for an existing driver ABI field: some
+     * original libdrm/Xorg versions treat it as a required C string. */
+    static const char driver_date[]="0";
     static const char description[]="VirtIO GPU 2D";
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
     static const char render_description[]=
@@ -292,16 +304,29 @@ static uint64_t drm_version(uint64_t user_arg,bool is_render) {
 #endif
     int rc=copy_string(version.name,version.name_len,
                        name,sizeof(name)-1U);
+    if(!rc)rc=copy_string(version.date,version.date_len,
+                          driver_date,sizeof(driver_date)-1U);
     if(!rc)rc=copy_string(version.desc,version.desc_len,desc,desc_len);
     if(rc)return (uint64_t)(int64_t)rc;
     version.major=0;
     version.minor=1;
     version.patchlevel=0;
     version.name_len=sizeof(name)-1U;
-    version.date_len=0;
+    version.date_len=sizeof(driver_date)-1U;
     version.desc_len=desc_len;
-    return nas_user_write_bytes(user_arg,(const uint8_t *)&version,
-                                sizeof(version))?0:(uint64_t)-EFAULT;
+    bool written=nas_user_write_bytes(user_arg,
+                                       (const uint8_t *)&version,sizeof(version));
+#if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
+    static unsigned version_trace;
+    if(version_trace++<20U) {
+        nas_print("[TGOS DRM VERSION] name_capacity=");
+        nas_dec(version.name_len);
+        nas_print(" name_ptr=");nas_hex(version.name);
+        nas_print(" returned=");nas_dec(written?0U:(uint64_t)EFAULT);
+        nas_print("\n");
+    }
+#endif
+    return written?0:(uint64_t)-EFAULT;
 }
 static uint64_t drm_cap(uint64_t user_arg,bool is_render) {
     struct nas_drm_get_cap cap;
@@ -326,9 +351,19 @@ static uint64_t drm_cap(uint64_t user_arg,bool is_render) {
     case 0x06U: /* DRM_CAP_TIMESTAMP_MONOTONIC */
         cap.value=1U;
         break;
+    case 0x04U: /* DRM_CAP_DUMB_PREFER_SHADOW */
+        /* Our dumb GEM is CPU RAM; every displayed KMS frame is copied
+         * through original TGOSKits VirtIO-GPU's 2D staging/flush path,
+         * NOT directly scanned out from the user's mapped dumb BO.
+         * Linux's truthful hint tells Xorg modesetting to use its native
+         * ShadowFB/damage-to-KMS path when glamor/EGL is unavailable.
+         * Original VirGL-backed images still use the GPU BO/PRIME path.
+         * The previous zero suppressed Xorg ShadowFB on AArch64 Void,
+         * leaving a black desktop despite live Xfce/Thunar processes. */
+        cap.value=is_render?0U:1U;
+        break;
     case 0x02U: /* DRM_CAP_VBLANK_HIGH_CRTC */
     case 0x03U: /* DRM_CAP_DUMB_PREFERRED_DEPTH */
-    case 0x04U: /* DRM_CAP_DUMB_PREFER_SHADOW */
     case 0x07U: /* DRM_CAP_ASYNC_PAGE_FLIP */
     case 0x10U: /* DRM_CAP_ADDFB2_MODIFIERS */
     case 0x11U: /* DRM_CAP_PAGE_FLIP_TARGET */
@@ -363,6 +398,17 @@ static uint64_t render_getparam(uint64_t arg) {
         return (uint64_t)-EFAULT;
     uint64_t original_value=0;
     int rc=nas_tgos_original_gpu_get_param(req.param,&original_value);
+    /* Trace real Mesa's VirtGPU feature negotiation without changing any
+     * returned feature bit. A failed query or missing capset can prevent
+     * GBM/DRI loading long before any render ioctl is submitted. */
+    static unsigned getparam_trace;
+    if(getparam_trace++<48U || rc) {
+        nas_print("[TGOS VIRTGPU GETPARAM] param=");
+        nas_dec(req.param);
+        nas_print(" rc=");nas_dec(rc<0?(uint64_t)(-(int64_t)rc):0U);
+        nas_print(" value=");nas_hex(original_value);
+        nas_print("\n");
+    }
     if(rc)return (uint64_t)(int64_t)rc;
     /* Match Linux's 32-bit result, including the capset-ID mask truncation. */
     uint32_t value=(uint32_t)original_value;
@@ -427,22 +473,125 @@ static uint64_t render_execbuffer(unsigned slot,uint64_t arg) {
     if((req.flags & 2U) &&
        !nas_user_prepare_write(arg,sizeof(req)))
         return (uint64_t)-EFAULT;
-    uint32_t bo_handles[NAS_TGOS_MAX_RENDER_BOS]={0};
-    if(req.num_bo_handles &&
-       !nas_user_read_bytes(req.bo_handles,(uint8_t *)bo_handles,
-                            req.num_bo_handles*sizeof(uint32_t)))
-        return (uint64_t)-EFAULT;
-    uint8_t *command=nas_heap_alloc(req.size);
+    /* The original 512-entry BO list fitted the kernel C stack, but the
+     * full Void Xfce session needs 4096 concurrent GEM handles. Allocate
+     * the bounded BO references next to the copied command bytes so a
+     * larger userspace list cannot overflow the kernel stack. The stream
+     * length is already <=1 MiB and divisible by four (BO alignment). */
+    const size_t bo_bytes=(size_t)req.num_bo_handles*sizeof(uint32_t);
+    uint8_t *command=nas_heap_alloc((size_t)req.size+bo_bytes);
     if(!command)return (uint64_t)-ENOMEM;
+    uint32_t *bo_handles=(uint32_t *)(void *)(command+req.size);
+    if(req.num_bo_handles &&
+       !nas_user_read_bytes(req.bo_handles,(uint8_t *)bo_handles,bo_bytes)) {
+        if(!nas_heap_free(command))__builtin_trap();
+        return (uint64_t)-EFAULT;
+    }
     if(!nas_user_read_bytes(req.command,command,req.size)) {
         if(!nas_heap_free(command))__builtin_trap();
         return (uint64_t)-EFAULT;
     }
+    /* Parse only the upstream VirGL command HEADER (opcode:8, object:8,
+     * payload dwords:16) to distinguish missing actual Xorg drawing from
+     * failed GPU presentation. The original command bytes are untouched and
+     * are still submitted verbatim to the original TGOSKits GPU owner.
+     * Never decode/render/modify the actual commands in NaSeed. */
+    static unsigned command_stream_audits;
+    if(command_stream_audits++<32U) {
+        unsigned count=0,clear=0,draw=0,fb_state=0,blit=0,copy=0,bad=0;
+        for(uint32_t pos=0;pos<req.size;) {
+            uint32_t header=0;
+            memcpy(&header,command+pos,sizeof(header));
+            const uint32_t words=(header>>16)+1U;
+            if(words>(req.size-pos)/4U) {bad=1;break;}
+            const unsigned op=header&255U;
+            const unsigned object=(header>>8)&255U;
+            const unsigned payload=header>>16;
+            ++count;
+            /* Original VirGL wire protocol: surface creation carries a
+             * resource ID, framebuffer binding carries SURFACE object IDs.
+             * Log these two links without modifying or executing commands.
+             * BO-list membership alone cannot establish render targets. */
+            static unsigned surface_events,fb_events,draw_events;
+            if(op==1U && object==8U && payload>=5U &&
+               surface_events++<48U) {
+                uint32_t surf=0,res=0;
+                memcpy(&surf,command+pos+4U,sizeof(surf));
+                memcpy(&res,command+pos+8U,sizeof(res));
+                nas_print("[VIRGL SURFACE RESOURCE] slot=");nas_dec(slot);
+                nas_print(" surface=");nas_hex(surf);
+                nas_print(" resource=");nas_hex(res);
+                nas_print("\n");
+            }
+            if(op==5U && payload>=2U && fb_events++<64U) {
+                uint32_t n=0,z=0,color=0;
+                memcpy(&n,command+pos+4U,sizeof(n));
+                memcpy(&z,command+pos+8U,sizeof(z));
+                if(n && payload>=3U)
+                    memcpy(&color,command+pos+12U,sizeof(color));
+                nas_print("[VIRGL FB SURFACE BIND] slot=");nas_dec(slot);
+                nas_print(" colors=");nas_dec(n);
+                nas_print(" first_surface=");nas_hex(color);
+                nas_print(" zsurface=");nas_hex(z);
+                nas_print("\n");
+            }
+            if(op==8U && payload>=2U && draw_events++<64U) {
+                uint32_t vertices=0;
+                memcpy(&vertices,command+pos+8U,sizeof(vertices));
+                nas_print("[VIRGL DRAW] slot=");nas_dec(slot);
+                nas_print(" vertices=");nas_dec(vertices);
+                nas_print("\n");
+            }
+            if(op==7U)++clear;          /* VIRGL_CCMD_CLEAR */
+            if(op==8U)++draw;           /* VIRGL_CCMD_DRAW_VBO */
+            if(op==5U)++fb_state;       /* VIRGL_CCMD_SET_FRAMEBUFFER_STATE */
+            if(op==16U)++blit;          /* VIRGL_CCMD_BLIT */
+            if(op==17U)++copy;          /* VIRGL_CCMD_RESOURCE_COPY_REGION */
+            pos+=words*4U;
+        }
+        nas_print("[TGOS VIRGL COMMAND REALITY] slot=");nas_dec(slot);
+        nas_print(" bytes=");nas_dec(req.size);
+        nas_print(" cmds=");nas_dec(count);
+        nas_print(" clear=");nas_dec(clear);
+        nas_print(" draw=");nas_dec(draw);
+        nas_print(" fb_bind=");nas_dec(fb_state);
+        nas_print(" blit=");nas_dec(blit);
+        nas_print(" copy=");nas_dec(copy);
+        nas_print(" malformed_header=");nas_dec(bad);
+        nas_print("\n");
+    }
+    /* Compute the real front-BO reference audit while the kernel-owned
+     * copied BO list is still live. It shares the command heap allocation. */
+    bool touches_kms_image=false;
+    for(uint32_t i=0;i<req.num_bo_handles;i++)
+        if(nas_drm_kms_gpu_bo_pinned(slot,bo_handles[i])) {
+            touches_kms_image=true;
+            break;
+        }
     int rc=nas_tgos_original_gpu_render_exec((uint32_t)slot,
                 command,req.size,bo_handles,req.num_bo_handles);
     if(rc)render_ioctl_reject(NAS_DRM_IOCTL_VIRTGPU_EXECBUFFER,rc);
     if(!nas_heap_free(command))__builtin_trap();
     if(rc)return (uint64_t)(int64_t)rc;
+    nas_drm_kms_note_gpu_submit(slot);
+    /* The original Mesa command stream is opaque. Do not decode or edit
+     * its VirGL opcodes. Instead audit whether its actual referenced BOs
+     * include the original source held by the KMS front framebuffer.
+     * A successful Execbuffer that never targets the front BO explains
+     * why real GPU scanout readback can remain black after Xfce starts. */
+    static uint64_t render_exec_count,front_exec_count;
+    ++render_exec_count;
+    if(touches_kms_image)++front_exec_count;
+    if(render_exec_count<=24U || (touches_kms_image && front_exec_count<=32U) ||
+       (render_exec_count%256U)==0U) {
+        nas_print("[TGOS EXEC GPU BO AUDIT] slot=");nas_dec(slot);
+        nas_print(" bytes=");nas_dec(req.size);
+        nas_print(" bos=");nas_dec(req.num_bo_handles);
+        nas_print(" kms_image_ref=");nas_dec(touches_kms_image?1U:0U);
+        nas_print(" submits=");nas_dec(render_exec_count);
+        nas_print(" kms_submits=");nas_dec(front_exec_count);
+        nas_print("\n");
+    }
     if(req.flags & 2U) {
         /* Original VirtIoGpu::wait_fence already proved QEMU completion.
          * The eventfd is an honest already-signaled pollable *compatibility*
@@ -495,6 +644,20 @@ static uint64_t render_resource_create(unsigned slot,uint64_t arg) {
         nas_print(" height=");nas_dec(req.height);
         nas_print(" bytes=");nas_dec(req.size);nas_print("\n");
         return (uint64_t)(int64_t)rc;
+    }
+    if(req.target==2U && req.width==800U && req.height==600U) {
+        static unsigned front_image_reports;
+        if(front_image_reports++<16U) {
+            nas_print("[TGOS DISPLAY-SIZED IMAGE] slot=");nas_dec(slot);
+            nas_print(" handle=");nas_dec(handle);
+            nas_print(" resource=");nas_hex(resource);
+            nas_print(" format=");nas_dec(req.format);
+            nas_print(" bind=");nas_hex(req.bind);
+            nas_print(" flags=");nas_hex(req.flags);
+            nas_print(" stride=");nas_dec(req.stride);
+            nas_print(" backing_bytes=");nas_dec(req.size);
+            nas_print("\n");
+        }
     }
     req.bo_handle=handle;
     req.res_handle=resource;
@@ -581,6 +744,13 @@ static uint64_t prime_handle_to_fd(unsigned source_slot,uint64_t user_arg) {
         nas_fs_close_fd(fds[0]);
         return (uint64_t)(int64_t)rc;
     }
+    static unsigned prime_export_reports;
+    if(prime_export_reports++<16U) {
+        nas_print("[TGOS PRIME EXPORT] source_slot=");nas_dec(source_slot);
+        nas_print(" handle=");nas_dec(req.handle);
+        nas_print(" dmabuf_slot=");nas_dec(slots[0]);
+        nas_print("\n");
+    }
     req.fd=(int32_t)fds[0];
     if(!nas_user_write_bytes(user_arg,(const uint8_t *)&req,sizeof(req))) {
         nas_fs_close_fd(fds[0]);
@@ -600,6 +770,18 @@ static uint64_t prime_fd_to_handle(unsigned target_slot,uint64_t user_arg) {
     uint32_t handle=0;
     int rc=nas_drm_gem_dmabuf_import(dmabuf_slot,target_slot,&handle);
     if(rc)return (uint64_t)(int64_t)rc;
+    static unsigned prime_import_reports;
+    if(prime_import_reports++<16U) {
+        uint32_t source_slot=0,source_handle=0;
+        int sr=nas_drm_gem_tgos_image_source(target_slot,handle,
+                                              &source_slot,&source_handle);
+        nas_print("[TGOS PRIME IMPORT] target_slot=");nas_dec(target_slot);
+        nas_print(" handle=");nas_dec(handle);
+        nas_print(" source_slot=");nas_dec(source_slot);
+        nas_print(" source_handle=");nas_dec(source_handle);
+        nas_print(" resolve_errno=");nas_dec(sr<0?(unsigned)(-sr):0U);
+        nas_print("\n");
+    }
     req.handle=handle;
     if(!nas_user_write_bytes(user_arg,(const uint8_t *)&req,sizeof(req)))
         return (uint64_t)-EFAULT;
@@ -613,12 +795,30 @@ static uint64_t render_gem_close(unsigned slot,uint64_t arg) {
     if(req.pad)return (uint64_t)-EINVAL;
     /* This File's KMS framebuffer retains the resource until RMFB (or
      * final File close). Never unref the upstream host BO mid-scanout. */
+    static uint64_t close_attempts,close_success,close_pinned;
+    ++close_attempts;
     if(nas_drm_kms_gpu_bo_pinned(slot,req.handle) ||
-       nas_drm_gem_tgos_external_pins(slot,req.handle))
+       nas_drm_gem_tgos_external_pins(slot,req.handle)) {
+        ++close_pinned;
+        if(close_pinned<=8U) {
+            nas_print("[TGOS GEM CLOSE PINNED] slot=");nas_dec(slot);
+            nas_print(" handle=");nas_dec(req.handle);nas_print("\n");
+        }
         return (uint64_t)-EBUSY;
-    return (uint64_t)(int64_t)
-        nas_tgos_original_gpu_render_resource_close((uint32_t)slot,
-                                                     req.handle);
+    }
+    int rc=nas_tgos_original_gpu_render_resource_close((uint32_t)slot,
+                                                        req.handle);
+    if(!rc)++close_success;
+    if(close_attempts<=8U || (close_attempts%128U)==0U) {
+        nas_print("[TGOS GEM CLOSE AUDIT] slot=");nas_dec(slot);
+        nas_print(" handle=");nas_dec(req.handle);
+        nas_print(" rc=");nas_dec(rc<0?(uint64_t)(-rc):0U);
+        nas_print(" requests=");nas_dec(close_attempts);
+        nas_print(" succeeded=");nas_dec(close_success);
+        nas_print(" pinned=");nas_dec(close_pinned);
+        nas_print("\n");
+    }
+    return (uint64_t)(int64_t)rc;
 }
 static uint64_t render_getcaps(uint64_t arg) {
     struct nas_drm_virtgpu_get_caps req;
@@ -633,6 +833,15 @@ static uint64_t render_getcaps(uint64_t arg) {
     size_t written=0;
     int rc=nas_tgos_original_gpu_get_caps(req.cap_set_id,req.cap_set_ver,
                                           data,req.size,&written);
+    static unsigned getcaps_trace;
+    if(getcaps_trace++<32U || rc) {
+        nas_print("[TGOS VIRTGPU GET_CAPS] id=");nas_dec(req.cap_set_id);
+        nas_print(" version=");nas_dec(req.cap_set_ver);
+        nas_print(" requested=");nas_dec(req.size);
+        nas_print(" written=");nas_dec(written);
+        nas_print(" rc=");nas_dec(rc<0?(uint64_t)(-(int64_t)rc):0U);
+        nas_print("\n");
+    }
     bool copied=!rc && written>0 && written<=req.size &&
                 nas_user_write_bytes(req.addr,data,written);
     if(!nas_heap_free(data))__builtin_trap();

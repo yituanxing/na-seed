@@ -1,0 +1,670 @@
+name: Void ARM64 official Mesa A/B on original Xfce Live
+on:
+  pull_request:
+    branches:
+      - experiment/alpine-xfce-service-order-20261130
+  workflow_dispatch:
+    inputs:
+      xfwm_wait_observer:
+        description: Observe kernel Xfwm4 waits, X11 request timing and late guest procfs
+        type: choice
+        options: ["off", "on"]
+        default: "off"
+permissions:
+  contents: read
+  pull-requests: read
+concurrency:
+  group: original-void-arm64-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  select-xfwm-lanes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    outputs:
+      lanes: ${{ steps.select.outputs.lanes }}
+    env:
+      RELATED_HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.number == 187 && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'experiment/alpine-lightdm-preexec-audit-20261130' }}
+    steps:
+      # Only read the subject of the immutable PR head; never run checked-out code here.
+      - uses: actions/checkout@v4
+        if: env.RELATED_HEAD == 'true'
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - id: select
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          MANUAL_OBSERVER: ${{ inputs.xfwm_wait_observer }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          lanes='["off"]'
+          if [[ "$MANUAL_OBSERVER" == on ]]; then
+            lanes='["on"]'
+          elif [[ "$RELATED_HEAD" == true ]]; then
+            test "$(git rev-parse HEAD)" = "$PR_HEAD"
+            subject="$(git log -1 --format=%s)"
+            # The new paired experiment is a third, disjoint mode:
+            # kernel X11 wait tracing in both legs, no late /proc snapshot.
+            body="$(git log -1 --format=%b)"
+            if [[ "$subject" == *'[void-arm-xfwm-defaults-ab]'* ]] ||
+               grep -Fxq '[void-arm-xfwm-defaults-ab]' <<< "$body"; then
+              if [[ "$subject" == *'[void-arm-xfwm-rpc]'* ]]; then
+                echo "Choose only one Void ARM XFWM experiment" >&2
+                exit 2
+              fi
+              lanes='["defaults-control","defaults-seed"]'
+            elif [[ "$subject" == *'[void-arm-xfwm-rpc]'* ]]; then
+              lanes='["off","on"]'
+            fi
+          fi
+          printf 'lanes=%s\n' "$lanes" >> "$GITHUB_OUTPUT"
+  void-arm64-vendor-rootfs:
+    needs: select-xfwm-lanes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      # Exact known-good host-QEMU control from ARM64 FULL PASS #46915993550.
+      # The previous 2x A/B at 2a7ee529 both used a custom QEMU 8.2.2
+      # GL-context backport. Restore the same Ubuntu system QEMU while
+      # keeping original guest rootfs, GPUs, screen idle A/B and all gates.
+      matrix:
+        # Earlier 4-way screen-saver/QEMU comparison on 2026-12-04
+        # independently failed all four strict GUI gates. Do not spend
+        # another ARM TCG lane on already-falsified saver hypothesis.
+        screen_idle_ab: [stock]
+        qemu_ab: [system]
+        # Establish whether the regression comes from actual input
+        # uevents or expensive rule dry-runs, NOT simply their combination.
+        # Follow-up to real kernel pipe HUP fix: exact original
+        # successful no-diagnostic control, without forced udev events
+        # or udevadm test CPU work. The original process and strict
+        # native KMS/SDL full-desktop gates are unchanged.
+        udev_diag_ab: [none]
+        # "off"/"on" keep the existing observer behavior. The separate
+        # defaults pair uses identical kernel traces and differs only in
+        # materialization of absent package defaults in one guest profile.
+        xfwm_wait_ab: ${{ fromJSON(needs.select-xfwm-lanes.outputs.lanes) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native AArch64 QEMU, cross-rootfs and GPU tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends \
+            -o Acquire::Retries=5 -o Acquire::http::Timeout=20 \
+            -o Acquire::https::Timeout=20 \
+            git clang lld make binutils curl python3 python3-pexpect cpio \
+            xorriso squashfs-tools busybox-static qemu-system-arm qemu-system-gui \
+            qemu-efi-aarch64 qemu-user-static dosfstools mtools e2fsprogs fdisk \
+            libvirglrenderer1 libegl1 libgl1-mesa-dri libgl1 \
+            xvfb xauth x11-apps x11-utils imagemagick
+          rustup toolchain install nightly-2026-11-13 --profile minimal \
+            --component rust-src --target aarch64-unknown-none
+          command -v qemu-system-aarch64
+          command -v qemu-aarch64-static
+          test -f /usr/share/AAVMF/AAVMF_CODE.fd
+      - name: Build matching upstream VirGL renderer with actionable host diagnostics
+        env:
+          # A/B: retain real context rebind but eliminate optional host GL readbacks.
+          # Diagnostic A/B: inspect REAL virglrenderer host FBO and
+          # resource readbacks. Last ARM64 guest+host screenshots stayed
+          # completely black even with Xfce/Thunar processes running.
+          # This may add overhead and does NOT relax strict pixel gates.
+          # Match the last non-instrumented ARM64 desktop FAIL control
+          # (run 47088947848); the only intentional new variable is the
+          # upstream QEMU GL context fix, not expensive GL readbacks.
+          VOID_ARM64_HOST_GL_PROBE_AB: '0'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The Ubuntu release libvirglrenderer is compiled with NDEBUG:
+          # VREND_DEBUG=cmd,khr and VIRGL_LOG_FILE alone produced no log.
+          # Build the SAME Ubuntu source package with NDEBUG disabled,
+          # preserving the original Void guest and strict KMS pixel gate.
+          cat <<'SOURCES' | sudo tee /etc/apt/sources.list.d/naseed-virgl-debug.sources
+          Types: deb-src
+          # GitHub-hosted Ubuntu runners provide an accessible regional
+          # mirror list; archive.ubuntu.com may be unreachable from AWS.
+          URIs: mirror+file:/etc/apt/apt-mirrors.txt
+          Suites: noble noble-updates
+          Components: main universe
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          SOURCES
+          sudo apt-get update -o Acquire::Retries=3
+          # Restrict packages to the dependencies actually required by
+          # upstream Meson (libdrm, epoxy, GBM, X11). Debian packaging's
+          # broad build-dep set pulls dh-exec from security.ubuntu.com,
+          # which returns 503 on GitHub's hosted runner and blocks QEMU.
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=5 \
+            meson ninja-build pkg-config libdrm-dev libepoxy-dev \
+            libgbm-dev libx11-dev libegl-dev
+          mkdir -p build/void-xfce/aarch64/virgl-debug
+          cd build/void-xfce/aarch64/virgl-debug
+          # APT's mirror+file routing on AWS runners can redirect the small
+          # Ubuntu source download to an unreachable security.ubuntu.com.
+          # Download the SAME Ubuntu original tarball from independent HTTPS
+          # mirrors; validate against the signed APT Sources SHA-256 index.
+          archive=virglrenderer_1.0.0.orig.tar.bz2
+          expected=$(apt-cache showsrc virglrenderer | awk '
+            length($1)==64 && $3=="virglrenderer_1.0.0.orig.tar.bz2" {print $1; exit}')
+          test "${#expected}" -eq 64
+          echo "VOID_VIRGL_SOURCE_SHA256=$expected"
+          fetched=0
+          for mirror in \
+            https://mirrors.edge.kernel.org/ubuntu \
+            https://mirror.math.princeton.edu/pub/ubuntu \
+            https://mirrors.mit.edu/ubuntu \
+            https://archive.ubuntu.com/ubuntu; do
+            if curl --fail --location --silent --show-error \
+                --connect-timeout 8 --max-time 25 \
+                "$mirror/pool/main/v/virglrenderer/$archive" -o "$archive.part" \
+                && echo "$expected  $archive.part" | sha256sum --check --status; then
+              mv "$archive.part" "$archive"
+              fetched=1
+              echo "VOID_VIRGL_SOURCE_VERIFIED_MIRROR=$mirror"
+              break
+            fi
+            rm -f "$archive.part"
+          done
+          test "$fetched" -eq 1
+          tar -xf "$archive"
+          src=$(find . -maxdepth 1 -type d -name 'virglrenderer-*' | sort | head -n1)
+          test -n "$src"
+          # Isolate QEMU's documented GL-context-current regression:
+          # UI SET_SCANOUT/FLUSH can switch the current OpenGL context while
+          # vrend caches the old one. Force a real rebind immediately before
+          # the NEXT genuine Mesa submit, then leave its bytes unchanged.
+          # This patches only the disposable CI host renderer. It cannot
+          # fabricate pixels, alter Void, or relax the desktop acceptance.
+          python3 - "$src/src/virglrenderer.c" <<'PY'
+          from pathlib import Path
+          import sys
+          import os
+          skip_host_gl_probe = os.environ.get("VOID_ARM64_HOST_GL_PROBE_AB") == "0"
+          source=Path(sys.argv[1])
+          data=source.read_text()
+          import re
+          # Add the context restore to the exported SUBMIT function entry
+          # itself; older upstream versions use distinct body implementations.
+          pattern=r"\bint\s+virgl_renderer_submit_cmd\s*\([^;{}]*\)\s*\{"
+          matches=list(re.finditer(pattern,data,re.S))
+          assert len(matches)==1, "virgl upstream public submit function not found"
+          m=matches[0]
+          new=("\n  /* NaSeed CI: rebind after QEMU UI context switches. */\n"
+               "  virgl_renderer_force_ctx_0();")
+          data=data[:m.end()]+new+data[m.end():]
+          # Host-only diagnostic: sample the real VirGL front texture before
+          # its existing TRANSFER_FROM_HOST_3D DMA. No synthetic pixels and
+          # no modification to the original guest or acceptance threshold.
+          transfer_pattern=r"\bint\s+virgl_renderer_transfer_read_iov\s*\([^;{}]*\)\s*\{"
+          transfer_matches=list(re.finditer(transfer_pattern,data,re.S))
+          assert len(transfer_matches)==1, "virgl host readback API not uniquely found"
+          where=transfer_matches[0].end()
+          sample=r"""
+            static unsigned naseed_probe_calls = 0;
+            /* File slot is dynamically allocated; sample the real KMS
+             * front texture irrespective of its runtime slot number. */
+            if ((handle & 0xfe00ffffu) == 0x50000001u) {
+                unsigned sequence = ++naseed_probe_calls;
+                if (sequence <= 4 || (sequence % 8u) == 0u) {
+                    unsigned checked = 0, nonblack_resources = 0;
+                    unsigned front_nonblack = 0, other_nonblack = 0;
+                    unsigned gl_errors = 0, first_gl_error = 0;
+                    unsigned emitted = 0;
+                    uint32_t base = handle & 0xffff0000u;
+                    for (uint32_t bo = 1; bo <= 192; ++bo) {
+                        uint32_t candidate = base | bo;
+                        struct virgl_renderer_resource_info info = {0};
+                        if (virgl_renderer_resource_get_info(candidate, &info) ||
+                            !info.tex_id || info.width < 64 ||
+                            info.height < 64 || info.width > 8192 ||
+                            info.height > 8192) {
+                            continue;
+                        }
+                        GLubyte pixels[64 * 64 * 4];
+                        unsigned nonblack = 0;
+                        const unsigned xs[2] = {32u, info.width / 2u};
+                        const unsigned ys[2] = {32u, info.height / 2u};
+                        for (unsigned tile = 0; tile < 2; ++tile) {
+                            glGetTextureSubImage(
+                                info.tex_id, 0,
+                                (GLint)(xs[tile] - 32u),
+                                (GLint)(ys[tile] - 32u), 0,
+                                64, 64, 1, GL_RGBA, GL_UNSIGNED_BYTE,
+                                sizeof(pixels), pixels);
+                            GLenum gl_error = glGetError();
+                            if (gl_error) {
+                                if (!first_gl_error) first_gl_error = gl_error;
+                                ++gl_errors;
+                                break;
+                            }
+                            for (unsigned k = 0; k < sizeof(pixels); k += 4)
+                                if (pixels[k] || pixels[k+1] || pixels[k+2])
+                                    ++nonblack;
+                        }
+                        ++checked;
+                        if (candidate == handle)
+                            front_nonblack = nonblack;
+                        else if (nonblack > other_nonblack)
+                            other_nonblack = nonblack;
+                        if (nonblack) {
+                            ++nonblack_resources;
+                            if (emitted++ < 12)
+                                fprintf(stderr, "NASEED_HOST_GL_COLORED seq=%u "
+                                    "resource=0x%x texture=%u size=%ux%u "
+                                    "nonblack=%u of=8192\n", sequence,
+                                    candidate, info.tex_id, info.width,
+                                    info.height, nonblack);
+                        }
+                    }
+                    fprintf(stderr, "NASEED_HOST_GL_SWEEP seq=%u "
+                        "front=0x%x checked=%u colored=%u "
+                        "front_nonblack=%u other_max_nonblack=%u "
+                        "gl_errors=%u first_gl_error=0x%x\n",
+                        sequence, handle, checked, nonblack_resources,
+                        front_nonblack, other_nonblack, gl_errors, first_gl_error);
+                    fflush(stderr);
+                }
+            }
+          """
+          if not skip_host_gl_probe:
+               data=data[:where]+sample+data[where:]
+          else:
+               print("VOID_VIRGL_HOST_GL_SWEEP_AB_DISABLED=1")
+          # IMPORTANT: Xfce may not create its many offscreen targets until
+          # after the last sampled KMS TRANSFER_FROM_HOST_3D. Sample the
+          # host-owned GL resources immediately AFTER each genuine Mesa
+          # EXECBUFFER, never only at transfer time.
+          submit_fn=re.search(
+              r"\bint\s+virgl_renderer_submit_cmd\s*\([^;{}]*\)\s*\{",data,re.S)
+          assert submit_fn, "virgl public submit function missing"
+          submit_end=data.find("\n}",submit_fn.end())
+          assert submit_end>submit_fn.end(), "virgl public submit end missing"
+          return_matches=list(re.finditer(
+              r"\breturn\s+([^;]+);",data[submit_fn.end():submit_end]))
+          assert return_matches, "virgl public submit return missing"
+          original=return_matches[-1]
+          original_expr=original.group(1).strip()
+          assert ("ctx->submit_cmd(" in original_expr or
+                  "vrend_decode_block(" in original_expr), (
+                  "unrecognized original virgl submit: "+original_expr)
+          submit_return_start=submit_fn.end()+original.start()
+          submit_return_end=submit_fn.end()+original.end()
+          probe=r"""
+            int naseed_rc = NASEED_ORIGINAL_RETURN;
+            static unsigned naseed_real_submits = 0;
+            if ((uint32_t)ctx_id >= 0x4e531000u &&
+                (uint32_t)ctx_id < 0x4e531200u) {
+                const unsigned sequence = ++naseed_real_submits;
+                if (sequence <= 40u || (sequence % 32u) == 0u) {
+                    const uint32_t slot = (uint32_t)ctx_id - 0x4e531000u;
+                    const uint32_t base = 0x50000000u | (slot << 16);
+                    unsigned live = 0, with_texture = 0, colored = 0;
+                    unsigned gl_errors = 0;
+                    for (uint32_t bo = 1; bo <= 96u; ++bo) {
+                        const uint32_t resource = base | bo;
+                        struct virgl_renderer_resource_info info = {0};
+                        int info_rc = virgl_renderer_resource_get_info(
+                            resource, &info);
+                        if (info_rc) continue;
+                        ++live;
+                        unsigned nonblack = 0;
+                        GLenum err = 0;
+                        if (info.tex_id && info.width > 0u &&
+                            info.height > 0u && info.width <= 8192u &&
+                            info.height <= 8192u) {
+                            ++with_texture;
+                            GLubyte pixels[64 * 64 * 4];
+                            const unsigned sw = info.width < 64u ? info.width : 64u;
+                            const unsigned sh = info.height < 64u ? info.height : 64u;
+                            glGetTextureSubImage(info.tex_id, 0,
+                                (GLint)((info.width - sw) / 2u),
+                                (GLint)((info.height - sh) / 2u), 0,
+                                (GLsizei)sw, (GLsizei)sh, 1,
+                                GL_RGBA, GL_UNSIGNED_BYTE,
+                                sizeof(pixels), pixels);
+                            err = glGetError();
+                            if (err) ++gl_errors;
+                            if (!err)
+                                for (unsigned i = 0; i < sw * sh * 4u; i+=4)
+                                    if (pixels[i] || pixels[i+1] || pixels[i+2])
+                                        ++nonblack;
+                        }
+                        if (nonblack) ++colored;
+                        if (bo <= 32u || nonblack) {
+                            fprintf(stderr, "NASEED_POST_SUBMIT_RESOURCE "
+                                "submit=%u resource=0x%x bo=%u tex=%u "
+                                "size=%ux%u colored=%u of=4096 gl_error=0x%x\n",
+                                sequence, resource, bo, info.tex_id,
+                                info.width, info.height, nonblack, err);
+                        }
+                    }
+                    fprintf(stderr, "NASEED_POST_SUBMIT_SUMMARY "
+                        "submit=%u decoder_rc=%d live=%u textures=%u "
+                        "colored=%u gl_errors=%u\n", sequence, naseed_rc,
+                        live, with_texture, colored, gl_errors);
+                    fflush(stderr);
+                }
+            }
+            return naseed_rc;
+          """
+          probe=probe.replace("NASEED_ORIGINAL_RETURN",original_expr)
+          if skip_host_gl_probe:
+               probe="return "+original_expr+";"
+               print("VOID_VIRGL_POST_SUBMIT_READBACK_AB_DISABLED=1")
+          data=data[:submit_return_start]+probe+data[submit_return_end:]
+          data="#include <stdio.h>\n#include <epoxy/gl.h>\n"+data
+          source.write_text(data)
+          # Diagnose actual host GPU draw-state failures, not just successful
+          # parsing of VirGL DRAW packets. This runs AFTER the real GL draw.
+          render_source=source.with_name("vrend_renderer.c")
+          render=render_source.read_text()
+          draw_pattern=r"\bint\s+vrend_draw_vbo\s*\([^;{}]*\)\s*\{"
+          draws=list(re.finditer(draw_pattern,render,re.S))
+          assert len(draws)==1, "virgl host draw implementation not found"
+          function_end=render.find("\n}\n",draws[0].end())
+          assert function_end!=-1
+          insertion=render.rfind("return 0;",draws[0].end(),function_end)
+          assert insertion!=-1 and function_end-insertion<300, (
+              "virgl draw function exit changed; refusing unsafe patch")
+          diag=r"""
+             static unsigned naseed_post_draw = 0;
+             unsigned ns_frame = ++naseed_post_draw;
+             /*
+              * Evidence gap in ARM64 black-screen CI:
+              * the first 32 and every 16th draw are already inspected,
+              * but an unsampled front-image draw could be missed. Count
+              * EVERY actual GL draw targeting the KMS front texture.
+              * Original Xorg binds its one 800x600 VirGL BO as texture 4;
+              * verify this identity against the independent
+              * NASEED_POST_SUBMIT_RESOURCE ... bo=1 tex=4 log.
+              * This is host-only read-only inspection, never substitutes
+              * pixels, changes the selected BO, or weakens visual PASS.
+              */
+             {
+                 GLint ns_fb = 0, ns_type = 0, ns_name = 0;
+                 glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &ns_fb);
+                 if (ns_fb &&
+                     glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) ==
+                         GL_FRAMEBUFFER_COMPLETE) {
+                     glGetFramebufferAttachmentParameteriv(
+                         GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                         GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &ns_type);
+                     if (ns_type == GL_TEXTURE)
+                         glGetFramebufferAttachmentParameteriv(
+                             GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                             GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &ns_name);
+                 }
+                 if (ns_type == GL_TEXTURE && ns_name == 4) {
+                     static unsigned ns_front_draws = 0;
+                     ++ns_front_draws;
+                     if (ns_front_draws <= 12u ||
+                         (ns_front_draws % 32u) == 0u) {
+                         GLint ns_program = 0, ns_scissor[4] = {0};
+                         glGetIntegerv(GL_CURRENT_PROGRAM, &ns_program);
+                         glGetIntegerv(GL_SCISSOR_BOX, ns_scissor);
+                         fprintf(stderr,
+                             "NASEED_FRONT_TEXTURE_DRAW count=%u seq=%u "
+                             "fbo=%d texture=%d program=%d "
+                             "scissor=%d,%d,%d,%d\n",
+                             ns_front_draws, ns_frame, ns_fb, ns_name,
+                             ns_program, ns_scissor[0], ns_scissor[1],
+                             ns_scissor[2], ns_scissor[3]);
+                         fflush(stderr);
+                     }
+                 }
+             }
+             if (ns_frame <= 32u || (ns_frame % 16u) == 0u) {
+                GLint draw_fb = 0, current_program = 0;
+                GLint viewport[4] = {0}, scissor[4] = {0};
+                GLint attachment_name = 0, attachment_type = 0, draw_buffer = 0;
+                GLboolean writemask[4] = {0, 0, 0, 0};
+                glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fb);
+                glGetIntegerv(GL_CURRENT_PROGRAM, &current_program);
+                glGetIntegerv(GL_VIEWPORT, viewport);
+                glGetIntegerv(GL_SCISSOR_BOX, scissor);
+                glGetIntegerv(GL_DRAW_BUFFER0, &draw_buffer);
+                glGetBooleanv(GL_COLOR_WRITEMASK, writemask);
+                GLboolean scissor_on = glIsEnabled(GL_SCISSOR_TEST);
+                GLboolean raster_discard = glIsEnabled(GL_RASTERIZER_DISCARD);
+                GLenum fb_status = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
+                if (draw_fb && fb_status == GL_FRAMEBUFFER_COMPLETE) {
+                    glGetFramebufferAttachmentParameteriv(
+                        GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                        GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &attachment_type);
+                    glGetFramebufferAttachmentParameteriv(
+                        GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                        GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &attachment_name);
+                }
+                GLenum err = glGetError();
+                unsigned colored = 0;
+                GLenum read_err = 0;
+                /* Read an actual FBO attachment, not an unrelated cached BO.
+                 * Diagnostic is read-only; never substitute colors for pixels. */
+                if (attachment_type == GL_TEXTURE && attachment_name &&
+                    viewport[2] >= 1 && viewport[3] >= 1) {
+                    GLubyte pixel[4]={0};
+                    glGetTextureSubImage((GLuint)attachment_name, 0,
+                        (GLint)(viewport[2]/2),
+                        (GLint)(viewport[3]/2), 0,
+                        1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE,
+                        sizeof(pixel), pixel);
+                    read_err=glGetError();
+                    if (!read_err && (pixel[0] || pixel[1] || pixel[2]))
+                        colored=1;
+                }
+                fprintf(stderr,
+                    "NASEED_HOST_DRAW_ATTACHMENT count=%u "
+                    "fbo=%d attachment_type=0x%x attachment_name=%d "
+                    "draw_buffer=0x%x program=%d fb_status=0x%x "
+                    "gl_error=0x%x read_error=0x%x center_nonblack=%u "
+                    "writemask=%u,%u,%u,%u raster_discard=%u "
+                    "viewport=%d,%d,%d,%d scissor_on=%u "
+                    "scissor=%d,%d,%d,%d\n",
+                    ns_frame,draw_fb,attachment_type,attachment_name,
+                    draw_buffer,current_program,fb_status,err,read_err,colored,
+                    (unsigned)writemask[0],(unsigned)writemask[1],
+                    (unsigned)writemask[2],(unsigned)writemask[3],
+                    (unsigned)raster_discard,
+                    viewport[0],viewport[1],viewport[2],viewport[3],
+                    (unsigned)scissor_on,
+                    scissor[0],scissor[1],scissor[2],scissor[3]);
+                fflush(stderr);
+             }
+          """
+          if skip_host_gl_probe:
+               diag=""
+               print("VOID_VIRGL_POST_DRAW_GL_READBACK_AB_DISABLED=1")
+          render=render[:insertion]+diag+render[insertion:]
+          render_source.write_text("#include <stdio.h>\n"+render)
+          print(f"VOID_VIRGL_HOST_DRAW_STATE_DIAGNOSTIC_PATCHED={int(not skip_host_gl_probe)}")
+          print(f"VOID_VIRGL_HOST_GL_PIXEL_DIAGNOSTIC_PATCHED={int(not skip_host_gl_probe)}")
+          PY
+          meson setup "$src/_naseed_debug" "$src" --buildtype=debug -Db_ndebug=false -Dprefix=/usr/local
+          meson compile -C "$src/_naseed_debug" -j 2
+          sudo meson install -C "$src/_naseed_debug"
+          sudo ldconfig
+          # Fail at build time if the exact diagnostics were not actually
+          # linked into QEMU's LD_LIBRARY_PATH-selected upstream renderer.
+          lib=/usr/local/lib/x86_64-linux-gnu/libvirglrenderer.so.1
+          if [ "${VOID_ARM64_HOST_GL_PROBE_AB:-1}" = 0 ]; then
+            # Verify that both experimental GL-readback code paths were omitted.
+            ! strings "$lib" | grep -F NASEED_HOST_DRAW_ATTACHMENT >/dev/null
+            ! strings "$lib" | grep -F NASEED_POST_SUBMIT_SUMMARY >/dev/null
+            echo VOID_VIRGL_HOST_GL_READBACK_AB_DISABLED=1
+          else
+            strings "$lib" | grep -F NASEED_HOST_DRAW_ATTACHMENT >/dev/null
+            strings "$lib" | grep -F NASEED_POST_SUBMIT_SUMMARY >/dev/null
+            echo VOID_VIRGL_POST_DRAW_AND_SUBMIT_PROBES_LINKED=1
+          fi
+          # QEMU may dlopen the virglrenderer library from its GPU module,
+          # so ldd of the main executable cannot prove the dependency.
+          # Verify the installed debug .so and pin its lookup at runtime.
+          test -f /usr/local/lib/x86_64-linux-gnu/libvirglrenderer.so.1
+          echo VOID_VIRGL_DEBUG_BINARY_INSTALLED
+          readlink -f /usr/local/lib/x86_64-linux-gnu/libvirglrenderer.so.1
+          echo 'LD_LIBRARY_PATH=/usr/local/lib/x86_64-linux-gnu' >> "$GITHUB_ENV"
+      - name: Build QEMU 8.2.2 with upstream post-display VirGL context fix
+        if: ${{ matrix.qemu_ab == 'backport' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends \
+            meson ninja-build pkg-config libglib2.0-dev libpixman-1-dev \
+            libfdt-dev libsdl2-dev libepoxy-dev libvirglrenderer-dev \
+            libgbm-dev libdrm-dev libslirp-dev zlib1g-dev
+          bash -n tests/qemu-8.2.2-virgl-context-backport.sh
+          bash tests/qemu-8.2.2-virgl-context-backport.sh
+          # Stop immediately on build/linkage failure instead of spending
+          # ~15 minutes on an unpatched emulator.
+          command -v qemu-system-aarch64
+          test -x build/void-xfce/aarch64/qemu-context-backport/bin/qemu-system-aarch64
+          echo VOID_QEMU_PRECISE_UPSTREAM_AB_READY=1
+      - name: Restore compiled original TGOS Rust dependencies
+        id: rust-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            build/tgos-rust-target
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: naseed-void-arm64-rust-nightly20261113-tgos0e790714-v1
+      - name: Restore checksum-pinned unmodified Void ARM64 Xfce ISO
+        id: void-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: build/void-xfce/aarch64/void-live-aarch64-musl-20250202-xfce.iso
+          key: naseed-void-aarch64-musl-20250202-xfce-v1
+      - name: Validate original ARM64 staging and strict visual observer
+        run: |
+          set -euo pipefail
+          bash -n tests/void-live-xfce-arm64.sh
+          sh -n tests/void-desktop-observer.sh
+          python3 -m py_compile tests/void-live-xfce-arm64-boot.py tests/full-alpine-xfwm-bootstrap-defaults.py
+          python3 tests/full-alpine-xfwm-bootstrap-defaults-contract.py
+          python3 tests/void-xfwm-bootstrap-defaults-contract.py
+          cc -std=c11 -Wall -Wextra -Werror -DNAS_DIAG_VOID_XFWM_WAIT=1 \
+            tests/void-xfwm-futex-diag-contract.c kernel/task/futex_wait.c kernel/task/wait_queue.c \
+            -o /tmp/naseed-void-xfwm-futex-contract
+          /tmp/naseed-void-xfwm-futex-contract
+          git diff --check
+      - name: Boot publisher-built Void ARM64 Xfce on real NaSeed and VirtIO-MMIO VirGL
+        id: real-void-arm64
+        env:
+          VOID_DIAGNOSTIC_ISOLATE_SERVICE_STORM: '0'
+          VOID_ARM64_VENDOR_MESA_AB: '1'
+          # A/B root-cause verification, not a pristine-publisher baseline.
+          # Controlled vblank=off baseline. The following independent switch
+          # disables compositing only in a disposable ARM64 diagnostic rootfs.
+          # Keep the original xfwm4 binary and strict GPU gates intact.
+          VOID_ARM64_XFWM_VBLANK_AB: 'off'
+          # Explicit compositor ON control against the two previous OFF runs
+          # 46812986204 and 46813023095, to avoid an ambiguous inherited
+          # xfwm4 setting. Keep vblank=off, no ptrace, lightweight observer,
+          # two TCG CPUs and the strict original real-screen gate unchanged.
+          VOID_ARM64_XFWM_COMPOSITOR_AB: 'on'
+          # Isolate optional ptrace-stop overhead in the existing single-vCPU TCG guest.
+          VOID_ARM64_NO_PTRACE_AB: '1'
+          # This lane observes the real failure; preserve original kernel
+          # defaults, guest settings and X11/SDL gates in the off control.
+          NAS_DIAG_VOID_XFWM_WAIT: ${{ (matrix.xfwm_wait_ab == 'on' || startsWith(matrix.xfwm_wait_ab, 'defaults-')) && '1' || '0' }}
+          VOID_ARM64_WM_STALL_SNAPSHOT_AB: ${{ matrix.xfwm_wait_ab == 'on' && '1' || '0' }}
+          VOID_ARM64_XFWM_DEFAULTS_AB: ${{ matrix.xfwm_wait_ab == 'defaults-control' && 'control' || matrix.xfwm_wait_ab == 'defaults-seed' && 'seed' || 'off' }}
+          # Controlled incremental A/B: drop only optional EGL and deep-X11 diagnostics.
+          VOID_ARM64_LIGHT_OBSERVER_AB: '1'
+          # Reproduce the proven single-vCPU ARM64 strict desktop PASS
+          # (run 46794215442). NaSeed ARM64 currently routes the generic
+          # timer/GIC to its boot CPU only, so a second QEMU vCPU is not a
+          # supported guest SMP optimization. Isolate SMP as the sole changed
+          # variable against explicit compositor ON run 46822862972.
+          VOID_ARM64_TCG_SMP_AB: '1'
+          # Diagnostic only: preserve strict 120s PASS cutoff and record late recovery as FAILURE.
+          VOID_ARM64_DIAG_LATE_VISUAL: '1'
+          # Restore the known FULL_DESKTOP_PASS control (run 46915993550):
+          # it used REAL_INPUT_AB=0. The failing comparison 46916026001
+          # and 47074600708 both injected HMP virtio-mouse events every
+          # 45 seconds, yet never reached the second KMS-front BO submit.
+          # A/B isolate the input-injection path, not the real desktop;
+          # preserve original saver, compositor, strict pixels and rootfs.
+          VOID_ARM64_REAL_INPUT_AB: '0'
+          # Controlled original-vs-inhibited screensaver experiment.
+          # This setting only writes Xfconf user preferences in one
+          # disposable lane; DPMS and every PASS gate remain identical.
+          VOID_ARM64_SCREEN_IDLE_AB: ${{ matrix.screen_idle_ab }}
+          # No synthetic input and no expensive udev worker replay in
+          # the exact upstream software/renderer acceptance baseline.
+          VOID_ARM64_UDEV_REPLAY_AB: '0'
+          VOID_ARM64_UDEV_DIAG_AB: ${{ matrix.udev_diag_ab }}
+          # Event-driven and read-only root X11 MapNotify/CreateNotify timeline.
+          # No ptrace/polling, no desktop or strict pixel gate relaxation.
+          VOID_ARM64_X11_EVENT_TRACE_AB: '1'
+          VIRGL_LOG_FILE: ${{ github.workspace }}/build/void-xfce/aarch64/virgl-host.log
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p build/void-xfce/aarch64
+          # Reject a secretly inherited compiled QEMU: this lane MUST
+          # use the same stock distro binary as the actual ARM64 PASS.
+          case "${{ matrix.qemu_ab }}" in
+            system)
+              test "$(command -v qemu-system-aarch64)" = /usr/bin/qemu-system-aarch64
+              echo VOID_ARM64_QEMU_CONTROL=ubuntu-system
+              ;;
+            backport)
+              test "$(command -v qemu-system-aarch64)" = "$PWD/build/void-xfce/aarch64/qemu-context-backport/bin/qemu-system-aarch64"
+              echo VOID_ARM64_QEMU_CONTROL=upstream-backport
+              ;;
+            *)
+              echo VOID_ARM64_QEMU_CONTROL_INVALID >&2
+              exit 2
+              ;;
+          esac
+          qemu-system-aarch64 --version
+          bash tests/void-live-xfce-arm64.sh aarch64 2>&1 | tee build/void-xfce/aarch64/ci.log
+      - name: Preserve compiled TGOS dependencies
+        if: always() && matrix.xfwm_wait_ab == 'off' && steps.rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            build/tgos-rust-target
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: naseed-void-arm64-rust-nightly20261113-tgos0e790714-v1
+      - name: Verify pristine official ARM64 ISO before caching
+        id: verified-iso
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd build/void-xfce/aarch64
+          iso=void-live-aarch64-musl-20250202-xfce.iso
+          expected=a40556aa54416ef5f31ecd0666ec64e6634620a9473e540e6b3d276237ad8634
+          if test -s "$iso" && test -s sha256sum.txt; then
+            upstream=$(awk -v n="$iso" '$1=="SHA256" && $2=="("n")" && $3=="=" {print $4}' sha256sum.txt)
+            actual=$(sha256sum "$iso" | awk '{print $1}')
+            if test "$upstream" = "$expected" && test "$actual" = "$expected"; then
+              echo 'valid=yes' >> "$GITHUB_OUTPUT"
+            fi
+          fi
+      - name: Cache only verified original Void ISO
+        if: always() && matrix.xfwm_wait_ab == 'off' && steps.void-cache.outputs.cache-hit != 'true' && steps.verified-iso.outputs.valid == 'yes'
+        uses: actions/cache/save@v4
+        with:
+          path: build/void-xfce/aarch64/void-live-aarch64-musl-20250202-xfce.iso
+          key: naseed-void-aarch64-musl-20250202-xfce-v1
+      - name: Preserve genuine ARM64 guest and GPU visual evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: actual-void-xfce-arm64-${{ matrix.screen_idle_ab }}-${{ matrix.qemu_ab }}-${{ matrix.udev_diag_ab }}${{ matrix.xfwm_wait_ab == 'on' && '-wm-wait-diag' || startsWith(matrix.xfwm_wait_ab, 'defaults-') && format('-xfwm-{0}', matrix.xfwm_wait_ab) || '' }}
+          path: |
+            build/void-xfce/aarch64/void-serial.log
+            build/void-xfce/aarch64/ci.log
+            build/void-xfce/aarch64/virgl-host.log
+            build/void-xfce/aarch64/*.xwd
+            build/void-xfce/aarch64/*.ppm
+            build/void-xfce/aarch64/sha256sum.txt
+          if-no-files-found: ignore

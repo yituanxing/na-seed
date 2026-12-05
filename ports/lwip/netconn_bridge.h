@@ -3,15 +3,18 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "../../kernel/fd.h"
 
 /* Netconn never runs on a user syscall C stack: submissions copy kernel
  * buffers, the sole native worker executes upstream lwIP API calls, and the
  * caller observes completion later through its owned File description.
  * This module deliberately contains no FD table or Linux sockaddr parser. */
-/* Exactly one async bridge identity per system-wide OpenFile slot;
- * all ids/accept leases already store slot in uint16_t, so 256 is safe.
- * The C bridge asserts equality with NAS_OPEN_FILE_LIMIT at compile time. */
-#define NAS_LWIP_BRIDGE_SLOTS 256U
+/* Exactly one async bridge identity per system-wide OpenFile slot.
+ * Native bridge IDs and accept leases already use uint16_t slot identity;
+ * derive bridge coverage from the File owner itself, never hardcode a
+ * second 512-entry domain that breaks when the actual File table grows.
+ * The C bridge retains its compile-time identity assertion. */
+#define NAS_LWIP_BRIDGE_SLOTS NAS_OPEN_FILE_LIMIT
 #define NAS_LWIP_BRIDGE_ACTIVE_LIMIT 32U /* matches lwIP MEMP_NUM_NETCONN */
 #define NAS_LWIP_BRIDGE_QUEUE 8U /* bounded native work queue, not socket count */
 #define NAS_LWIP_BRIDGE_DATA 512U

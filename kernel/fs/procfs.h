@@ -2,8 +2,8 @@
 #define NASEED_FS_PROCFS_H
 #include <stdint.h>
 #include <stdbool.h>
-/* Kernel Task/VM statistics exposed through a read-only, volatile namespace.
- * No private FD table or program-name special cases. */
+/* Kernel Task/VM statistics in a volatile namespace, with only the
+ * standard privileged hostname sysctl writable. */
 enum nas_proc_kind {
     NAS_PROC_NONE=0, NAS_PROC_ROOT, NAS_PROC_PID_DIR,
     NAS_PROC_MEMINFO, NAS_PROC_UPTIME, NAS_PROC_VERSION, NAS_PROC_CPUINFO,
@@ -22,7 +22,10 @@ enum nas_proc_kind {
     NAS_PROC_SYSVIPC_SEM, NAS_PROC_SYSVIPC_MSG,
     NAS_PROC_NET_DIR, NAS_PROC_NET_RESOLV, NAS_PROC_NET_DEV,
     NAS_PROC_NET_STAT_DIR, NAS_PROC_NET_STAT_RT_CACHE,
-    NAS_PROC_NET_STAT_NASEED_LINK
+    NAS_PROC_NET_STAT_NASEED_LINK,
+    /* Append only: numeric procfs inode identifiers must not shift. */
+    NAS_PROC_CMDLINE, NAS_PROC_DEVICES, NAS_PROC_PARTITIONS,
+    NAS_PROC_NET_UNIX, NAS_PROC_PID_CGROUP, NAS_PROC_PID_MOUNTINFO
 };
 /* pid identifies the actual TID for task/<tid>; tgid records the
  * parent process directory. The same node is owned by the shared FD.
@@ -48,4 +51,6 @@ bool nas_proc_child(struct nas_proc_node directory,unsigned index,
                     char name[32],struct nas_proc_node *node);
 int64_t nas_proc_read(struct nas_proc_node node,uint64_t offset,
                       uint8_t *output,unsigned size);
+int64_t nas_proc_write(struct nas_proc_node node,uint64_t offset,
+                       const uint8_t *source,uint64_t length);
 #endif
