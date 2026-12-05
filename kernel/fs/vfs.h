@@ -82,6 +82,9 @@ struct nas_vfs_type {
     /* User-visible Linux filesystem type; keeps provider implementation
      * names (e.g. lwext4) separate from /proc/mounts ABI (ext4). */
     const char *linux_fstype;
+    /* Explicit immutable directory tree; cached copied namespace edges
+     * cannot be invalidated behind the VFS while a root alias exists. */
+    bool immutable_directory_tree;
     /* Human-readable source label for stable exec acceptance diagnostics;
      * does not participate in dispatch or inode ownership. */
     const char *exec_source_label;
@@ -287,6 +290,12 @@ int nas_vfs_mount_view_hide_leaf(struct nas_vfs_mount_view *view,
 int nas_vfs_mount_view_register_private(struct nas_vfs_mount_view *view,
                 const struct nas_vfs_path *target,
                 const struct nas_vfs_mount *registration,uint64_t *id);
+/* Internal nonrecursive alias of a captured immutable provider root.
+ * The receipt token must remain available for the paired private detach.
+ * No syscall may reach this narrowly scoped primitive. */
+int nas_vfs_mount_view_alias_immutable_root(struct nas_vfs_mount_view *view,
+                const struct nas_vfs_path *source,const struct nas_vfs_path *target,
+                const struct nas_vfs_mount *receipt,uint64_t *id);
 int nas_vfs_mount_view_unregister_private(struct nas_vfs_mount_view *view,
                  const struct nas_vfs_mount *registration,uint64_t id);
 int nas_vfs_mount_view_snapshot(const struct nas_vfs_mount_view *view,

@@ -78,6 +78,13 @@ case "$virgl_copy:$virgl_copy_ab" in
          { echo "VirGL copy A/B needs identical stock unseeded Alpine and SDL host" >&2; exit 2; } ;;
     *) echo "invalid or unmarked Alpine VirGL scanout route" >&2; exit 2 ;;
 esac
+xfwm_source_ab=${NAS_ALPINE_XFWM_SOURCE_AB:-off}
+case "$xfwm_source_ab" in
+    off) ;;
+    vanilla|fix) test "$xfwm_wait:$stream_latency:$stream_burst:$bootstrap_defaults:$xfwm_compositor:$host_display:$host_display_ab:$burst_compositor_ab:$virgl_copy_ab" = 1:1:1:0:stock:sdl:0:0:0 ||
+         { echo "XFWM source A/B needs identical unseeded x86 KVM Alpine and original SDL/VirGL" >&2; exit 2; } ;;
+    *) echo "invalid Alpine XFWM source comparison" >&2; exit 2 ;;
+esac
 # Host-only preflight of the exact conditional path before extraction or boot.
 # CI never sets this variable in the boot step.
 if [ "${NAS_ALPINE_XFWM_CONTROLS_ONLY:-0}" = 1 ]; then
@@ -125,6 +132,36 @@ fi
 sudo rm -rf "$root"
 mkdir -p "$root"
 sudo tar --numeric-owner -xf "$work/installed-root.tar" -C "$root"
+if [ "$xfwm_source_ab" != off ]; then
+    # Only in this disposable root, after verifying vendor package identity.
+    # Candidate jobs never modify the cached APK-installed export.
+    # Ask this image's APK client, not a host parser for one DB format.
+    xfwm_vendor_package=$(sudo chroot "$root" /sbin/apk --no-network info -v |
+        grep -E '^xfwm4-[0-9]')
+    xfwm_vendor_arch=$(sudo chroot "$root" /sbin/apk --print-arch)
+    xfwm_vendor_record="$xfwm_vendor_package $xfwm_vendor_arch"
+    test "$xfwm_vendor_record" = 'xfwm4-4.20.0-r1 x86_64'
+    exe="$root/usr/bin/xfwm4"
+    test -f "$exe" && test ! -L "$exe" && test -x "$exe"
+    vendor_sha=$(sudo sha256sum "$exe" | cut -d ' ' -f 1)
+    vendor_interp=$(LC_ALL=C readelf -lW "$exe" | sed -n 's/.*Requesting program interpreter: \(.*\)\]/\1/p')
+    test "$vendor_interp" = /lib/ld-musl-x86_64.so.1
+    candidate="$work/xfwm4-candidate-$xfwm_source_ab"
+    sh tests/build-alpine-xfwm-candidate.sh "$xfwm_source_ab" "$candidate"
+    test -s "$candidate/xfwm4" && test -s "$candidate/xfwm4-build-manifest.txt"
+    test ! -L "$candidate/xfwm4" && test ! -L "$candidate/xfwm4-build-manifest.txt"
+    candidate_interp=$(LC_ALL=C readelf -lW "$candidate/xfwm4" | sed -n 's/.*Requesting program interpreter: \(.*\)\]/\1/p')
+    test "$candidate_interp" = "$vendor_interp"
+    LC_ALL=C readelf -hW "$candidate/xfwm4" | grep 'Machine:.*X86-64'
+    candidate_sha=$(sha256sum "$candidate/xfwm4" | cut -d ' ' -f 1)
+    test "$candidate_sha" != "$vendor_sha"
+    cp "$candidate/xfwm4-build-manifest.txt" "$work/xfwm4-build-manifest.txt"
+    printf 'ALPINE_XFWM_SOURCE_AB mode=%s vendor=%s vendor_sha=%s candidate_sha=%s\n' \
+        "$xfwm_source_ab" "$xfwm_vendor_record" "$vendor_sha" "$candidate_sha" | tee -a "$work/xfwm4-build-manifest.txt"
+    sudo install -o root -g root -m 0755 "$candidate/xfwm4" "$exe"
+    test "$(sudo sha256sum "$exe" | cut -d ' ' -f 1)" = "$candidate_sha"
+    export NAS_ALPINE_XFWM_STAGED_SHA="$candidate_sha"
+fi
 if [ "$bootstrap_defaults" = 1 ]; then
     # Touch only the extracted profile, not the vendor image or shortcuts.
     sudo python3 tests/full-alpine-xfwm-bootstrap-defaults.py "$root"
@@ -357,7 +394,9 @@ for phase in install reboot; do
     if LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
       xvfb-run -a -s "-screen 0 1280x800x24 +extension GLX" \
       env NAS_ENABLE_M253_PROBE=1 python3 tests/full-alpine-boot.py "$arch" "$work" "$phase"; then
-        if [ "$virgl_copy" = 1 ]; then
+        if [ "$xfwm_source_ab" != off ]; then
+            echo "DIAGNOSTIC PASS: $arch $phase Alpine rebuilt XFWM $xfwm_source_ab"
+        elif [ "$virgl_copy" = 1 ]; then
             echo "DIAGNOSTIC PASS: $arch $phase Alpine actual VirGL copy scanout"
         elif [ "$bootstrap_defaults" = 1 ]; then
             echo "DIAGNOSTIC PASS: $arch $phase Alpine identical vendor defaults prefilled"
@@ -402,7 +441,9 @@ for phase in install reboot; do
     fi
 done
 test "$failed" -eq 0
-if [ "$virgl_copy" = 1 ]; then
+if [ "$xfwm_source_ab" != off ]; then
+    echo "DIAGNOSTIC PASS: $arch Alpine rebuilt XFWM $xfwm_source_ab, real pixels and clean shutdown"
+elif [ "$virgl_copy" = 1 ]; then
     echo "DIAGNOSTIC PASS: $arch Alpine actual VirGL copy scanout, real pixels and clean shutdown"
 elif [ "$host_display_ab" = 1 ]; then
     echo "DIAGNOSTIC PASS: $arch Alpine host frontend=$host_display, real pixels and clean shutdown"

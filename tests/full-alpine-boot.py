@@ -23,6 +23,11 @@ if host_display not in ("sdl", "gtk") or (host_display != "sdl" and not (
         host_display_ab and fast_desktop and accel == "kvm")):
     raise SystemExit("Unsupported Alpine host frontend control")
 display_arg = {"sdl": "sdl,gl=on", "gtk": "gtk,gl=on,show-menubar=off"}[host_display]
+xfwm_staged_sha = os.environ.get("NAS_ALPINE_XFWM_STAGED_SHA")
+if xfwm_staged_sha:
+    import re
+    if not (fast_desktop and accel == "kvm" and re.fullmatch("[a-f0-9]{64}", xfwm_staged_sha)):
+        raise SystemExit("invalid installed XFWM candidate hash")
 xfwm_compositor = os.environ.get("NAS_ALPINE_XFWM_COMPOSITOR", "stock")
 if xfwm_compositor not in ("stock", "off", "vblank-off") or (
         xfwm_compositor != "stock" and not (fast_desktop and accel == "kvm")):
@@ -313,6 +318,14 @@ with log.open("w") as output:
                     "pidof xfdesktop && pidof xfce4-panel",
                     "STOCK_XFCE_SESSION", 180 if fast_desktop else 400,
                     required=False)
+                if xfwm_staged_sha and session_ok:
+                    # proc maps is already supported by this guest. Correlate
+                    # the real process mapping and exact installed bytes.
+                    run("set -- $(pidof xfwm4); test \"$#\" -eq 1 && "
+                        "grep -E ' /usr/bin/xfwm4$' /proc/\"$1\"/maps >/dev/null && "
+                        f"sha256sum /usr/bin/xfwm4 | grep -F '{xfwm_staged_sha}  /usr/bin/xfwm4' && "
+                        "echo ALPINE_XFWM_SOURCE_RUNNING_MATCH",
+                        "XFWM_SOURCE_RUNNING_PROVENANCE", 45)
                 elogind_stderr = (
                     "echo ALPINE_ELOGIND_OPENRC_STDERR; "
                     "tail -80 /var/log/naseed-elogind-stderr.log 2>/dev/null; "
@@ -625,7 +638,11 @@ if gui_failures:
 if not (udev_ok and seatd_ok and system_dbus_ok):
     raise RuntimeError(f"{arch}/{phase}: original system services failed "
                        f"udev={udev_ok} seatd={seatd_ok} dbus={system_dbus_ok} (see guest diagnostics)")
-if virgl_copy:
+if xfwm_staged_sha:
+    if "ALPINE_XFWM_SOURCE_RUNNING_MATCH" not in serial.splitlines():
+        raise RuntimeError("running XFWM did not match diagnostic installation")
+    print(f"DIAGNOSTIC PASS: {arch}/{phase} rebuilt Alpine XFWM, real pixels and clean shutdown", flush=True)
+elif virgl_copy:
     print(f"DIAGNOSTIC PASS: {arch}/{phase} Alpine genuine VirGL through copy scanout, clean shutdown", flush=True)
 elif host_display_ab:
     print(f"DIAGNOSTIC PASS: {arch}/{phase} Alpine host frontend={host_display}, clean shutdown", flush=True)

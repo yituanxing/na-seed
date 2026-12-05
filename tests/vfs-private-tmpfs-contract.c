@@ -616,6 +616,123 @@ static void mutable_worker_underlay_contract(bool use_worker) {
 }
 #endif
 
+/* Real mounted VFS topology over a deliberately immutable provider. */
+static int immutable_root(const struct nas_vfs_mount *mount,struct nas_fs_node *out) {
+    assert(mount && mount->private_data);
+    *out=(struct nas_fs_node){.ino=70,.inode=mount->private_data,
+        .mode=0040755,.is_dir=true};
+    return 0;
+}
+static const struct nas_vfs_mount *verified_source;
+static int immutable_lookup(const struct nas_fs_node *node,const char *name,
+                            struct nas_fs_node *out) {
+    assert(node->mount==verified_source && node->ino==70);
+    if(strcmp(name,"data"))return -ENOENT;
+    *out=(struct nas_fs_node){.ino=71,.inode=node->inode,.size=1,.mode=0100644};
+    return 0;
+}
+static int64_t immutable_read(const struct nas_fs_node *node,uint64_t offset,
+                             uint8_t *dst,uint64_t length) {
+    assert(node->mount==verified_source && node->ino==71);
+    if(offset || !length)return 0;
+    *dst=*(const uint8_t *)node->mount->private_data;
+    return 1;
+}
+static int immutable_entries(const struct nas_fs_node *node,uint64_t cursor,
+                             struct nas_vfs_dirent *out,unsigned maximum) {
+    assert(node->mount==verified_source && node->ino==70);
+    unsigned n=0;
+    static const char *const names[]={".","..","data"};
+    while(cursor<3 && n<maximum) {
+        size_t len=strlen(names[cursor]);
+        out[n]=(struct nas_vfs_dirent){.ino=cursor==2?71:70,
+            .dtype=cursor==2?8:4,.name_len=(uint8_t)len};
+        memcpy(out[n++].name,names[cursor++],len+1);
+    }
+    return (int)n;
+}
+static void immutable_root_alias_contract(void) {
+    struct nas_vfs_type under_type=type;
+    under_type.read_only=true;
+    struct nas_vfs_type source_type={.name="immutable fixture",.read_only=true,
+        .immutable_directory_tree=true,.root=immutable_root,.lookup_child=immutable_lookup,
+        .read_at=immutable_read,.read_dir=immutable_entries};
+    static const uint8_t data=0x67;
+    const struct nas_vfs_mount under={.type=&under_type,.mountpoint="/"};
+    const struct nas_vfs_mount source_mount={.type=&source_type,.mountpoint="/proc",
+        .private_data=(void *)&data};
+    const struct nas_vfs_mount receipt={0};
+    assert(nas_vfs_register_mount(&under)==0);
+    assert(nas_vfs_register_mount(&source_mount)==0);
+    struct nas_vfs_mount_view *view=NULL,*peer=NULL;
+    assert(nas_vfs_mount_view_capture(&view)==0);
+    assert(nas_vfs_mount_view_capture(&peer)==0);
+    struct nas_vfs_path src={0},dst={0},alias={0},actual={0},peer_target={0},
+        exposed={0},from_src={0},temporary={0};
+    struct nas_fs_node source_node={0},alias_node={0},data_node={0},src_file={0};
+    assert(nas_fs_lookup_path_in_view(view,NULL,NULL,"/proc",true,&src)==0);
+    assert(nas_vfs_path_node(&src,&source_node)==0);
+    verified_source=source_node.mount;
+    assert(nas_fs_lookup_path_in_view(view,NULL,NULL,"/child",true,&dst)==0);
+    assert(nas_fs_lookup_path_in_view(peer,NULL,NULL,"/child",true,&peer_target)==0);
+    uint64_t id=0;
+    assert(nas_vfs_mount_view_alias_immutable_root(view,&src,&peer_target,&receipt,&id)==-EXDEV);
+    source_type.immutable_directory_tree=false;
+    assert(nas_vfs_mount_view_alias_immutable_root(view,&src,&dst,&receipt,&id)==-EOPNOTSUPP);
+    source_type.immutable_directory_tree=true;
+    assert(nas_vfs_mount_view_alias_immutable_root(view,&src,&dst,&receipt,&id)==0 && id);
+    assert(nas_fs_lookup_path_in_view(view,NULL,NULL,"/child",true,&alias)==0);
+    assert(nas_vfs_path_node(&alias,&alias_node)==0 && alias_node.ino==source_node.ino &&
+           alias_node.mount_id==id && id!=source_node.mount_id);
+    assert(nas_vfs_node_device(&alias_node)==nas_vfs_node_device(&source_node));
+    uint64_t mount_id=0;
+    bool is_root=false;
+    assert(nas_vfs_statx_mount_identity(alias_node.mount_id,alias_node.ino,
+                                      &mount_id,&is_root)==0 && mount_id==id && is_root);
+    bool seen=false;
+    for(unsigned i=0;;i++) {
+        struct nas_vfs_mount_snapshot info;
+        if(nas_vfs_mount_view_snapshot(view,i,&info))break;
+        if(info.mount_id!=id)continue;
+        assert(!seen && info.read_only && info.super_read_only &&
+               !strcmp(info.target,"/child") &&
+               info.device==nas_vfs_node_device(&source_node));
+        seen=true;
+    }
+    assert(seen);
+    assert(nas_fs_lookup_path_in_view(view,NULL,NULL,"/child/..",true,&exposed)==0);
+    assert(nas_vfs_path_node(&exposed,&src_file)==0 && src_file.ino==1);
+    struct nas_vfs_dirent entries[4]={0};
+    assert(nas_vfs_path_read_dir(&alias,0,entries,4)==3 &&
+           !strcmp(entries[1].name,"..") && entries[1].ino==1 &&
+           !strcmp(entries[2].name,"data"));
+    assert(nas_fs_lookup_path_in_view(view,NULL,NULL,"/child/data",true,&actual)==0);
+    assert(nas_fs_lookup_path_in_view(view,NULL,NULL,"/proc/data",true,&from_src)==0);
+    assert(nas_vfs_path_node(&actual,&data_node)==0 && data_node.mount_id==id);
+    assert(nas_vfs_statx_mount_identity(data_node.mount_id,data_node.ino,
+                                      &mount_id,&is_root)==0 && mount_id==id && !is_root);
+    assert(nas_vfs_path_node(&from_src,&src_file)==0 &&
+           nas_vfs_nodes_same_backing_inode(&data_node,&src_file));
+    uint8_t byte=0;
+    assert(nas_vfs_read_at(&data_node,0,&byte,1)==1 && byte==data);
+    assert(nas_vfs_write_at(&data_node,0,&byte,1)==-EROFS);
+    assert(nas_fs_lookup_path_in_view(peer,NULL,NULL,"/child",true,&temporary)==0 &&
+           temporary.mount_id==peer_target.mount_id);
+    assert(nas_vfs_path_put(&temporary)==0);
+    assert(nas_vfs_mount_view_unregister_private(view,&receipt,id)==-EBUSY);
+    assert(nas_vfs_path_put(&actual)==0 && nas_vfs_path_put(&alias)==0);
+    assert(nas_vfs_mount_view_unregister_private(view,&receipt,id)==0);
+    assert(nas_fs_lookup_path_in_view(view,NULL,NULL,"/child",true,&temporary)==0 &&
+           temporary.dentry==dst.dentry);
+    assert(nas_vfs_path_put(&temporary)==0);
+    assert(nas_vfs_path_put(&from_src)==0 && nas_vfs_path_put(&exposed)==0 &&
+           nas_vfs_path_put(&src)==0 && nas_vfs_path_put(&dst)==0 &&
+           nas_vfs_path_put(&peer_target)==0);
+    nas_vfs_mount_view_put(view);
+    nas_vfs_mount_view_put(peer);
+    assert(nas_vfs_unregister_mount(&source_mount)==0 && nas_vfs_unregister_mount(&under)==0);
+    puts("VFS_IMMUTABLE_ROOT_ALIAS_CONTRACT_PASS");
+}
 int main(void) {
     defaults_ready=true;
     attachment_writer_contract();
@@ -811,6 +928,7 @@ int main(void) {
            runtime_tmpfs[0].quota.used_inodes==0 &&
            runtime_tmpfs[1].quota.used_inodes==0);
     detached_mapping_contract();
+    immutable_root_alias_contract();
 #ifdef NAS_ENABLE_M180_FS_USER_IRQ
     mutable_worker_underlay_contract(false);
     mutable_worker_underlay_contract(true);

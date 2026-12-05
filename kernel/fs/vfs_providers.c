@@ -131,7 +131,7 @@ static int boot_read_dir(const struct nas_fs_node *node,
 }
 
 static const struct nas_vfs_type boot_type={
-    .name="bootfs",.exec_source_label="CPIO",
+    .name="bootfs",.exec_source_label="CPIO",.immutable_directory_tree=true,
     .root=boot_root,.lookup_child=boot_child,
     .readlink=boot_readlink,
     .read_at=boot_read,.read_size_is_eof=true,
