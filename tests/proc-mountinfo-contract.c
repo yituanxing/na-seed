@@ -17,11 +17,11 @@ int nas_vfs_mount_view_snapshot(const struct nas_vfs_mount_view *view,
     if(view)assert(view==&target_view);
     if(ordinal==0) {
         *out=(struct nas_vfs_mount_snapshot){.source="disk",.fstype="ext4",
-            .target="/",.mount_id=8,.parent_id=8,.device=8,.permanent=true};
+            .root="/",.target="/",.mount_id=8,.parent_id=8,.device=8,.permanent=true};
     } else if(ordinal==1 && !remove_child && !view) {
         /* Include a name with whitespace and 12-bit major/20-bit minor. */
         *out=(struct nas_vfs_mount_snapshot){.source="sandbox~tmp",.fstype="tmpfs",
-            .target="/run/p a\\th",.mount_id=43,.parent_id=8,
+            .root="/sub tree\\dir",.target="/run/p a\\th",.mount_id=43,.parent_id=8,
             .device=0x120029U,.read_only=true,.super_read_only=true,
             .private_restrictions=NAS_VFS_MOUNT_NOSUID|NAS_VFS_MOUNT_NODEV};
     } else return -ENOENT;
@@ -30,7 +30,7 @@ int nas_vfs_mount_view_snapshot(const struct nas_vfs_mount_view *view,
 int main(void) {
     static const char root[]="8 8 0:8 / / rw - ext4 disk rw\n";
     static const char all[]="8 8 0:8 / / rw - ext4 disk rw\n"
-        "43 8 512:297 / /run/p\\040a\\134th ro,nosuid,nodev - tmpfs sandbox~tmp ro\n";
+        "43 8 512:297 /sub\\040tree\\134dir /run/p\\040a\\134th ro,nosuid,nodev - tmpfs sandbox~tmp ro\n";
     uint8_t output[256]={0};
     unsigned total=0;
     for(;;) {

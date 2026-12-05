@@ -302,6 +302,10 @@ static const struct nas_fs_node *mount_parent_inode(
 static const struct nas_fs_node *mount_covered_inode(
     const struct mount_slot *slot);
 static const struct nas_fs_node *dentry_node(const struct nas_vfs_dentry *d);
+static int immutable_provider_path(const struct nas_vfs_path *source,
+                    char *relative,size_t capacity,
+                    const struct nas_vfs_dentry **anchor);
+
 static bool mount_project_edge(const struct mount_slot *slot,
                                const struct nas_vfs_dentry **parent,
                                const char **name);
@@ -924,6 +928,11 @@ int nas_vfs_mount_view_snapshot(const struct nas_vfs_mount_view *view,
                                            sizeof(out->target));
             if(rc)return rc;
         } else memcpy(out->target,slot->path,strlen(slot->path)+1);
+        if(slot->alias_source.dentry) {
+            int rc=immutable_provider_path(&slot->alias_source,out->root,
+                                           sizeof(out->root),NULL);
+            if(rc)return rc;
+        } else memcpy(out->root,"/",2);
         const struct nas_fs_node *parent=dentry_node(edge_parent);
         const struct inode_backing_identity key=slot_backing(slot);
         if(!key.slot)return -ESTALE;
@@ -3311,9 +3320,40 @@ int nas_vfs_mount_view_register_private(struct nas_vfs_mount_view *view,
                 const struct nas_vfs_mount *registration,uint64_t *id) {
     return register_private(view,target,registration,registration,NULL,id);
 }
-int nas_vfs_mount_view_alias_immutable_root(struct nas_vfs_mount_view *view,
+/* Derive '/' inside an exact provider instance, never from the
+ * visible mount spelling. All ancestors remain pinned through source. */
+static int immutable_provider_path(const struct nas_vfs_path *source,
+                    char *relative,size_t capacity,
+                    const struct nas_vfs_dentry **anchor) {
+    if(!source || !source->dentry || !relative || capacity<2)return -EINVAL;
+    const struct nas_vfs_dentry *top=source->dentry;
+    if(top->node.mount!=source->mount ||
+       top->node.mount_id!=source->mount_id)return -ESTALE;
+    size_t at=0;
+    for(;;) {
+        if(top->detached || top->private_disconnected_root)return -ENOENT;
+        if(!top->parent || top->parent->node.mount!=source->mount ||
+           top->parent->node.mount_id!=source->mount_id)break;
+        size_t len=strlen(top->name);
+        if(!len || strchr(top->name,'/'))return -ESTALE;
+        if(len+1>=capacity-at)return -ENAMETOOLONG;
+        at+=1+len;
+        top=top->parent;
+    }
+    if(anchor)*anchor=top;
+    if(!at) { memcpy(relative,"/",2);return 0; }
+    relative[at]=0;
+    for(const struct nas_vfs_dentry *d=source->dentry;d!=top;d=d->parent) {
+        size_t len=strlen(d->name);
+        at-=len;
+        memcpy(relative+at,d->name,len);
+        relative[--at]='/';
+    }
+    return 0;
+}
+static int alias_immutable(struct nas_vfs_mount_view *view,
                 const struct nas_vfs_path *source,const struct nas_vfs_path *target,
-                const struct nas_vfs_mount *receipt,uint64_t *id) {
+                const struct nas_vfs_mount *receipt,uint64_t *id,bool root_only) {
     if(!id)return -EINVAL;
     *id=0;
     if(!view || !source || !target || !source->dentry || !target->dentry ||
@@ -3339,7 +3379,12 @@ int nas_vfs_mount_view_alias_immutable_root(struct nas_vfs_mount_view *view,
     struct nas_fs_node root={0};
     rc=attachment_root(owner,&root);
     if(rc)return rc;
-    if(!root.is_dir || src.ino!=root.ino || src.inode!=root.inode)
+    const struct nas_vfs_dentry *anchor=NULL;
+    char relative[sizeof(((struct nas_vfs_mount_snapshot *)0)->root)];
+    rc=immutable_provider_path(source,relative,sizeof(relative),&anchor);
+    if(rc)return rc;
+    if(!root.is_dir || !anchor->node.is_dir || anchor->node.ino!=root.ino ||
+       anchor->node.inode!=root.inode || (root_only && source->dentry!=anchor))
         return -EOPNOTSUPP;
     if(dentry_contains(source->dentry,target->dentry) ||
        dentry_contains(target->dentry,source->dentry))return -EINVAL;
@@ -3368,6 +3413,17 @@ int nas_vfs_mount_view_alias_immutable_root(struct nas_vfs_mount_view *view,
     registration.allow_missing_mountpoint=false;
     return register_private(view,target,&registration,receipt,source,id);
 }
+int nas_vfs_mount_view_alias_immutable_root(struct nas_vfs_mount_view *view,
+                const struct nas_vfs_path *source,const struct nas_vfs_path *target,
+                const struct nas_vfs_mount *receipt,uint64_t *id) {
+    return alias_immutable(view,source,target,receipt,id,true);
+}
+int nas_vfs_mount_view_alias_immutable_subtree(struct nas_vfs_mount_view *view,
+                const struct nas_vfs_path *source,const struct nas_vfs_path *target,
+                const struct nas_vfs_mount *receipt,uint64_t *id) {
+    return alias_immutable(view,source,target,receipt,id,false);
+}
+
 
 /* Unmount by registration token, never by a mutable descriptor's path.
  * A stable internal slot is reclaimed only when all owned File references

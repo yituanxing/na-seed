@@ -258,6 +258,7 @@ struct nas_vfs_mount {
 struct nas_vfs_mount_snapshot {
     char source[64];
     char fstype[32];
+    char root[256]; /* provider-relative attached root, never the visible pathname */
     char target[256];
     /* IDs describe the actual live attachment and its owned parent,
      * not an ordinal or textual mountpoint prefix. */
@@ -294,6 +295,10 @@ int nas_vfs_mount_view_register_private(struct nas_vfs_mount_view *view,
  * The receipt token must remain available for the paired private detach.
  * No syscall may reach this narrowly scoped primitive. */
 int nas_vfs_mount_view_alias_immutable_root(struct nas_vfs_mount_view *view,
+                const struct nas_vfs_path *source,const struct nas_vfs_path *target,
+                const struct nas_vfs_mount *receipt,uint64_t *id);
+/* Same closed immutable leaf contract; selects an exact provider subtree. */
+int nas_vfs_mount_view_alias_immutable_subtree(struct nas_vfs_mount_view *view,
                 const struct nas_vfs_path *source,const struct nas_vfs_path *target,
                 const struct nas_vfs_mount *receipt,uint64_t *id);
 int nas_vfs_mount_view_unregister_private(struct nas_vfs_mount_view *view,

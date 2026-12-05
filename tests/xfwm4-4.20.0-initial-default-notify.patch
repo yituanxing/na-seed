@@ -36,12 +36,14 @@
          }
          g_free(property_name);
      }
-@@ -650,7 +668,7 @@
+@@ -649,8 +667,8 @@
+     return;
  }
 
- gboolean
+-gboolean
 -loadSettings (ScreenInfo *screen_info)
-+loadSettings (ScreenInfo *screen_info, gboolean initial_load)
++static gboolean
++loadSettingsInternal (ScreenInfo *screen_info, gboolean initial_load)
  {
      const gchar *value;
      Settings rc[] = {
@@ -54,21 +56,25 @@
      loadTheme (screen_info, rc);
      update_grabs (screen_info);
 
-@@ -1025,7 +1043,7 @@
-     g_return_val_if_fail (screen_info, FALSE);
-
-     unloadSettings (screen_info);
--    if (!loadSettings (screen_info))
-+    if (!loadSettings (screen_info, FALSE))
-     {
-         return FALSE;
+@@ -1008,6 +1026,12 @@
      }
-@@ -1101,7 +1119,7 @@
+ }
+
++gboolean
++loadSettings (ScreenInfo *screen_info)
++{
++    return loadSettingsInternal (screen_info, FALSE);
++}
++
+ static void
+ unloadSettings (ScreenInfo *screen_info)
+ {
+@@ -1101,7 +1125,7 @@
      g_signal_connect (screen_info->shortcuts_provider, "shortcut-removed",
                        G_CALLBACK (cb_shortcut_removed), screen_info);
 
 -    if (!loadSettings (screen_info))
-+    if (!loadSettings (screen_info, TRUE))
++    if (!loadSettingsInternal (screen_info, TRUE))
      {
          return FALSE;
      }

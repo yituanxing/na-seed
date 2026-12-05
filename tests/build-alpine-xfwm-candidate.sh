@@ -36,7 +36,7 @@ mkdir "$assets"
 upstream=a58b63e49397aa0d8d1dcf0636be93c8bb5926779aef5165e0852890190dcf06
 downstream=24025ba46781fd7147f3178202530aafc2c6500d2a5472b815ea909890a10ba9
 recipe=64db82a335759244151728e2ffa4e61658889ad6a522c4c9211a46f92070b7a3
-fix=65c76351e683c605f92d0258aa5de32738b681af7522340c6896cc2239246593
+fix=88b8fe80bd7b408c46afac3eadf3848a7bc1a351d74360393c6c787096540df2
 alpine=7f483b63722c9da91206a648175fdbbbf1cf0f5dc1868364a66007204618c961
 release=3.23.7
 raw_aports=https://raw.githubusercontent.com/alpinelinux/aports/3.23-stable/community/xfwm4
@@ -55,7 +55,7 @@ if [ "$mode" = --verify-assets ]; then
         cd "$scratch/source/xfwm4-4.20.0"
         patch --batch --forward --fuzz=0 -p1 < "$assets/distro.patch"
         patch --batch --forward --fuzz=0 -p1 < "$assets/fix.patch"
-        hash 7f612693563a4ad0f06c2d929c3b801f0b1cb75e3f83d8eef19504c7a271ea39 src/settings.c
+        hash d3a68adb971fcee146a8df56ca1dda2db3c5ed980c694900688cd1fbc7af261c src/settings.c
     )
     echo ALPINE_XFWM_CANDIDATE_ASSETS_VERIFIED
     exit 0

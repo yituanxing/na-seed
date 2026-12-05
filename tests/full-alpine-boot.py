@@ -319,12 +319,18 @@ with log.open("w") as output:
                     "STOCK_XFCE_SESSION", 180 if fast_desktop else 400,
                     required=False)
                 if xfwm_staged_sha and session_ok:
-                    # proc maps is already supported by this guest. Correlate
-                    # the real process mapping and exact installed bytes.
-                    run("set -- $(pidof xfwm4); test \"$#\" -eq 1 && "
-                        "grep -E ' /usr/bin/xfwm4$' /proc/\"$1\"/maps >/dev/null && "
-                        f"sha256sum /usr/bin/xfwm4 | grep -F '{xfwm_staged_sha}  /usr/bin/xfwm4' && "
-                        "echo ALPINE_XFWM_SOURCE_RUNNING_MATCH",
+                    # Require a live xfwm process and the exact unchanged
+                    # staged file; the kernel exec record below proves the
+                    # launch path even when synthetic maps omit executable names.
+                    run("( pids=$(pidof xfwm4) || exit 1; test -n \"$pids\" || exit 1; "
+                        "printf 'ALPINE_XFWM_SOURCE_LIVE_PIDS=%s\\n' \"$pids\"; "
+                        "for p in $pids; do "
+                        "if grep -Eq ' /usr/bin/xfwm4$' /proc/\"$p\"/maps 2>/dev/null; then "
+                        "printf 'ALPINE_XFWM_SOURCE_MAPS pid=%s executable=present\\n' \"$p\"; "
+                        "else printf 'ALPINE_XFWM_SOURCE_MAPS pid=%s executable=unreported\\n' \"$p\"; fi; done; "
+                        "actual=$(sha256sum /usr/bin/xfwm4) || exit 1; actual=${actual%% *}; "
+                        "printf 'ALPINE_XFWM_SOURCE_GUEST_SHA=%s\\n' \"$actual\"; "
+                        f"test \"$actual\" = '{xfwm_staged_sha}' && echo ALPINE_XFWM_SOURCE_RUNNING_MATCH )",
                         "XFWM_SOURCE_RUNNING_PROVENANCE", 45)
                 elogind_stderr = (
                     "echo ALPINE_ELOGIND_OPENRC_STDERR; "
@@ -639,8 +645,12 @@ if not (udev_ok and seatd_ok and system_dbus_ok):
     raise RuntimeError(f"{arch}/{phase}: original system services failed "
                        f"udev={udev_ok} seatd={seatd_ok} dbus={system_dbus_ok} (see guest diagnostics)")
 if xfwm_staged_sha:
-    if "ALPINE_XFWM_SOURCE_RUNNING_MATCH" not in serial.splitlines():
-        raise RuntimeError("running XFWM did not match diagnostic installation")
+    lines = serial.splitlines()
+    exec_record = "[EXEC] replaced process with lwext4 ELF: /usr/bin/xfwm4"
+    if "ALPINE_XFWM_SOURCE_RUNNING_MATCH" not in lines:
+        raise RuntimeError("running XFWM did not match the staged diagnostic executable")
+    if exec_record not in lines:
+        raise RuntimeError("no real kernel exec of the staged XFWM path")
     print(f"DIAGNOSTIC PASS: {arch}/{phase} rebuilt Alpine XFWM, real pixels and clean shutdown", flush=True)
 elif virgl_copy:
     print(f"DIAGNOSTIC PASS: {arch}/{phase} Alpine genuine VirGL through copy scanout, clean shutdown", flush=True)

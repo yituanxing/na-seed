@@ -729,8 +729,8 @@ static void mount_decimal(struct nas_mount_stream *s,uint64_t n) {
     while(count)mount_ch(s,digits[--count]);
 }
 /* A mountinfo line describes one actual attachment in the selected view.
- * Providers currently mount their entire superblock at root (/); bind
- * roots and shared/slave tags are absent, never synthesized. */
+ * The snapshot owns a provider-relative root and the visible target.
+ * Shared/slave tags are absent, never synthesized. */
 static int64_t proc_mountinfo_read(const struct nas_vfs_mount_view *view,
                                     uint64_t offset,uint8_t *output,unsigned size) {
     if(!size)return 0;
@@ -745,7 +745,8 @@ static int64_t proc_mountinfo_read(const struct nas_vfs_mount_view *view,
         mount_decimal(&s,((mount.device>>8)&0xfffU)|((mount.device>>32)&~0xfffULL));
         mount_ch(&s,':');
         mount_decimal(&s,(mount.device&0xffU)|((mount.device>>12)&~0xffULL));
-        mount_word(&s," / ");
+        mount_ch(&s,' ');
+        mount_field(&s,mount.root);mount_ch(&s,' ');
         mount_field(&s,mount.target);
         mount_attachment_options(&s,&mount);
         mount_word(&s," - ");
