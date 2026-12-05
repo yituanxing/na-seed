@@ -1489,38 +1489,20 @@ int nas_vfs_path_lookup_child_in_view(struct nas_vfs_mount_view *view,
     if(rc)return rc;
     return path_take_dentry(entry,view,out);
 }
-/* Namespace transactions invoke these only AFTER the backend has succeeded,
- * using parent Path owners acquired BEFORE the mutation. No allocation
- * or pathname relookup occurs after the irreversible backend operation.
- * A replaced/unlinked Dentry stays alive but unreachable through namei. */
-static void dentry_notice_unlink(const struct nas_vfs_path *parent,
-                                 const char *name) {
-    for(struct nas_vfs_dentry *d=dentry_live;d;d=d->next)
-        if(!d->detached && d->parent==parent->dentry &&
-           !strcmp(d->name,name))dentry_detach(d);
-}
-static void dentry_notice_rename(const struct nas_vfs_path *old_parent,
-                                 const char *old_name,
+/* A namespace mutation changes the exact edges resolved before calling
+ * the provider, not every Dentry sharing their printed names. An unrelated
+ * mount view can have a different incarnation under the same parent/name.
+ * Both selected edges are owned Paths; publishing needs no allocation or
+ * relookup after the irreversible backend operation. */
+static void dentry_notice_rename(const struct nas_vfs_path *source,
+                                 const struct nas_vfs_path *victim,
                                  const struct nas_vfs_path *new_parent,
-                                 const char *new_name,
-                                 bool parent_ref_reserved) {
-    if(old_parent->dentry==new_parent->dentry &&
-       !strcmp(old_name,new_name))return;
-    struct nas_vfs_dentry *moved=NULL;
-    for(struct nas_vfs_dentry *d=dentry_live;d;d=d->next)
-        if(!d->detached && d->parent==old_parent->dentry &&
-           !strcmp(d->name,old_name)) {moved=d;break;}
-    dentry_notice_unlink(new_parent,new_name);
-    if(!moved)return;
-    /* The hash key changes with both basename and parent. Remove first,
-     * then transfer the independently counted parent owner, then publish
-     * the new key. No lookup or allocation is needed after backend rename. */
+                                 const char *new_name) {
+    struct nas_vfs_dentry *moved=source->dentry;
+    dentry_detach(victim->dentry);
+    /* Parent owner (when changing parents) was reserved before rename. */
     (void)dentry_index_remove(moved);
-    if(old_parent->dentry!=new_parent->dentry) {
-        if(!parent_ref_reserved && dentry_ref(new_parent->dentry)) {
-            moved->detached=true;
-            return;
-        }
+    if(moved->parent!=new_parent->dentry) {
         struct nas_vfs_dentry *previous=moved->parent;
         moved->parent=new_parent->dentry;
         if(previous)(void)dentry_put(previous);
@@ -1786,7 +1768,7 @@ int nas_vfs_unlink_child(const struct nas_vfs_path *parent,
     else {
         rc=owner.filesystem->unlink(&owner,leaf,flags);
         if(!rc) {
-            dentry_notice_unlink(parent,leaf);
+            dentry_detach(victim.dentry);
             nas_inotify_emit_child(&owner,leaf,NAS_IN_DELETE,0,target.is_dir);
             if(target.is_dir || target.nlink<=1)nas_inotify_erase_node(&target);
         }
@@ -1861,7 +1843,12 @@ int nas_vfs_rename_child_with_intent(const struct nas_vfs_path *old_parent,
            victim.mount==after.mount && victim.ino &&
            inode_lease(&victim) && inode_lease(&victim)->refs>1)
             rc=-EBUSY;
-        if(flags!=2ULL) {
+        /* If only this Path owns the target Dentry, dropping it before
+         * rename preserves the provider's existing last-pin behavior.
+         * Otherwise another owner already keeps its single inode lease
+         * live; hold our Path through commit to detach that exact edge.
+         * Exchange needs both names even when neither has other owners. */
+        if(flags!=2ULL && target.dentry->refs==1) {
             int dropped=nas_vfs_path_put(&target);
             target=(struct nas_vfs_path){0};
             if(dropped && !rc)rc=dropped;
@@ -1882,8 +1869,7 @@ int nas_vfs_rename_child_with_intent(const struct nas_vfs_path *old_parent,
             goto finish;
         }
         exchange_refs=true;
-    } else if(old_parent->dentry!=new_parent->dentry && source.dentry &&
-       !source.dentry->detached) {
+    } else if(flags!=2ULL && source.dentry->parent!=new_parent->dentry) {
         rc=dentry_ref(new_parent->dentry);
         if(rc)goto finish;
         reserved=true;
@@ -1892,8 +1878,7 @@ int nas_vfs_rename_child_with_intent(const struct nas_vfs_path *old_parent,
     if(!rc) {
         if(flags==2ULL)
             dentry_notice_exchange(&source,&target,old_parent,new_parent);
-        else dentry_notice_rename(old_parent,old_name,new_parent,new_name,
-                                  reserved);
+        else dentry_notice_rename(&source,&target,new_parent,new_name);
         uint32_t cookie=nas_inotify_rename_cookie();
         nas_inotify_emit_child(&before,old_name,NAS_IN_MOVED_FROM,cookie,
                               source_node.is_dir);
