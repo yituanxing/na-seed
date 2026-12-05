@@ -1,6 +1,8 @@
 """Sample Xorg and optionally test rendering in an independent offscreen pixmap."""
 import argparse
 import ctypes as c
+import os
+import re
 import subprocess
 
 
@@ -164,8 +166,122 @@ def compare_offscreen(lib, display, screen, root, get_image, get_pixel, destroy_
         free_pm(display, pm)
 
 
+WINDOW_CLASS = re.compile(r'^\s*(0x[0-9a-fA-F]+) .*\("[^"]*" "([^"]*)"\)')
+CLIENT_ROLES = {"Thunar": "thunar", "Xfce4-panel": "panel", "Xfdesktop": "desktop"}
+
+
+def known_clients(tree):
+    found = {role: [] for role in CLIENT_ROLES.values()}
+    for line in tree.splitlines():
+        m = WINDOW_CLASS.match(line)
+        if m and m[2] in CLIENT_ROLES:
+            role, xid = CLIENT_ROLES[m[2]], int(m[1], 16)
+            if xid and xid not in found[role] and len(found[role]) < 3:
+                found[role].append(xid)
+    return found
+
+
+def xwininfo(*args):
+    result = subprocess.run(["xwininfo", *args], text=True, capture_output=True,
+                            timeout=4, env={**os.environ, "LC_ALL": "C"})
+    return result.stdout if not result.returncode else ""
+
+
+def sample_existing_clients(lib, display, get_image, get_pixel, destroy_image):
+    """Inspect existing real windows only; don't redirect, map, or paint one."""
+    ptr, num, integer = c.c_void_p, c.c_ulong, c.c_int
+    class XErrorEvent(c.Structure):
+        _fields_ = [("type", c.c_int), ("display", ptr), ("resourceid", num),
+                    ("serial", num), ("error_code", c.c_ubyte),
+                    ("request_code", c.c_ubyte), ("minor_code", c.c_ubyte)]
+
+    def api(module, name, result, *args):
+        fn = getattr(module, name)
+        fn.restype, fn.argtypes = result, args
+        return fn
+
+    comp = c.CDLL("libXcomposite.so.1")
+    ext = api(comp, "XCompositeQueryExtension", integer, ptr,
+              c.POINTER(integer), c.POINTER(integer))
+    version = api(comp, "XCompositeQueryVersion", integer, ptr,
+                  c.POINTER(integer), c.POINTER(integer))
+    name_pixmap = api(comp, "XCompositeNameWindowPixmap", num, ptr, num)
+    free_pixmap = api(lib, "XFreePixmap", integer, ptr, num)
+    sync = api(lib, "XSync", integer, ptr, integer)
+    set_error = api(lib, "XSetErrorHandler", ptr, ptr)
+    e, r = integer(), integer()
+    major, minor = integer(), integer()
+    can_name = (ext(display, c.byref(e), c.byref(r)) and
+                version(display, c.byref(major), c.byref(minor)) and
+                (major.value, minor.value) >= (0, 2))
+
+    tree = xwininfo("-root", "-tree")
+    if not tree:
+        raise SystemExit("X11_CLIENT_PIXMAP_TREE_UNAVAILABLE")
+    errors = []
+
+    @c.CFUNCTYPE(integer, ptr, c.POINTER(XErrorEvent))
+    def capture(_display, event):
+        er = event.contents
+        if len(errors) < 8:
+            errors.append((er.error_code, er.request_code, er.minor_code))
+        return 0
+
+    prior = set_error(c.cast(capture, ptr))
+    try:
+        for role, candidates in known_clients(tree).items():
+            if not candidates:
+                print(f"X11_CLIENT_PIXMAP role={role} status=no-known-window", flush=True)
+            for xid in candidates:
+                info = xwininfo("-id", f"0x{xid:x}")
+                state = re.search(r"Map State:\s+(IsViewable|IsUnviewable|IsUnMapped)", info)
+                width = re.search(r"Width:\s+([0-9]+)", info)
+                height = re.search(r"Height:\s+([0-9]+)", info)
+                label = f"X11_CLIENT_PIXMAP role={role} id=0x{xid:x}"
+                if not (state and width and height):
+                    print(label + " status=attributes-unavailable", flush=True)
+                    continue
+                w, h = int(width[1]), int(height[1])
+                print(label + f" map={state[1]} geometry={w}x{h}", flush=True)
+                if state[1] != "IsViewable" or min(w, h) < 12 or not can_name:
+                    continue
+                errors.clear()
+                pm = name_pixmap(display, xid)
+                sync(display, 0)
+                if errors or not pm:
+                    print(label + f" status=name-rejected errors={errors}", flush=True)
+                    continue
+                try:
+                    pixels = []
+                    for row in range(3):
+                        for col in range(3):
+                            errors.clear()
+                            img = get_image(display, pm, (w-8)*col//2, (h-8)*row//2,
+                                            8, 8, num(-1).value, 2)
+                            if not img:
+                                print(label + f" status=readback-failed errors={errors}",
+                                      flush=True)
+                                break
+                            try:
+                                pixels.extend(get_pixel(img, x, y) & 0xffffff
+                                              for y in range(0, 8, 2) for x in range(0, 8, 2))
+                            finally:
+                                destroy_image(img)
+                        else:
+                            continue
+                        break
+                    if len(pixels) == 144:
+                        print(label + f" status=sampled colors={len(set(pixels))} "
+                              f"nonblack={sum(x != 0 for x in pixels)} samples=144", flush=True)
+                finally:
+                    free_pixmap(display, pm)
+                    sync(display, 0)
+    finally:
+        set_error(prior)
+
+
 def probe(lib, wm_stage=False, wm_resources=False, require_uncomposited=False,
-          require_composited=False, offscreen=False):
+          require_composited=False, offscreen=False, client_pixmaps=False):
     def api(name, result, *args):
         fn = getattr(lib, name)
         fn.restype = result
@@ -191,6 +307,9 @@ def probe(lib, wm_stage=False, wm_resources=False, require_uncomposited=False,
         raise SystemExit("X11_DRAWABLE_UNAVAILABLE: XOpenDisplay")
     try:
         screen = default_screen(display)
+        if client_pixmaps:
+            sample_existing_clients(lib, display, get_image, get_pixel, destroy_image)
+            return None
         if offscreen:
             compare_offscreen(lib, display, screen, root_window(display, screen),
                               get_image, get_pixel, destroy_image)
@@ -275,11 +394,13 @@ if __name__ == "__main__":
     modes.add_argument("--require-composited", action="store_true",
                        help="verify the vblank comparison still has xfwm as compositor")
     modes.add_argument("--offscreen", action="store_true", help="test factual core/XRender pixmap pixels")
+    modes.add_argument("--client-pixmaps", action="store_true", help="inspect genuine existing desktop client pixels")
     args = parser.parse_args()
     result = probe(c.CDLL("libX11.so.6"), wm_stage=args.wm_stage,
                    wm_resources=args.wm_resources,
                    require_uncomposited=args.require_uncomposited,
-                   require_composited=args.require_composited, offscreen=args.offscreen)
+                   require_composited=args.require_composited, offscreen=args.offscreen,
+                   client_pixmaps=args.client_pixmaps)
     if result is not None:
         w, h, samples, colors, nonblack = result
         print(f"X11_ROOT_DRAWABLE size={w}x{h} samples={samples} "

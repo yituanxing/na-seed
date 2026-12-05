@@ -426,6 +426,8 @@ with log.open("w") as output:
                         # or part of the screen/WM/clean shutdown acceptance.
                         run(x11_probe + " --offscreen'", "X11_OFFSCREEN_RENDER_ON_BLACK",
                             55, required=False)
+                        run(x11_probe + " --client-pixmaps'", "X11_CLIENT_PIXMAPS_ON_BLACK",
+                            55, required=False)
                     raise RuntimeError("stock Xfce did not produce real VirtIO-GPU host pixels")
                 run(wm_check, "STOCK_XFCE_WINDOW_MANAGER", 45)
                 if fast_desktop:

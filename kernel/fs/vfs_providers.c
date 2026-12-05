@@ -6,6 +6,7 @@
 #include "../task.h"
 #include "../fd.h"
 #include "devfs.h"
+#include "cgroup2.h"
 #include "netlink_kobject.h"
 #if defined(NAS_EXPERIMENT_TGOS_GPU_OWNER)
 #include "../../ports/tgoskits-drm-ffi/gpu_pci_identity.h"
@@ -2084,27 +2085,40 @@ rollback:
     }
     return rc;
 }
+/* Propagate a real detach failure; only "provider not mounted" may
+ * be ignored by callers that explicitly support optional children. */
+static int external_pseudo_shutdown_error(const char *target,int rc) {
+#ifdef NAS_ENABLE_M191_ALPINE_ROOT
+    extern void nas_print(const char *);
+    extern void nas_dec(uint64_t);
+    nas_print("[M191 PSEUDO UNMOUNT ERROR] ");
+    nas_print(target);
+    nas_print(" errno=");nas_dec((uint64_t)(rc<0?-rc:rc));nas_print("\n");
+#else
+    (void)target;
+#endif
+    return rc;
+}
+
 int nas_vfs_shutdown_external_root_pseudos(void) {
     if(!external_pseudos_mounted)return -EINVAL;
-    /* Unmount the real nested PTY superblock first, before detaching /dev.
-     * VFS busy references are preserved and surfaced, never dropped. */
-    int pts_rc=nas_vfs_umount_devpts();
-    if(pts_rc && pts_rc!=-EINVAL)return pts_rc;
+    /* Detach children through their real providers before the parent.
+     * A live cgroup2 attachment owns the sysfs ancestor Dentries even
+     * after every userspace Task has closed its FDs and cwd. Keep all
+     * VFS busy checks, and do not begin tearing down sibling mounts if
+     * cgroup2 is still busy. Runtime tmpfs is handled by the caller. */
+    int rc=nas_vfs_umount_cgroup2();
+    if(rc && rc!=-EINVAL)
+        return external_pseudo_shutdown_error("/sys/fs/cgroup",rc);
+    rc=nas_vfs_umount_devpts();
+    if(rc && rc!=-EINVAL)
+        return external_pseudo_shutdown_error("/dev/pts",rc);
     for(unsigned i=sizeof(external_pseudos)/sizeof(external_pseudos[0]);i>0;i--) {
-        /* /tmp was already released by runtime tmpfs shutdown. */
-        if(defaults[i].type==&tmp_type)continue;
-        int rc=nas_vfs_unregister_mount(&external_pseudos[i-1]);
-        if(rc) {
-#ifdef NAS_ENABLE_M191_ALPINE_ROOT
-            extern void nas_print(const char *);
-            extern void nas_dec(uint64_t);
-            nas_print("[M191 PSEUDO UNMOUNT ERROR] ");
-            nas_print(external_pseudos[i-1].mountpoint);
-            nas_print(" errno=");nas_dec((uint64_t)(rc<0?-rc:rc));
-            nas_print("\n");
-#endif
-            return rc;
-        }
+        struct nas_vfs_mount *entry=&external_pseudos[i-1];
+        /* /tmp uses the separate already-released runtime tmpfs. */
+        if(!entry->type)continue;
+        rc=nas_vfs_unregister_mount(entry);
+        if(rc)return external_pseudo_shutdown_error(entry->mountpoint,rc);
     }
     external_pseudos_mounted=false;
     return 0;

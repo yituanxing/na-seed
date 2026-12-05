@@ -10,7 +10,9 @@
 #include "../task.h"
 #include "futex_wait.h"
 #include "../syscall/ops.h"
+#include "../fs/file_ops.h"
 #include "../fs/io.h"
+#include "../pipe.h"
 #include "../fs/unix_socket.h"
 #include "../drivers/serial.h"
 #include "../lib/string.h"
@@ -27,8 +29,11 @@ static const char *xfwm_wait_peer(unsigned slot) {
     const char x11[]="/tmp/.X11-unix/X";
     const char system_bus[]="/run/dbus/system_bus_socket";
     const char user_run[]="/run/user/";
-    if(length>=sizeof(x11)-1 && !memcmp(name,x11,sizeof(x11)-1))
-        return "x11";
+    if(length>=sizeof(x11) && !memcmp(name,x11,sizeof(x11)-1)) {
+        unsigned i=sizeof(x11)-1;
+        while(i<length && name[i]>='0' && name[i]<='9')i++;
+        if(i==length)return "x11";
+    }
     if(length==sizeof(system_bus)-1 &&
        !memcmp(name,system_bus,sizeof(system_bus)-1))
         return "system-bus";
@@ -37,6 +42,47 @@ static const char *xfwm_wait_peer(unsigned slot) {
         return "user-bus";
     if(length) return "other-unix";
     return "no-named-unix-peer";
+}
+
+/* Only a verified AF_UNIX SOCK_STREAM pair may be sampled. The caller
+ * holds a kernel poll pin on the client, and this scheduler callback runs
+ * without another task interleaving between reciprocal validation and read.
+ * No bytes, user pointers, queue mutation, or wakeup side effects. */
+static void trace_xfwm_x11_queue(const struct nas_task *task,unsigned slot,
+                                  uint16_t events) {
+    const struct nas_file_ops *stream=nas_fs_ops_for_kind(FD_SOCKET);
+    if(!stream || !nas_file_slot_live(slot) ||
+       nas_open_files[slot].ops!=stream || !nas_unix_socket_connected(slot)) {
+        nas_print("/x11_queue=unknown");
+        return;
+    }
+    int peer=nas_pipe_peer_slot(slot);
+    if(peer<0 || (unsigned)peer==slot || !nas_file_slot_live((unsigned)peer) ||
+       nas_open_files[peer].ops!=stream ||
+       !nas_unix_socket_connected((unsigned)peer) ||
+       nas_pipe_peer_slot((unsigned)peer)!=(int)slot) {
+        nas_print("/x11_queue=unknown");
+        nas_print("/client_hup=");nas_dec(nas_pipe_read_hup(slot));
+        nas_print("/client_rd_shutdown=");nas_dec(nas_pipe_socket_read_shutdown(slot));
+        nas_print("/client_wr_shutdown=");nas_dec(nas_pipe_socket_write_shutdown(slot));
+        return;
+    }
+    int64_t client_rx=nas_pipe_read_amount(slot,UINT64_MAX,true);
+    int64_t server_rx=nas_pipe_read_amount((unsigned)peer,UINT64_MAX,true);
+    if((client_rx<0 && client_rx!=-EAGAIN) ||
+       (server_rx<0 && server_rx!=-EAGAIN)) {
+        nas_print("/x11_queue=unknown");
+        return;
+    }
+    nas_print("/x11_server_slot=");nas_dec((unsigned)peer);
+    nas_print("/client_rx=");nas_dec(client_rx>0?(uint64_t)client_rx:0);
+    nas_print("/server_rx=");nas_dec(server_rx>0?(uint64_t)server_rx:0);
+    nas_print("/client_hup=");nas_dec(nas_pipe_read_hup(slot));
+    nas_print("/server_hup=");nas_dec(nas_pipe_read_hup((unsigned)peer));
+    /* With validated stream FileOps this only takes the pipe readiness
+     * path. Report the real mask for the same events as the parked watch. */
+    nas_print("/client_revents=");
+    nas_hex(nas_fs_poll_description_task(slot,events,task));
 }
 
 static void trace_xfwm_wait(uint64_t now) {
@@ -77,7 +123,10 @@ static void trace_xfwm_wait(uint64_t now) {
                 nas_print("/kind=");nas_dec(watching[w].kind);
                 nas_print("/events=");nas_hex(watching[w].events);
                 if(watching[w].kind==FD_SOCKET) {
-                    nas_print("/peer=");nas_print(xfwm_wait_peer(watching[w].slot));
+                    const char *peer=xfwm_wait_peer(watching[w].slot);
+                    nas_print("/peer=");nas_print(peer);
+                    if(!strcmp(peer,"x11"))
+                        trace_xfwm_x11_queue(task,watching[w].slot,watching[w].events);
                 }
             }
             const unsigned slot=task->wait.description_release ?

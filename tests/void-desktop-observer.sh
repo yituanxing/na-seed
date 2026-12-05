@@ -631,7 +631,8 @@ while [ "$n" -lt 160 ]; do
                     delay=$((start + target - $(date +%s)))
                     if [ "$delay" -gt 0 ]; then sleep "$delay"; fi
                     echo "VOID_X11_WM_STAGE_SAMPLE target_elapsed=$target"
-                    if { [ "$target" = 100 ] || [ "$target" = 235 ]; } &&
+                    if { [ "$target" = 100 ] || [ "$target" = 190 ] ||
+                         [ "$target" = 235 ]; } &&
                        [ -f /etc/naseed-arm64-wm-stall-snapshot ]; then
                         # Reuse the existing authenticated X11 query. On
                         # absent CM/check only, read /proc without ptrace or

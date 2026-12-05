@@ -39,10 +39,8 @@ jobs:
         # or udevadm test CPU work. The original process and strict
         # native KMS/SDL full-desktop gates are unchanged.
         udev_diag_ab: [none]
-        # One same-SHA cold reproduction on the active NaSeed desktop PR.
-        # Drop the temporary branch override after collecting both lanes.
-        # Neither telemetry visibility nor a pass correlation proves cause.
-        xfwm_wait_ab: ${{ fromJSON(github.event_name == 'pull_request' && github.event.pull_request.head.ref == 'experiment/alpine-lightdm-preexec-audit-20261130' && '["off","on"]' || inputs.xfwm_wait_observer == 'on' && '["on"]' || '["off"]') }}
+        # Only an explicit manual run enables the expensive wait observer.
+        xfwm_wait_ab: ${{ fromJSON(inputs.xfwm_wait_observer == 'on' && '["on"]' || '["off"]') }}
     steps:
       - uses: actions/checkout@v4
       - name: Install native AArch64 QEMU, cross-rootfs and GPU tools
